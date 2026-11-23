@@ -3,7 +3,7 @@ import Foundation
 
 /// 「按键布局」里 26 键的底行样式，共享文档里是 `touch_twenty_six_key_style`（client-core `TouchTwentySixKeyStyle`），作用于手机中文 26 键字母层；英文 26 键和 iPad 全尺寸键盘不受它影响。各样式的排法见 `TouchBottomRowLayout`。
 enum TouchTwentySixKeyStyle: String, CaseIterable, Hashable {
-  /// 123 | 符 | 空格 | ，（长按出。）| 中/英 | 回车，即原来的底行。
+  /// 123 | 符 | 。 | 空格 | ，（长按出。）| 中/英 | 回车，与英文和其他语言的 26 键底行逐键同位置同宽。
   case standard
   /// 123 | 符 | ， | 空格 | 。 | 中/英 | 回车。
   case commaPeriod = "comma_period"
@@ -91,6 +91,32 @@ enum TouchLanguageKeySide: String, CaseIterable, Hashable {
   case left
 }
 
+/// 14 键与 18 键三排字母键的宽度分法，共享文档里的 `touch_fourteen_key_letter_widths`。
+enum TouchFourteenKeyLetterWidths: String, CaseIterable, Hashable {
+  /// 每排按原来的等宽方式铺满。
+  case equal
+  /// 双字母键较宽，单字母键为 0.75 份，短排居中。
+  case varied
+
+  var title: String {
+    switch self {
+    case .equal: "等宽"
+    case .varied: "宽窄"
+    }
+  }
+
+  /// 设置页胶囊下方的统一说明。
+  static let note = "「宽窄」让单字母键窄一些、双字母键宽一些，第二排两端留空；点在空白里算最靠边的键。"
+
+  /// 双字母键的单位宽度。14 键和 18 键都以双字母键为 1 份。
+  func weight(for letters: String) -> CGFloat {
+    switch self {
+    case .equal: 1
+    case .varied: letters.count == 1 ? 0.75 : 1
+    }
+  }
+}
+
 /// 触屏键盘的按键布局：三类键面各自的底行样式、顶部数字行（`touch_number_row`）、26 键「符」与「123」互换（`touch_twenty_six_symbol_first`）、数字键盘空格位置（`touch_number_pad_space`）、九键左侧符号栏的两张表（`touch_nine_key_sidebar_symbols`、`touch_nine_key_digit_sidebar_symbols`）和中/英键在空格哪一边（`touch_language_key_side`），三端共用同一组共享偏好，见 .agents/notes/implemented/feature/2026-10-27-touch-key-layout-styles.md、2026-10-29-touch-symbol-first-and-number-pad-space.md、2026-10-29-nine-key-sidebar-shared.md 与 2026-10-29-language-key-left-of-space.md。
 ///
 /// 共享文档是权威来源，键盘从 App Group 镜像读：键盘和设置页读到文档时刷新镜像（`mirror`），设置页保存时文档接受了才写镜像，与 `TouchShuangpinLayoutPreference` 和「组字时保留 Shift」的做法相同。iOS 以前没有对应的本机设置，没有旧值要迁移。
@@ -110,6 +136,8 @@ struct TouchKeyLayoutStyle: Equatable, Hashable {
   var digitSidebar: [String] = []
   /// 中/英键在空格哪一边；隐藏了中/英键时不起作用，存着的值不变。
   var languageKeySide: TouchLanguageKeySide = .right
+  /// 14/18 键三排字母键的宽度分法。
+  var letterWidths: TouchFourteenKeyLetterWidths = .equal
 
   static let twentySixKeyDocumentKey = "touch_twenty_six_key_style"
   static let fourteenKeyDocumentKey = "touch_fourteen_key_style"
@@ -120,6 +148,7 @@ struct TouchKeyLayoutStyle: Equatable, Hashable {
   static let nineKeySidebarDocumentKey = "touch_nine_key_sidebar_symbols"
   static let digitSidebarDocumentKey = "touch_nine_key_digit_sidebar_symbols"
   static let languageKeySideDocumentKey = "touch_language_key_side"
+  static let letterWidthsDocumentKey = "touch_fourteen_key_letter_widths"
 
   private static let twentySixKeyMirrorKey = "keyboard.style.twentySixKey"
   private static let fourteenKeyMirrorKey = "keyboard.style.fourteenKey"
@@ -130,11 +159,13 @@ struct TouchKeyLayoutStyle: Equatable, Hashable {
   private static let nineKeySidebarMirrorKey = "keyboard.nineKeySidebar"
   private static let digitSidebarMirrorKey = "keyboard.nineKeyDigitSidebar"
   private static let languageKeySideMirrorKey = "keyboard.style.languageKeySide"
+  private static let letterWidthsMirrorKey = "keyboard.style.letterWidths"
 
   init(twentySixKey: TouchTwentySixKeyStyle = .standard, fourteenKey: TouchFourteenKeyStyle = .standard,
        nineKey: TouchNineKeyStyle = .standard, numberRow: Bool = false, symbolFirst: Bool = false,
        numberPadSpace: TouchNumberPadSpace = .platformDefault, nineKeySidebar: [String] = [], digitSidebar: [String] = [],
-       languageKeySide: TouchLanguageKeySide = .right) {
+       languageKeySide: TouchLanguageKeySide = .right,
+       letterWidths: TouchFourteenKeyLetterWidths = .equal) {
     self.twentySixKey = twentySixKey
     self.fourteenKey = fourteenKey
     self.nineKey = nineKey
@@ -144,6 +175,7 @@ struct TouchKeyLayoutStyle: Equatable, Hashable {
     self.nineKeySidebar = nineKeySidebar
     self.digitSidebar = digitSidebar
     self.languageKeySide = languageKeySide
+    self.letterWidths = letterWidths
   }
 
   /// 文档里的各项。缺键、不是字符串或不认识的写法（较新版本加的样式）一律按标准读，与 client-core 的宽松读取一致；数字行和「符」与「123」互换不是布尔值时按关；数字键盘空格位置缺键、写 `platform_default` 或不认识时按 iOS 原来的排法；符号栏的两张表逐项丢掉坏值（`NineKeySidebar.symbols(in:)`），缺键、不是数组或与 iOS 出厂表逐项相同时是出厂表（空表），与 Android `NineKeySidebarPolicy.custom` 相同；中/英键只有恰好写着字符串 `left` 时在空格左边，其余（缺键、`right`、不认识的字符串、不是字符串）都在右边。
@@ -158,6 +190,7 @@ struct TouchKeyLayoutStyle: Equatable, Hashable {
     nineKeySidebar = NineKeySidebar.stored(NineKeySidebar.symbols(in: document?[Self.nineKeySidebarDocumentKey]), for: .letter)
     digitSidebar = NineKeySidebar.stored(NineKeySidebar.symbols(in: document?[Self.digitSidebarDocumentKey]), for: .digit)
     languageKeySide = document?[Self.languageKeySideDocumentKey] as? String == TouchLanguageKeySide.left.rawValue ? .left : .right
+    letterWidths = (document?[Self.letterWidthsDocumentKey] as? String).flatMap(TouchFourteenKeyLetterWidths.init(rawValue:)) ?? .equal
   }
 
   private static var defaults: UserDefaults { InputSchemePreference.appGroupDefaults }
@@ -175,7 +208,8 @@ struct TouchKeyLayoutStyle: Equatable, Hashable {
           ?? .platformDefault,
         nineKeySidebar: NineKeySidebar.stored(NineKeySidebar.symbols(in: defaults.array(forKey: nineKeySidebarMirrorKey)), for: .letter),
         digitSidebar: NineKeySidebar.stored(NineKeySidebar.symbols(in: defaults.array(forKey: digitSidebarMirrorKey)), for: .digit),
-        languageKeySide: defaults.string(forKey: languageKeySideMirrorKey).flatMap(TouchLanguageKeySide.init(rawValue:)) ?? .right)
+        languageKeySide: defaults.string(forKey: languageKeySideMirrorKey).flatMap(TouchLanguageKeySide.init(rawValue:)) ?? .right,
+        letterWidths: defaults.string(forKey: letterWidthsMirrorKey).flatMap(TouchFourteenKeyLetterWidths.init(rawValue:)) ?? .equal)
     }
     set {
       defaults.set(newValue.twentySixKey.rawValue, forKey: twentySixKeyMirrorKey)
@@ -187,6 +221,7 @@ struct TouchKeyLayoutStyle: Equatable, Hashable {
       defaults.set(newValue.nineKeySidebar, forKey: nineKeySidebarMirrorKey)
       defaults.set(newValue.digitSidebar, forKey: digitSidebarMirrorKey)
       defaults.set(newValue.languageKeySide.rawValue, forKey: languageKeySideMirrorKey)
+      defaults.set(newValue.letterWidths.rawValue, forKey: letterWidthsMirrorKey)
     }
   }
 
@@ -273,6 +308,12 @@ struct TouchKeyLayoutStyle: Equatable, Hashable {
     save(key: languageKeySideDocumentKey, value: side.rawValue, stateRoot: stateRoot) { $0.languageKeySide = side }
   }
 
+  /// 写入 14/18 键字母键宽度，只改这一项。
+  @discardableResult
+  static func save(letterWidths: TouchFourteenKeyLetterWidths, stateRoot: URL? = nil) -> Bool {
+    save(key: letterWidthsDocumentKey, value: letterWidths.rawValue, stateRoot: stateRoot) { $0.letterWidths = letterWidths }
+  }
+
   private static func save(key: String, value: Any, stateRoot: URL?, apply: (inout TouchKeyLayoutStyle) -> Void) -> Bool {
     guard MetasequoiaInputSessionBridge.updateSharedPreferences(stateRoot: stateRoot, { $0[key] = value }) else { return false }
     var style = mirrored
@@ -286,7 +327,8 @@ struct TouchKeyLayoutStyle: Equatable, Hashable {
 struct TouchKeyLayoutOffering: Equatable {
   /// 读 26 键样式的中文 26 键入口：全拼、各种双拼、五笔、粤拼。日文罗马字、韩文、越南文和藏文的 26 键画标准底行（键盘的 `drawsChineseTwentySixKey`），不算。
   static let twentySixKeySchemes: [ChineseInputScheme] = [
-    .quanpin, .shuangpin, .ziranma, .microsoft, .shoudao, .wubi, .cantonese, .cantoneseShuangpin,
+    .quanpin, .shuangpin, .ziranma, .microsoft, .shoudao, .smartAbc, .sogou, .jiajia, .ziguang, .guobiao,
+    .wubi, .cantonese, .cantoneseShuangpin,
   ]
   /// 有 14 键或 18 键的入口：全拼的两个入口，以及双拼和五笔可选的字母键布局。
   static let letterGridSchemes: [ChineseInputScheme] = [.fourteenKey, .eighteenKey, .shuangpin, .wubi]
@@ -532,7 +574,7 @@ struct KeyboardPreviewFace: Equatable {
 
 /// 手机触屏底行按「按键布局」样式的排法：每个显示的键、从左到右的顺序和它在本行里的宽度份额。三端相同，见 .agents/notes/implemented/feature/2026-10-27-touch-key-layout-styles.md。
 ///
-/// 标准样式就是原来的底行（`KeyboardViewController` 的 `phoneActionWidths`、`nineKeyActionWidths` 等），表里照抄一份，供统计热力图、设置页预览和测试使用；其余样式由键盘控制器按这张表排列并加宽度约束。样式加的键都从空格里让出份额，整行总份额不变。地球键只在宿主要求时出现，占 1 份，从行宽里另外分；隐藏中/英键时它的 1.05 份交给空格。
+/// 标准样式是键盘自己的约束画的底行（`KeyboardViewController` 的 `phoneEnglishActionWidths`、`phoneActionWidths`、`nineKeyActionWidths` 等），表里照抄一份，供统计热力图、设置页预览和测试使用；其余样式由键盘控制器按这张表排列并加宽度约束。样式加的键都从空格里让出份额，整行总份额不变。地球键只在宿主要求时出现，占 1 份，从行宽里另外分；隐藏中/英键时它的 1.05 份交给空格。
 enum TouchBottomRowLayout {
   enum Slot: String, Hashable {
     case symbols, layer, globe, emoji, comma, space, period, zero, language, returnKey
@@ -561,13 +603,14 @@ enum TouchBottomRowLayout {
   static let nineKeyReturnWeight: CGFloat = 1.6
   static let zeroWeight: CGFloat = 1.05
 
-  /// 中文 26 键字母层。标准：123 | 符 | 空格 | ， | 中/英 | 回车；逗号句号在空格两侧：。从空格让出 1 份；长空格：符 的 1.05 份给空格；表情键：😀 占 符 的位置和份额。
+  /// 中文 26 键字母层。标准：123 | 符 | 。 | 空格 | ， | 中/英 | 回车，。从空格让出 1 份，与英文 26 键底行相同；逗号句号在空格两侧：， | 空格 | 。，同样是 。从空格让出 1 份；长空格：符 的 1.05 份给空格；表情键：😀 占 符 的位置和份额。
   static func twentySixKey(_ style: TouchTwentySixKeyStyle, globe: Bool, language: Bool = true) -> [Key] {
     var keys = [Key(.layer, layerWeight)]
     if globe { keys.append(Key(.globe, globeWeight)) }
     switch style {
     case .standard:
-      keys += [Key(.symbols, symbolsWeight), Key(.space, spaceWeight), Key(.comma, punctuationWeight)]
+      keys += [Key(.symbols, symbolsWeight), Key(.period, punctuationWeight),
+               Key(.space, spaceWeight - punctuationWeight), Key(.comma, punctuationWeight)]
     case .commaPeriod:
       keys += [Key(.symbols, symbolsWeight), Key(.comma, punctuationWeight),
                Key(.space, spaceWeight - punctuationWeight), Key(.period, punctuationWeight)]

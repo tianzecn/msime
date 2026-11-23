@@ -15,12 +15,23 @@ public final class EditorBridge {
         default void positionCommitCursor(String text, String suffix) {}
     }
     private boolean composing;
+    private String composingText;
+    /** 最近一次 apply 是否已提交正文、但编辑器拒绝了后续的非空组字。 */
+    private boolean lastCommitApplied;
+    private boolean lastCompositionRejected;
+
+    /** 最近一次批量写入是否因编辑器拒绝剩余组字而部分成功。 */
+    public boolean compositionRejectedAfterCommit() {
+        return lastCommitApplied && lastCompositionRejected;
+    }
     public boolean apply(Sink sink, String commit, String editing) {
         return apply(sink, commit, editing, null);
     }
 
     /** 显式光标先于下一段组字生效，读回和定位不发生在尚未应用的批次里。 */
     public boolean apply(Sink sink, String commit, String editing, String cursorSuffix) {
+        lastCommitApplied = false;
+        lastCompositionRejected = false;
         if (commit == null || cursorSuffix == null || cursorSuffix.isEmpty() || !commit.endsWith(cursorSuffix))
             return applyBatch(sink, commit, editing);
         if (!applyBatch(sink, commit, "")) return false;
@@ -46,14 +57,21 @@ public final class EditorBridge {
     private boolean applyWrites(Sink sink, String commit, String editing) {
         if (commit != null) {
             if (!sink.commit(commit)) return false;
+            lastCommitApplied = true;
             composing = false;
+            composingText = null;
         }
         if (!editing.isEmpty()) {
-            if (!sink.compose(editing)) return false;
+            if (!sink.compose(editing)) {
+                lastCompositionRejected = true;
+                return false;
+            }
             composing = true;
+            composingText = editing;
         } else if (composing) {
             if (!sink.compose("")) return false;
             composing = false;
+            composingText = null;
             if (!sink.finish()) return false;
         }
         return true;
@@ -61,15 +79,40 @@ public final class EditorBridge {
     /** External selection/focus changes must not delete an editor's new selection. */
     public void abandon(Sink sink) {
         composing = false;
+        composingText = null;
         try { sink.finish(); }
         catch (RuntimeException disconnected) { /* 连接已断开时没有组字可结束。 */ }
     }
 
+    public boolean refreshComposition(Sink sink, String editing, String marked,
+            int composingStart, int composingEnd, int selectionStart, int selectionEnd) {
+        if (composingText == null || composingText.equals(editing)
+                || !composingText.equals(marked) || composingStart < 0
+                || composingEnd <= composingStart || selectionStart != composingEnd
+                || selectionEnd != composingEnd) return true;
+        return apply(sink, null, editing);
+    }
+
+    public void finishInPlace(Sink sink, String drawn, String settled, String marked,
+            int composingStart, int composingEnd, int selectionStart, int selectionEnd,
+            boolean keyLetters) {
+        boolean ours = composingText != null && composingText.equals(marked);
+        // 组字区里是按键本身时结束它就是把拼音、读音字母写成正文：只在本桥写下的那一段上动手，和笔画一样删掉。
+        if (keyLetters && ours) {
+            discard(sink, composingStart, composingEnd, selectionStart, selectionEnd);
+            return;
+        }
+        if (!ours || drawn.equals(settled) && composingText.equals(settled))
+            abandon(sink);
+        else settle(sink, settled, composingStart, composingEnd, selectionStart, selectionEnd);
+    }
+
     /**
-     * Removes the marked composition instead of leaving it in the document, for a composition that is not text the user wrote: Stroke marks its stroke glyphs (一丨丿丶乛＊), and `commits_on_blur` is false, so finishing the region would write those glyphs as real characters. The editor's new selection is put back where the user moved it, shifted left by the removed text when it lies after the region. Without a reported region (composingStart < 0) the region is still removed, which leaves the caret where the composition was rather than corrupting the text.
+     * Removes the marked composition instead of leaving it in the document, for a composition that is not text the user wrote: Stroke marks its stroke glyphs (一丨丿丶乛＊), Quanpin, Shuangpin, Wubi and Cantonese mark the keys themselves, and `commits_on_blur` is false for all of them, so finishing the region would write those glyphs or letters as real characters. The editor's new selection is put back where the user moved it, shifted left by the removed text when it lies after the region. Without a reported region (composingStart < 0) the region is still removed, which leaves the caret where the composition was rather than corrupting the text.
      */
     public void discard(Sink sink, int composingStart, int composingEnd, int selectionStart, int selectionEnd) {
         composing = false;
+        composingText = null;
         if (!begin(sink)) return;
         try {
             try {
@@ -97,6 +140,7 @@ public final class EditorBridge {
             return;
         }
         composing = false;
+        composingText = null;
         if (!begin(sink)) return;
         try {
             try {

@@ -4,6 +4,7 @@ import { NativeCleanup } from './NativeCleanup';
  */
 import client from 'libmsimeclient.so';
 import fs from '@ohos.file.fs';
+import { FileCopy } from './FileCopy';
 import util from '@ohos.util';
 import { KeyboardLog, describeError } from './KeyboardLog';
 import { SharedStateMirror, MirrorImportHandlers } from './SharedStateMirror';
@@ -13,6 +14,7 @@ import {
   KEYBOARD_PERSONAL_WORDBOOK_DRAINED_ENTRY,
   KEYBOARD_PERSONAL_WORDBOOK_ENTRY,
   ImportRecord,
+  ManifestEntry,
   MirrorEntry,
   MirrorManifest,
   SETTINGS_ENTRIES,
@@ -137,6 +139,14 @@ export class SharedStateSync {
       KeyboardLog.info(`shared state imported from settings: ${imported.join(', ')}`);
     }
     return imported;
+  }
+
+  /** 键盘轮询时判断设置端的偏好是否仍有待导入，失败的导入不能被轮询状态吞掉。 */
+  static keyboardPreferencesPending(mirror: SharedStateMirror, fullMode: boolean): boolean {
+    const pending: ManifestEntry[] = SharedStateMirrorPolicy.pending(
+      mirror.manifest('settings'), mirror.importRecord('settings'), mirror.manifest('keyboard'),
+      SETTINGS_ENTRIES, fullMode);
+    return pending.some((entry: ManifestEntry): boolean => entry.name === 'preferences');
   }
 
   /** 键盘一侧：完整体验模式下发布。基础访问模式下键盘对共享目录只读，调用方不调用它。 */
@@ -338,7 +348,7 @@ export class SharedStateSync {
         // 键盘那本清空了：没有要并的。上一版留着，直到键盘的清走记录说它已经清走了。
         return true;
       }
-      fs.copyFileSync(publishedPath, staging);
+      FileCopy.copy(publishedPath, staging);
       if (!PersonalWordbookPolicy.mergeAccepted(client.personalWordbookMerge(PersonalWordbookPolicy.mergeRequest(
         stateDirectory, staging, previousText === null ? null : previousPath)))) {
         KeyboardLog.warn('keyboard personal wordbook not merged yet: refused or the wordbook is full');

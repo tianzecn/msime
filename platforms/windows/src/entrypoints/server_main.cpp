@@ -10,9 +10,11 @@
 #include "CandidateSkin.h"
 #include "CandidateThemeSettings.h"
 #include "SkinResourceRevision.h"
+#include "SkinTypingStatistics.h"
 #include "DesktopCandidates.h"
 #include "CandidateWindowStyleSettings.h"
 #include "ClipboardHistory.h"
+#include "CloudClipboardAutoSync.h"
 #include "ComponentFailure.h"
 #include "DiagnosticListener.h"
 #include "DedicatedEnglishMailbox.h"
@@ -27,6 +29,7 @@
 #include "FocusedSession.h"
 #include "ClientAgent.h"
 #include "InputSchemeTraits.h"
+#include "../common/CharacterSetOutputPolicy.h"
 #include "FullscreenForeground.h"
 #include "HostApiDiagnosticLine.h"
 #include "HelpcodeRoot.h"
@@ -64,6 +67,7 @@
 #include "../../../common/ReadAloudText.h"
 #include "DictionarySyncSchedule.h"
 #include "DictionarySyncWorker.h"
+#include "SettingsSyncWorker.h"
 #include "../../common/DictionarySyncDirectory.h"
 #include "VoiceControllerListener.h"
 #include "VoiceHotkey.h"
@@ -74,6 +78,7 @@
 #include "Telemetry.h"
 #include "TelemetryConsent.h"
 #include "RevisionFence.h"
+#include "TsfConfigDeliveryTracker.h"
 #include "WindowsServer.h"
 #include "ipc_negotiation.h"
 #include <windows.h>
@@ -330,10 +335,11 @@ void write_document_atomic(const std::filesystem::path &path, const std::string 
   }
 }
 // 原生工具栏和 TSF 快捷键共用带修订号的偏好存储和单次工作线程，界面和输入队列不等存储锁。
-bool persist_traditional_output(const std::filesystem::path &directory,
-                                std::atomic<bool> &state,
-                                std::optional<bool> desired = std::nullopt,
-                                std::optional<bool> *changed = nullptr) {
+bool persist_character_set_output(const std::filesystem::path &directory,
+                                  std::atomic<bool> &state,
+                                  const std::string &scheme,
+                                  std::optional<bool> desired = std::nullopt,
+                                  std::optional<bool> *changed = nullptr) {
   if (changed) changed->reset();
   try {
     const auto root = directory.u8string();
@@ -348,13 +354,16 @@ bool persist_traditional_output(const std::filesystem::path &directory,
     auto snapshot = response.at("value");
     const auto revision = snapshot.at("revision").get<uint64_t>();
     auto &preferences = snapshot.at("preferences");
-    const bool enabled = preferences.value("traditional_chinese_output", false);
+    const bool enabled = msime::windows::character_set::is_traditional(
+        scheme, preferences.value("traditional_chinese_output", false),
+        preferences.value("cantonese_simplified_output", false));
     const bool next = desired.value_or(!enabled);
     if (next == enabled) {
       state.store(next, std::memory_order_release);
       return true;
     }
-    preferences["traditional_chinese_output"] = next;
+    preferences[msime::windows::character_set::preference_key(scheme)] =
+        msime::windows::character_set::stored_value(scheme, next);
     const auto serialized = snapshot.dump();
     auto saved = msime::host_api::own_string(
         msime_client_save_preferences(
@@ -374,6 +383,18 @@ bool persist_traditional_output(const std::filesystem::path &directory,
   } catch (...) {
     return false;
   }
+}
+
+// 工具栏和托盘只显示当前方案真正会用到的字形状态；日语、韩语、越南语和藏文沿用原来的隐藏规则。
+bool displayed_character_set_output(const nlohmann::json &preferences,
+                                    const std::string &scheme) {
+  if (msime::windows::character_set::is_cantonese(scheme))
+    return msime::windows::character_set::is_traditional(
+        scheme, preferences.value("traditional_chinese_output", false),
+        preferences.value("cantonese_simplified_output", false));
+  return preferences.value("traditional_chinese_output", false) &&
+         msime::windows::scheme::ScriptConversionApplies(
+             msime::windows::scheme::scheme_from_name(scheme));
 }
 // 把安装器「联网功能」页的选择写进刚准备好的共享偏好（Linux 的 msime-linux-prepare 做同样的事）。失败时保持共享默认值，也就是关闭，不阻止输入法启动。
 void record_installer_cloud_choice(const std::filesystem::path &directory, bool enabled) {
@@ -1112,9 +1133,10 @@ int wmain(int argc, wchar_t **argv) {
     startup_stage = "preferences";
     const auto language_dictionaries =
         installed_language_dictionaries(config.resources);
+    const auto &prepared_preferences = prepared.at("value").at("preferences");
+    const auto prepared_scheme = running_scheme(prepared_preferences, language_dictionaries);
     auto traditional_output = std::make_shared<std::atomic<bool>>(
-        prepared.at("value").at("preferences")
-            .value("traditional_chinese_output", false));
+        displayed_character_set_output(prepared_preferences, prepared_scheme));
     auto tsf_config = std::make_shared<msime::windows::TsfLocalConfig>(
         tsf_local_config(prepared.at("value").at("preferences"),
                          language_dictionaries));
@@ -1190,12 +1212,19 @@ int wmain(int argc, wchar_t **argv) {
     hud_feedback.set_wake(wake_ui_thread);
     InputStateHudModeTracker hud_mode_tracker;
     CharacterSetClickWorker character_set_clicks(
-        [traditional_output, &hud_feedback, directory = config.state_root](
+        [traditional_output, &hud_feedback, directory = config.state_root,
+         tray_preferences, tray_preferences_mutex](
             const CharacterSetClick &click) {
           const auto foreground = click.foreground ? click.foreground :
               reinterpret_cast<uintptr_t>(GetForegroundWindow());
+          std::string scheme;
+          {
+            std::lock_guard<std::mutex> lock(*tray_preferences_mutex);
+            scheme = tray_preferences->scheme;
+          }
           std::optional<bool> changed;
-          if (persist_traditional_output(directory, *traditional_output, click.desired, &changed) && changed)
+          if (persist_character_set_output(directory, *traditional_output, scheme,
+                                           click.desired, &changed) && changed)
             hud_feedback.publish(character_set_hud(*changed), {}, foreground);
         });
     // TSF 的 Ctrl+Shift+J 同样经一个有界工作线程写偏好，同样要在 WindowsServer 构造之前就有。写成功后立刻更新托盘看到的方案，并唤醒偏好监视器，让当前会话尽快切换方案。
@@ -1238,11 +1267,14 @@ int wmain(int argc, wchar_t **argv) {
             .value_or(CandidateLayoutSettings{});
     auto candidate_layout = std::make_shared<std::atomic<unsigned>>(
         CandidateLayoutSettings{
-            config.horizontal_candidates, config.candidate_show_preedit, true,
+            config.horizontal_candidates, config.candidate_show_preedit,
+            config.candidate_show_preedit_area, true,
             stored_candidate_layout.show_app_logo,
             stored_candidate_layout.reserved_gloss_lines,
             stored_candidate_layout.show_page_number}
             .encode());
+    auto candidate_cloud_badge = std::make_shared<std::atomic<bool>>(
+        prepared.at("value").at("preferences").value("candidate_cloud_badge", true));
     // Keep the native listener on the same file used by the shared desktop
     // shell; this is the cross-process handoff for the clipboard panel.
     ClipboardHistory clipboard_history(config.state_root / "clipboard_history.json");
@@ -1299,13 +1331,14 @@ int wmain(int argc, wchar_t **argv) {
              " error=" + std::to_string(error));
     };
     options.preferences_directory = config.state_root.u8string();
+    options.candidate_cloud_badge = candidate_cloud_badge;
     options.preferences_published =
         [&, voice_config, voice_config_mutex, voice_host_options, traditional_output,
          toolbar_enabled, follow_cursor, game_anchor_top, shuangpin_keymap_enabled, typing_feedback, candidate_mouse_wheel, voice_theme, candidate_fonts, candidate_style,
          toolbar_theme, menu_theme, mode_scope_global, app_mode_rules,
          input_mode_hud_enabled, input_mode_hud_logo, tsf_config, candidate_layout,
          tsf_config_mutex, tray_preferences, tray_preferences_mutex,
-         tsf_config_revision, candidate_theme, toolbar_settings,
+         tsf_config_revision, candidate_theme, toolbar_settings, candidate_cloud_badge,
          language_dictionaries, update_channel, dictionary_sync](const PreferenceSnapshot &snapshot) {
           const auto preferences =
               nlohmann::json::parse(snapshot.serialized()).at("preferences");
@@ -1321,6 +1354,8 @@ int wmain(int argc, wchar_t **argv) {
             candidate_style->publish(snapshot.revision(), *style);
           if (auto layout = candidate_layout_settings(preferences, offline_gloss_languages))
             candidate_layout->store(layout->encode(), std::memory_order_release);
+          candidate_cloud_badge->store(
+              preferences.value("candidate_cloud_badge", true), std::memory_order_release);
           traditional_output->store(
               preferences.value("traditional_chinese_output", false),
               std::memory_order_release);
@@ -1436,10 +1471,8 @@ int wmain(int argc, wchar_t **argv) {
           next.polish_prompt_custom_1 = input.value("polish_prompt_custom_1", std::string{});
           next.polish_prompt_custom_2 = input.value("polish_prompt_custom_2", std::string{});
           next.polish_prompt_custom_3 = input.value("polish_prompt_custom_3", std::string{});
-          next.traditional_output =
-              preferences.value("traditional_chinese_output", false) &&
-              msime::windows::scheme::ScriptConversionApplies(msime::windows::scheme::scheme_from_name(
-                  running_scheme(preferences, language_dictionaries)));
+          const auto next_scheme = running_scheme(preferences, language_dictionaries);
+          next.traditional_output = displayed_character_set_output(preferences, next_scheme);
           std::lock_guard lock(*voice_config_mutex);
           *voice_config = std::move(next);
         };
@@ -1542,11 +1575,12 @@ int wmain(int argc, wchar_t **argv) {
           return *voice_config;
         },
         [&](const FocusLease &lease) { return server.focus_current(lease); },
-        // 原生语音上屏的文字记入打字统计，来源 voice；统计关闭时共享入口自己什么也不写。全屏应用前台时里程碑提示音保持安静，与其他统计来源一致。
-        [statistics_directory = config.state_root.u8string()](const std::string &text) {
+        // 原生语音上屏后记录来源 voice 的文字与采集时长；统计关闭时共享入口不写。全屏应用前台时里程碑提示音保持安静，与其他统计来源一致。
+        [statistics_directory = config.state_root.u8string()](const std::string &text, uint64_t milliseconds) {
           record_typing_statistics_async(
               statistics_directory, text, TypingSource::Voice,
               foreground_is_fullscreen(GetForegroundWindow()));
+          record_voice_duration_async(statistics_directory, milliseconds);
         });
     voice_session = voice.get();
     VoiceControllerMailbox voice_controller_mailbox;
@@ -1577,11 +1611,13 @@ int wmain(int argc, wchar_t **argv) {
           return *voice_config;
         },
         [&] { return server.mode_view().has_value(); });
+    CloudClipboardAutoSync cloud_clipboard(config.state_root);
     ClipboardMonitor clipboard_monitor(
         clipboard_history, [&](std::string text) {
+          text = normalize_clipboard_text(std::move(text));
           const auto request = nlohmann::json{
               {"directory", config.state_root.u8string()},
-              {"text", normalize_clipboard_text(std::move(text))}}.dump();
+              {"text", text}}.dump();
           // The shared writer preserves pinned entries, timestamps and the
           // preference/history locking used by the Tauri panel.
           auto reply = msime::host_api::own_string(
@@ -1709,6 +1745,7 @@ int wmain(int argc, wchar_t **argv) {
     auto current_candidate_theme = candidate_theme_values(
         prepared.at("value").at("preferences"));
     std::map<std::string, CandidateThemeResolution> resolved_themes;
+    AppliedSkinStatistics applied_skin_statistics;
     // Package assets by id, read from the catalog once per package and forgotten with the resolved themes.
     std::map<std::string, msime::windows::CandidateSkinAssets> skin_assets;
     auto package_assets = [&](const std::string &id)
@@ -2285,7 +2322,7 @@ int wmain(int argc, wchar_t **argv) {
           std::map<std::string, uint64_t> keys;
           for (const auto &[key, count] : batch.counts)
             keys.emplace(ascii(key), count);
-          record_typing_keys_async(statistics_directory, ascii(batch.day), keys);
+          record_typing_keys_async(statistics_directory, ascii(batch.day), keys, ascii(batch.source));
           return true;
         },
         // TIP 交给应用的键：没有组字时的空格、回车、退格、数字这些不经过会话的按键路径，TIP 单独报来，排进输入队列出按键音、计入连击，不等它执行。按键音和打字特效都关着时不排、不回 "OK"，TIP 就停一阵不发。
@@ -2388,7 +2425,7 @@ int wmain(int argc, wchar_t **argv) {
     // 主桌面的前台呈现方式变化与 QUNS 耗时；候选窗的诊断由所属桌面线程汇总。
     auto logged_presentation = ForegroundPresentation::Windowed;
     bool quns_cost_logged = false;
-    uint64_t tsf_config_applied_revision = 0;
+    msime::windows::TsfConfigDeliveryTracker tsf_config_delivery;
     uint64_t caps_lock_applied_revision = 0;
     // 后台更新检查只在受管理的 Server 里做：预览实例是开发和测试用的，不该替用户联网，也不该弹通知。线程五分钟后第一次调用共享层，之后每小时一次（UpdateNotifier.h）；有新版本时弹一个临时的通知区域气泡，点它和托盘的「关于」一样打开设置窗口的「关于」页。记录放在本用户的目录（UpdateRecordDirectory.h）而不是状态根：安装后的状态根整台机器共用，几个用户共用一份「提醒过哪个构建」会让后登录的用户收不到通知。拿不到这个目录或建不出窗口时只记一条诊断，不影响输入。
     startup_stage = "update_notifier";
@@ -2442,6 +2479,10 @@ int wmain(int argc, wchar_t **argv) {
         notice("Dictionary sync unavailable; continuing without automatic dictionary sync");
       }
     }
+    startup_stage = "settings_sync";
+    SettingsSyncWorker settings_sync;
+    if (production && !settings_sync.start(true, prepared.at("value")))
+      notice("Settings sync unavailable; continuing without automatic settings sync");
     startup_stage = "message_loop";
     while (!stopping.load() && server.failure() == ControllerFailure::None &&
            !candidates.failed() && !clicks.failed() && !pages.failed() &&
@@ -2532,6 +2573,10 @@ int wmain(int argc, wchar_t **argv) {
           }
           candidate_dark_applied = dark;
           candidate_horizontal_applied = candidate_horizontal;
+          if (auto id = applied_skin_statistics.observe(
+                  current_candidate_theme.value("global_theme", std::string("system")),
+                  theme.candidate_skin))
+            record_skin_statistics_async(config.state_root.u8string(), *id);
           candidate_theme_dirty = false;
           ++candidate_settings.appearance_revision;
           ++candidate_theme_generation;
@@ -2594,17 +2639,18 @@ int wmain(int argc, wchar_t **argv) {
       // Push the TSF-local settings whenever they changed, so turning smart
       // punctuation off takes effect on the text being typed now.
       const auto current_tsf_config_revision = tsf_config_revision->snapshot();
-      if (current_tsf_config_revision != tsf_config_applied_revision) {
-        if (const auto view = server.mode_view()) {
-          msime::windows::TsfLocalConfig pending;
-          {
-            std::lock_guard<std::mutex> lock(*tsf_config_mutex);
-            pending = *tsf_config;
-          }
-          if (server.send_tsf_config(pending))
-            if (tsf_config_revision->is_current(current_tsf_config_revision))
-              tsf_config_applied_revision = current_tsf_config_revision;
+      const auto current_tsf_tickets = server.current_tsf_tickets();
+      if (tsf_config_delivery.needs_send(current_tsf_config_revision, current_tsf_tickets)) {
+        // 配置属于每条已注册的 TSF 管道，不依赖当前是否已经建立焦点会话。
+        // 开始菜单、搜索框等宿主可能在 mode_view() 为空时先完成注册；若在这里等待焦点，TIP 会一直保留编译时默认值。
+        msime::windows::TsfLocalConfig pending;
+        {
+          std::lock_guard<std::mutex> lock(*tsf_config_mutex);
+          pending = *tsf_config;
         }
+        if (server.send_tsf_config(pending) &&
+            tsf_config_revision->is_current(current_tsf_config_revision))
+          tsf_config_delivery.mark_sent(current_tsf_config_revision, current_tsf_tickets);
       }
       // One CN/EN state follows the user between applications when the scope
       // is global. Each TSF client keeps its own mode, so a newly focused one
@@ -2813,6 +2859,7 @@ int wmain(int argc, wchar_t **argv) {
       update_notifier->stop();
     // 自动同步同理：正在联网时最多等两秒，之后放手。
     dictionary_sync->stop();
+    settings_sync.stop();
     candidates.stop();
     for (auto &line : candidates.take_diagnostics())
       notice(std::move(line));

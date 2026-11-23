@@ -30,6 +30,7 @@ final class ImeTextEditPanel {
     private final Map<TextEditPanelModel.Action, Button> buttons =
         new EnumMap<>(TextEditPanelModel.Action.class);
     private boolean selecting;
+    private final TextEditEdgeTapPolicy edgeTaps = new TextEditEdgeTapPolicy();
     private Runnable repeatTask;
     private TextTrackpadSettings trackpadSettings;
     private boolean liveTrackpadPreferencesLoaded;
@@ -302,14 +303,71 @@ final class ImeTextEditPanel {
             cell.setToggle(action == TextEditPanelModel.Action.TRACKPAD);
             button = cell;
         } else {
-            button = s.keyboardKey(spec.label(), spec.description(), run);
+            // 全选右上角画「选行」，提示上滑选择当前行；放不下时 TextEditHintButton 自己不画。
+            String hint = TextEditPanelModel.cornerHint(action);
+            button = hint.isEmpty() ? s.keyboardKey(spec.label(), spec.description(), run)
+                : s.keyboardKey(new TextEditHintButton(s, hint), spec.label(), spec.description(), run);
             if (spec.label().length() > 1) KeyboardTypographyPolicy.setKeyTextSize(button, 16);
             if (spec.repeats()) bindRepeat(button, run);
         }
         ViewPolicy.clearPadding(button);
         button.setContentDescription(spec.description());
+        bindUpwardSwipe(button, action);
         buttons.put(action, button);
         return button;
+    }
+
+    /** 文首、文末、全选保留原点击动作；明显上滑时改走行级动作。 */
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private void bindUpwardSwipe(Button button, TextEditPanelModel.Action action) {
+        TextEditPanelModel.Action swipeAction = TextEditPanelModel.upwardSwipeAction(action);
+        if (swipeAction == null) return;
+        final float threshold = s.pixels(TextEditSwipePolicy.THRESHOLD_DP);
+        button.setOnTouchListener(new View.OnTouchListener() {
+            private float downX;
+            private float downY;
+            private boolean claimed;
+
+            @Override public boolean onTouch(View view, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN -> {
+                        downX = event.getX();
+                        downY = event.getY();
+                        claimed = false;
+                        return false;
+                    }
+                    case MotionEvent.ACTION_MOVE -> {
+                        if (event.getPointerCount() != 1) {
+                            claimed = true;
+                            view.setPressed(false);
+                        } else if (!claimed && TextEditSwipePolicy.swipedUp(
+                                threshold, downX, downY, event.getX(), event.getY())) {
+                            claimed = true;
+                            view.setPressed(false);
+                            if (view.getParent() != null)
+                                view.getParent().requestDisallowInterceptTouchEvent(true);
+                        }
+                        return claimed;
+                    }
+                    case MotionEvent.ACTION_UP -> {
+                        if (!claimed && TextEditSwipePolicy.swipedUp(
+                                threshold, downX, downY, event.getX(), event.getY())) claimed = true;
+                        if (!claimed) return false;
+                        claimed = false;
+                        s.imeKeyFeedback.playFeedback(view);
+                        s.countKey(view);
+                        perform(swipeAction);
+                        return true;
+                    }
+                    case MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE -> {
+                        boolean consumed = claimed;
+                        claimed = false;
+                        return consumed;
+                    }
+                    default -> { return claimed; }
+                }
+            }
+        });
     }
 
     private static boolean isCursorMove(TextEditPanelModel.Action action) {
@@ -374,6 +432,7 @@ final class ImeTextEditPanel {
         s.closeToolbarPanels();
         s.closeCandidatePanel();
         selecting = false;
+        edgeTaps.reset();
         populate(s.textEditPanel);
         renderState();
         s.imeStyler.applySkinBackground(s.textEditPanel);
@@ -391,6 +450,7 @@ final class ImeTextEditPanel {
         if (trackpad != null) trackpad.cancel();
         setPreviewActive(false);
         selecting = false;
+        edgeTaps.reset();
         if (s.textEditPanel != null) ViewPolicy.hide(s.textEditPanel);
         coverTopRowForAccessibility(false);
     }
@@ -419,7 +479,15 @@ final class ImeTextEditPanel {
         InputConnection target = s.connection;
         if (target == null) return;
         s.selectionEcho.invalidate();
-        if (action == TextEditPanelModel.Action.SELECT) {
+        boolean edge = action == TextEditPanelModel.Action.DOCUMENT_START
+            || action == TextEditPanelModel.Action.DOCUMENT_END;
+        if (!edge) edgeTaps.reset();
+        if (edge) {
+            // ⇤ ⇥（#11111）：单击立即移到行首、行尾，时间窗口内对同一个键再按一下接着移到文首、文尾。
+            TextEditPanelModel.Action step = edgeTaps.tap(action, SystemClock.uptimeMillis());
+            if (step == action) sendKey(target, TextEditPanelModel.keyCode(step), TextEditPanelModel.metaState(step, selecting));
+            else moveToLineEdge(target, step);
+        } else if (action == TextEditPanelModel.Action.SELECT) {
             selecting = !selecting;
         } else if (action == TextEditPanelModel.Action.SELECT_LINE) {
             selectLine(target);
@@ -449,13 +517,44 @@ final class ImeTextEditPanel {
         renderState();
     }
 
+    /**
+     * ⇤ ⇥ 单击：按换行符找行首、行尾（和选择行同一套读全文的办法），不管屏幕上的自动折行；选择模式下从选区起点延伸过去。读不到全文的输入框（终端、部分 WebView）和密码框退回 Home / End 键，由编辑器自己决定移到哪里。
+     */
+    private void moveToLineEdge(InputConnection target, TextEditPanelModel.Action step) {
+        android.view.inputmethod.ExtractedText extracted =
+            EditorPolicy.password(s.editorInputType) ? null : fullText(target);
+        if (extracted != null && extracted.selectionStart >= 0 && extracted.selectionEnd >= 0) {
+            // ExtractedText 的 selectionEnd 是活动端，selectionStart 是起点，反向选区时前者可能更小。
+            int to = step == TextEditPanelModel.Action.LINE_START
+                ? TextEditLineSelection.lineStart(extracted.text, extracted.selectionEnd)
+                : TextEditLineSelection.lineEnd(extracted.text, extracted.selectionEnd);
+            int from = selecting ? Math.min(extracted.selectionStart, extracted.text.length()) : to;
+            try {
+                if (to >= 0 && target.setSelection(from, to)) return;
+            } catch (RuntimeException ignored) {
+                // 退回按键。
+            }
+        }
+        sendKey(target, TextEditPanelModel.keyCode(step), TextEditPanelModel.metaState(step, selecting));
+    }
+
+    /** 编辑器给的完整文本（从开头起、不是局部更新）；拿不到返回 {@code null}。 */
+    private static android.view.inputmethod.ExtractedText fullText(InputConnection target) {
+        try {
+            android.view.inputmethod.ExtractedText extracted =
+                target.getExtractedText(new android.view.inputmethod.ExtractedTextRequest(), 0);
+            if (extracted == null || extracted.text == null || extracted.startOffset != 0
+                    || extracted.partialStartOffset != -1) return null;
+            return extracted;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
     private void selectLine(InputConnection target) {
         try {
-            android.view.inputmethod.ExtractedTextRequest request =
-                new android.view.inputmethod.ExtractedTextRequest();
-            android.view.inputmethod.ExtractedText extracted = target.getExtractedText(request, 0);
-            if (extracted == null || extracted.text == null || extracted.startOffset != 0
-                    || extracted.partialStartOffset != -1) {
+            android.view.inputmethod.ExtractedText extracted = fullText(target);
+            if (extracted == null) {
                 s.notice("当前输入框不支持选择行");
                 return;
             }
@@ -474,8 +573,8 @@ final class ImeTextEditPanel {
     }
 
     /** 复制始终交给编辑器；提取结果只保留选区元数据，用于核对全选和恢复原位置。 */
-    void copyAllFromGesture() {
-        if (!canSwipeCopyAll()) return;
+    boolean copyAllFromGesture() {
+        if (!canSwipeCopyAll()) return false;
         InputConnection target = s.connection;
         s.selectionEcho.invalidate();
         boolean copied = EditorCopyAll.copy(new EditorCopyAll.Editor() {
@@ -501,7 +600,7 @@ final class ImeTextEditPanel {
                 catch (RuntimeException ignored) { return false; }
             }
         });
-        if (!copied) s.notice("当前输入框不支持复制全文");
+        return copied;
     }
 
     /**
@@ -722,6 +821,8 @@ final class ImeTextEditPanel {
         if (target == null) return false;
         s.selectionEcho.invalidate();
         boolean extend = selecting || steps.selecting();
+        boolean haptics = trackpadSettings != null && trackpadSettings.haptics() && s.hapticsEnabled;
+        int sent = 0;
         // 越过文档首尾的步数在这里扣掉（#10141），被扣掉的步不发键也不震动，手势照常继续。
         TextCursorEdgePolicy.Plan plan = cursorPlan(target, steps.horizontal(), steps.vertical(), extend);
         TextEditPanelModel.Action horizontal = plan.horizontal() < 0 ? TextEditPanelModel.Action.LEFT : TextEditPanelModel.Action.RIGHT;
@@ -730,11 +831,14 @@ final class ImeTextEditPanel {
             int count = action == horizontal ? Math.abs(plan.horizontal()) : Math.abs(plan.vertical());
             for (int index = 0; index < count; index++) {
                 if (s.connection != target || !sendKey(target, TextEditPanelModel.keyCode(action),
-                        TextEditPanelModel.metaState(action, extend))) return false;
-                if (trackpadSettings != null && trackpadSettings.haptics() && s.hapticsEnabled)
-                    trackpad.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+                        TextEditPanelModel.metaState(action, extend))) {
+                    if (haptics) KeyboardHaptics.playSteps(s.vibrator, trackpad, s.hapticStrength, sent);
+                    return false;
+                }
+                sent++;
             }
         }
+        if (haptics) KeyboardHaptics.playSteps(s.vibrator, trackpad, s.hapticStrength, sent);
         refreshPreview();
         return true;
     }
@@ -785,6 +889,7 @@ final class ImeTextEditPanel {
         InputConnection next = s.connection;
         selectionReads.cancel();
         selectionVersion.reset();
+        edgeTaps.reset();
         if (trackpad != null) trackpad.retarget(previous, next);
         if (shortcutTouch != null) shortcutTouch.retarget(previous, next);
         if (previewActive) setPreviewActive(true);

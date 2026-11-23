@@ -12,6 +12,7 @@
 #include "../HostConfiguration.h"
 #include "../HostSessionMaintenance.h"
 #include "../HostSessionStart.h"
+#include "../HostCandidateFallback.h"
 #include "../../common/DictionaryQuiesceLease.h"
 #include <msctf.h>
 #include <string>
@@ -213,7 +214,11 @@ bool CCompositionProcessorEngine::InitializeHostSession(const std::string &optio
 {
     if (!_hostEngineAdapter)
         _hostEngineAdapter = std::make_unique<msime::tsf::EngineSessionAdapter>();
-    return msime::tsf::create_host_session(*_hostEngineAdapter, options, preferenceSnapshot, error);
+    BOOL fullwidth = FALSE;
+    if (_pOwnerThreadMgr)
+        CCompartment(_pOwnerThreadMgr, _tfClientId, Global::MetasequoiaIMEGuidCompartmentDoubleSingleByte)
+            ._GetCompartmentBOOL(fullwidth);
+    return msime::tsf::create_host_session(*_hostEngineAdapter, options, preferenceSnapshot, error, fullwidth != FALSE);
 }
 
 bool CCompositionProcessorEngine::RefreshHostSessionForDictionaryMaintenance(bool composing)
@@ -607,6 +612,25 @@ void CCompositionProcessorEngine::GetCandidateList(_Inout_ CMetasequoiaImeArray<
                     item->_EngineGeneration = result.view.generation;
                     item->_EngineIndex = candidate.index;
                     item->_EngineHighlighted = candidate.highlighted;
+                }
+            }
+            if (result.view.candidates.empty())
+            {
+                const auto fallback = msime::tsf::HostCandidateFallback(result.view);
+                if (!fallback.empty())
+                {
+                    const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, fallback.data(),
+                                                          static_cast<int>(fallback.size()), nullptr, 0);
+                    std::wstring text(static_cast<size_t>(length > 0 ? length : 0), L'\0');
+                    if (length > 0)
+                        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, fallback.data(),
+                                            static_cast<int>(fallback.size()), text.data(), length);
+                    auto *item = pCandidateList->Append();
+                    if (item)
+                    {
+                        item->_ItemString.Set(text.c_str(), text.size());
+                        item->_FindKeyCode.Set(text.c_str(), text.size());
+                    }
                 }
             }
             return;
@@ -1610,8 +1634,12 @@ HRESULT CCompositionProcessorEngine::CompartmentCallback(_In_ void *pv, REFGUID 
         CCompartment CompartmentDoubleSingleByte(pThreadMgr, fakeThis->_tfClientId,
                                                  Global::MetasequoiaIMEGuidCompartmentDoubleSingleByte);
         CompartmentDoubleSingleByte._GetCompartmentBOOL(isDoubleSingleByte);
-        // 0: halfwidth, 1: fullwidth
-        // SendDoubleSingleByteSwitchEventToUIProcessViaNamedPipe(isDoubleSingleByte ? 1 : 0);
+        // TIP 本地回车、标点与 Server 使用同一个宽度状态。
+        if (auto *host = fakeThis->GetHostEngineAdapter(); host && host->valid())
+        {
+            std::string ignored, error;
+            (void)host->character_width(isDoubleSingleByte != FALSE, &ignored, &error);
+        }
         if (ownerWindow && IsWindow(ownerWindow))
         {
             PostMessage(ownerWindow, WM_UpdateDoubleSingleByte, (WPARAM)(isDoubleSingleByte ? 1 : 0), 0);
@@ -2561,8 +2589,9 @@ BOOL CCompositionProcessorEngine::IsVirtualKeyNeed( //
             case VK_RETURN:
                 if (pKeyState)
                 {
-                    pKeyState->Category = CATEGORY_COMPOSING;
-                    pKeyState->Function = FUNCTION_FINALIZE_CANDIDATELIST;
+                    // 空候选仍有可编辑原文，回车须提交它，不能按空列表选词后取消组字。
+                    pKeyState->Category = CATEGORY_CANDIDATE;
+                    pKeyState->Function = FUNCTION_FINALIZE_CANDIDATELISTForVKReturn;
                 }
                 return TRUE;
             case VK_ESCAPE:

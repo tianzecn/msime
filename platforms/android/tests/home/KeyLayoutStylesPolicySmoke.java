@@ -1,3 +1,4 @@
+import app.msime.android.FourteenKeyLetterWidths;
 import app.msime.android.KeyboardActionRow;
 import app.msime.android.KeyboardLayout;
 import app.msime.android.KeyboardScheme;
@@ -13,7 +14,7 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * 「按键布局」子页的规则（与 iOS、共享设置页同一份规格）：分段列哪几类、默认停在哪一类，每类的胶囊名字和顺序、选样式写哪一项偏好，高亮集合，说明的显示与隐藏，数字行只画在 26 和 14/18 键上，整块预览的键序、份额和跨行取自键盘的表，「26 键「符」与「123」互换」打开后预览底行 符 在 123 左边并高亮这两键，「中/英键放在空格左边」打开后三类预览底行的中/英排到空格（和贴着空格的标点）左边并高亮它，「数字键盘」一组胶囊的名字、顺序和写法，以及两行左侧符号的标题、摘要、编辑页说明和 9 键预览的左列（#10223）。读写偏好和画图的那一半在 `KeyLayoutStylesPage`、`KeyLayoutPreview` 里，要设备，这里跑不了。
+ * 「按键布局」子页的规则（与 iOS、共享设置页同一份规格）：分段列哪几类、默认停在哪一类，每类的胶囊名字和顺序、选样式写哪一项偏好，高亮集合，说明的显示与隐藏，数字行只画在 26 和 14/18 键上，整块预览的键序、份额和跨行取自键盘的表，「26 键「符」与「123」互换」打开后预览底行 符 在 123 左边并高亮这两键，「中/英键放在空格左边」打开后三类预览底行的中/英排到空格（和贴着空格的标点）左边并高亮它，「数字键盘」一组胶囊的名字、顺序和写法，14/18 键「字母键宽度」两种分法的预览（#11051），以及两行左侧符号的标题、摘要、编辑页说明和 9 键预览的左列（#10223）。读写偏好和画图的那一半在 `KeyLayoutStylesPage`、`KeyLayoutPreview` 里，要设备，这里跑不了。
  */
 public final class KeyLayoutStylesPolicySmoke {
     public static void main(String[] arguments) {
@@ -25,6 +26,7 @@ public final class KeyLayoutStylesPolicySmoke {
         numberRow();
         twentySixKeyboard();
         fourteenKeyboard();
+        fourteenLetterWidths();
         nineKeyboard();
         symbolFirst();
         languageLeft();
@@ -173,7 +175,7 @@ public final class KeyLayoutStylesPolicySmoke {
                 "26-key bottom row " + style);
         }
         check(faces(KeyLayoutStylesPolicy.keyboard(Kind.TWENTY_SIX, Row.STANDARD, false, false).get(3))
-            .equals(List.of("123", "符", "空格", "，", "中", "↵")), "standard bottom row faces");
+            .equals(List.of("123", "符", "。", "空格", "，", "中", "↵")), "standard bottom row faces");
         check(faces(KeyLayoutStylesPolicy.keyboard(Kind.TWENTY_SIX, Row.LONG_SPACE, false, false).get(3))
             .equals(List.of("123", "，", "空格", "中", "↵")), "long space still reads 空格");
         Key enter = rows.get(3).get(rows.get(3).size() - 1);
@@ -184,17 +186,15 @@ public final class KeyLayoutStylesPolicySmoke {
     private static void fourteenKeyboard() {
         List<List<Key>> fourteen = KeyLayoutStylesPolicy.keyboard(Kind.FOURTEEN, Row.STANDARD, false, false);
         check(fourteen.size() == 4, "three letter rows and the bottom row");
-        check(faces(fourteen.get(0)).equals(List.of("，", "QW", "ER", "TY", "UI", "OP")), "14-key first row with the sidebar");
-        check(faces(fourteen.get(1)).equals(List.of("。", "AS", "DF", "GH", "JK", "L")), "14-key second row");
-        check(faces(fourteen.get(2)).equals(List.of("？", "符", "ZX", "CV", "BN", "M", "⌫")), "14-key third row is 符 … ⌫");
-        for (int index = 0; index < 3; index++) {
-            List<Key> row = fourteen.get(index);
-            check(near(row.get(0).weight(), .7f), "sidebar keeps the keyboard's share on row " + index);
-            check(near(sum(row) - row.get(0).weight(), 3.8f), "letters fill the keyboard's letter column on row " + index);
-        }
-        // 14 键第三行：符 和 ⌫ 1.4 份，字母键两份，换算到字母列里比例不变。
+        // 14 键和 18 键一样没有左侧符号栏（#11040），三行字母从同一左边界铺满整行。
+        check(faces(fourteen.get(0)).equals(List.of("QW", "ER", "TY", "UI", "OP")), "14-key first row has no sidebar");
+        check(faces(fourteen.get(1)).equals(List.of("AS", "DF", "GH", "JK", "L")), "14-key second row");
+        check(faces(fourteen.get(2)).equals(List.of("符", "ZX", "CV", "BN", "M", "⌫")), "14-key third row is 符 … ⌫");
+        for (int index = 0; index < 3; index++)
+            check(near(sum(fourteen.get(index)), 1f), "14-key letters fill row " + index);
+        // 14 键等宽第三行：符 和 ⌫ 与 26 键的 ⇧、⌫ 同宽（1.5 份），字母键平分中间（1.75 份），换算到整行里比例不变。
         List<Key> third = fourteen.get(2);
-        check(near(third.get(1).weight() / third.get(2).weight(), 1.4f / 2f), "14-key edge keys keep 1.4 : 2");
+        check(near(third.get(0).weight() / third.get(1).weight(), 1.5f / 1.75f), "14-key edge keys keep 1.5 : 1.75");
         for (Row style : Kind.FOURTEEN.rows) {
             List<List<Key>> rows = KeyLayoutStylesPolicy.keyboard(Kind.FOURTEEN, style, false, false);
             sameEntries(rows.get(3), KeyboardActionRow.designEntries(KeyboardLayout.FOURTEEN_KEY_LAYOUT, false, false, false, false, style),
@@ -205,8 +205,47 @@ public final class KeyLayoutStylesPolicySmoke {
         List<Key> middle = eighteen.get(1);
         check(faces(middle).equals(List.of("A", "SD", "FG", "H", "JK", "L")), "18-key second row has no indent");
         check(faces(eighteen.get(2)).equals(List.of("符", "Z", "XC", "V", "BN", "M", "⌫")), "18-key third row");
-        check(eighteen.get(1).get(0).id().equals("EighteenA") && fourteen.get(1).get(1).id().equals("FourteenAS"),
+        check(eighteen.get(1).get(0).id().equals("EighteenA") && fourteen.get(1).get(0).id().equals("FourteenAS"),
             "letter keys carry the keyboard's ids");
+    }
+
+    /** 14/18 键字母键宽度（#11051）：等宽就是原来的预览；宽窄的份额与键盘的 FourteenKeyLetterWidths.plan 相同，第二行两端是只占宽度的空白。 */
+    private static void fourteenLetterWidths() {
+        FourteenKeyLetterWidths.Mode equal = FourteenKeyLetterWidths.Mode.EQUAL;
+        FourteenKeyLetterWidths.Mode varied = FourteenKeyLetterWidths.Mode.VARIED;
+        for (boolean eighteen : new boolean[] {false, true})
+            for (Row style : Kind.FOURTEEN.rows)
+                check(KeyLayoutStylesPolicy.keyboard(Kind.FOURTEEN, style, true, eighteen, false, false, List.of(), equal)
+                    .equals(KeyLayoutStylesPolicy.keyboard(Kind.FOURTEEN, style, true, eighteen, false, false, List.of())),
+                    "等宽 draws today's 14/18-key preview: " + style + (eighteen ? " 18" : " 14"));
+
+        List<List<Key>> eighteen = KeyLayoutStylesPolicy.keyboard(Kind.FOURTEEN, Row.STANDARD, false, true, false, false,
+            List.of(), varied);
+        List<Key> middle = eighteen.get(1);
+        check(faces(middle).equals(List.of("", "A", "SD", "FG", "H", "JK", "L", "")), "18-key 宽窄 row 2 has a blank at each end");
+        check(middle.get(0).rows() == 0 && middle.get(0).id().isEmpty() && middle.get(7).rows() == 0,
+            "the blanks only take width, like the keyboard's spacers");
+        check(near(middle.get(0).weight() / sum(middle), .0625f), "each 18-key blank is 6.25% of the row");
+        check(near(eighteen.get(0).get(0).weight(), middle.get(1).weight()) && near(eighteen.get(0).get(1).weight(),
+            middle.get(2).weight()), "18-key 宽窄 keys of one kind are the same width on every row");
+        check(near(eighteen.get(0).get(0).weight() / eighteen.get(0).get(1).weight(), .75f), "Q is 0.75 of WE");
+        List<Key> third = eighteen.get(2);
+        check(faces(third).equals(List.of("符", "Z", "XC", "V", "BN", "M", "⌫")), "18-key 宽窄 row 3 keeps 符 … ⌫");
+        check(near(third.get(0).weight() / sum(third), .875f / 6f), "18-key 符 takes what row 3 leaves");
+
+        List<List<Key>> fourteen = KeyLayoutStylesPolicy.keyboard(Kind.FOURTEEN, Row.STANDARD, false, false, false, false,
+            List.of(), varied);
+        List<Key> second = fourteen.get(1);
+        check(faces(second).equals(List.of("", "AS", "DF", "GH", "JK", "L", "")), "14-key 宽窄 row 2: blank, letters, blank");
+        for (int index = 0; index < 3; index++)
+            check(near(sum(fourteen.get(index)), 1f), "14-key 宽窄 row " + index + " fills the row without a sidebar");
+        check(near(fourteen.get(0).get(0).weight(), second.get(1).weight()),
+            "14-key 宽窄 pairs are the same width on every row");
+        check(near(second.get(5).weight() / second.get(4).weight(), .75f), "14-key L is 0.75 of JK");
+
+        for (Kind kind : List.of(Kind.TWENTY_SIX, Kind.NINE))
+            check(KeyLayoutStylesPolicy.keyboard(kind, Row.STANDARD, false, false, false, false, List.of(), varied)
+                .equals(KeyLayoutStylesPolicy.keyboard(kind, Row.STANDARD, false, false)), kind + " ignores letter widths");
     }
 
     private static void nineKeyboard() {
@@ -236,7 +275,7 @@ public final class KeyLayoutStylesPolicySmoke {
         check(TouchKeyStyle.SYMBOL_FIRST_PREFERENCE.equals("touch_twenty_six_symbol_first"), "the swap writes its shared preference");
         // 打开后 26 键有 符 的样式（标准、逗号句号）把 符 排到 123 左边，份额与键盘按同一条规则排的底行相同。
         check(faces(KeyLayoutStylesPolicy.keyboard(Kind.TWENTY_SIX, Row.STANDARD, false, false, true).get(3))
-            .equals(List.of("符", "123", "空格", "，", "中", "↵")), "standard bottom row puts 符 before 123");
+            .equals(List.of("符", "123", "。", "空格", "，", "中", "↵")), "standard bottom row puts 符 before 123");
         check(faces(KeyLayoutStylesPolicy.keyboard(Kind.TWENTY_SIX, Row.COMMA_PERIOD, false, false, true).get(3)).subList(0, 2)
             .equals(List.of("符", "123")), "comma-period bottom row puts 符 before 123");
         for (Row style : Kind.TWENTY_SIX.rows) {
@@ -283,7 +322,7 @@ public final class KeyLayoutStylesPolicySmoke {
         check(TouchKeyStyle.LANGUAGE_LEFT_TITLE.equals("中/英键放在空格左边")
             && TouchKeyStyle.LANGUAGE_LEFT_NOTE.equals("中/英 排到空格左边，逗号、句号仍紧挨空格。"), "toggle title and note");
         check(faces(KeyLayoutStylesPolicy.keyboard(Kind.TWENTY_SIX, Row.STANDARD, false, false, false, true).get(3))
-            .equals(List.of("123", "符", "中", "空格", "，", "↵")), "26 standard puts 中 before the space");
+            .equals(List.of("123", "符", "中", "。", "空格", "，", "↵")), "26 standard puts 中 before 。 and the space");
         check(faces(KeyLayoutStylesPolicy.keyboard(Kind.TWENTY_SIX, Row.COMMA_PERIOD, false, false, false, true).get(3))
             .equals(List.of("123", "符", "中", "，", "空格", "。", "↵")), "26 comma-period keeps ， against the space");
         check(faces(KeyLayoutStylesPolicy.keyboard(Kind.TWENTY_SIX, Row.LONG_SPACE, false, false, false, true).get(3))
@@ -291,7 +330,7 @@ public final class KeyLayoutStylesPolicySmoke {
         check(faces(KeyLayoutStylesPolicy.keyboard(Kind.TWENTY_SIX, Row.EMOJI, false, false, false, true).get(3))
             .equals(List.of("123", "😀", "中", "空格", "，", "↵")), "26 emoji");
         check(faces(KeyLayoutStylesPolicy.keyboard(Kind.TWENTY_SIX, Row.STANDARD, false, false, true, true).get(3))
-            .equals(List.of("符", "123", "中", "空格", "，", "↵")), "the swap and 中 on the left combine");
+            .equals(List.of("符", "123", "中", "。", "空格", "，", "↵")), "the swap and 中 on the left combine");
         check(faces(last(KeyLayoutStylesPolicy.keyboard(Kind.FOURTEEN, Row.STANDARD, false, false, false, true)))
             .equals(List.of("123", "中", "，", "空格", "。", "↵")), "14/18 standard");
         check(faces(last(KeyLayoutStylesPolicy.keyboard(Kind.NINE, Row.STANDARD, false, false, false, true)))

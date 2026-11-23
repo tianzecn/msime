@@ -61,6 +61,18 @@ if ($editionEntry.Count -ne 1) {
     throw "版本 $Edition 在 shared/contracts/editions.json 里没有 Windows 标识"
 }
 $hostDllName = [string]$editionEntry[0].platforms.windows.host_dll
+$tipHostDllName = [IO.Path]::GetFileNameWithoutExtension($hostDllName) + '_tip.dll'
+$defaultScheme = [string]$editionEntry[0].default_scheme
+# 现代 Windows 包把可选的日文和五笔资源放到共享资源包目录；日文版与五笔版的默认方案必须随包可用，Win7 宿主没有这套资源包入口，继续带完整词库。
+$omitOnDemandNames = @()
+if ($Windows7Architecture -eq '') {
+    if ($defaultScheme -ne 'japanese') {
+        $omitOnDemandNames += @('msime-japanese.dat', 'msime-mozc_dictionary_oss_README.txt', 'msime-mozc_LICENSE.txt')
+    }
+    if ($defaultScheme -ne 'wubi') {
+        $omitOnDemandNames += 'msime-wubi.db'
+    }
+}
 # full 的资源锁是原文件本身，其他版本的是 scripts/editions.py gen-locks 生成的子集（与 client-core 的 Edition::resource_lock 一致）。
 $resourceLock = if ($Edition -eq 'full') {
     Join-Path $RepoRoot 'resources/desktop-dictionary.lock.json'
@@ -68,6 +80,8 @@ $resourceLock = if ($Edition -eq 'full') {
     Join-Path $RepoRoot "resources/editions/$Edition.lock.json"
 }
 $languageDictionaryNames = @($editionEntry[0].language_dictionaries)
+# 现代 Windows 包把语言词库也放到共享资源包目录；设备验收和需要完整内置词库的构建通过 MSIME_REQUIRE_LANGUAGE_DICTIONARIES=1 明确保留它们。Win7 宿主没有资源包入口，继续带齐。
+$omitLanguageDictionaries = $Windows7Architecture -eq '' -and $env:MSIME_REQUIRE_LANGUAGE_DICTIONARIES -ne '1'
 # 落定重排模型（settled-model）和手写模型（Zinnia handwriting-zh_CN.model）不进安装包：设置应用按 resources/settled-model.lock.json 和 resources/handwriting-model.lock.json 把它们下载到 DataDir\resource-packs（手写模型连同它的 LGPL-2.1 许可证一起下载）。
 # 非英文离线释义（offline-glosses/zh-<语言>.db）按中文候选查释义，只给提供中文方案的版本（版本表 features.offline_glosses，scripts/test-editions.py 检查它等于版本是否提供中文方案）。日文、越南文和藏文版不装。
 $editionOfflineGlosses = [bool]$editionEntry[0].features.offline_glosses
@@ -162,6 +176,8 @@ $tsf64WerHelper = Join-Path (Split-Path -Parent $tsf64Release) $werHelperName
 $tsfArm64WerHelper = Join-Path $tsfArm64Directory $werHelperName
 $tsf32Host = Join-Path (Split-Path -Parent $tsf32Release) $hostDllName
 $tsf64Host = Join-Path (Split-Path -Parent $tsf64Release) $hostDllName
+$tsf32TipHost = Join-Path (Split-Path -Parent $tsf32Release) $tipHostDllName
+$tsf64TipHost = Join-Path (Split-Path -Parent $tsf64Release) $tipHostDllName
 $factoryConfig = Join-Path $PSScriptRoot 'config.default.toml'
 $iconSource = Join-Path $PSScriptRoot 'assets\icons'
 $audioSource = Join-Path $PSScriptRoot 'assets\audios'
@@ -218,9 +234,20 @@ foreach ($hostDll in @($tsf32Host) + @($(if ($Windows7Architecture -ne 'x86') { 
         throw "缺少对应架构 TSF 的 $hostDllName"
     }
 }
+if ($Windows7Architecture -eq '') {
+    foreach ($hostDll in @($tsf32TipHost, $tsf64TipHost)) {
+        if (-not (Test-Path -LiteralPath $hostDll -PathType Leaf)) {
+            throw "缺少对应架构 TSF 的 $tipHostDllName"
+        }
+    }
+}
 # TIP 的运行时 DLL。x86 输出目录里只有 32 位 TIP 的构建产物、它的宿主 DLL 和 Copy-RuntimeDependencies.ps1 放进去的 vcpkg DLL，所以其中其他 DLL 都是 TIP 的依赖。x64 输出目录与 Server、自包含的 WinUI 设置程序和语音运行时共用，整个复制会在 64 位 TIP 旁边多放一份 Windows App SDK 和 onnxruntime/sherpa；两个前缀装的是同一份 vcpkg 清单，所以 64 位 TIP 取 32 位 TIP 旁边那些名字，每一个都必须在它旁边存在。
 # 别的版本的宿主 DLL 永远不是本版本 TIP 的依赖。
-$editionHostDllNames = @($editionTable.editions | Where-Object { $null -ne $_.platforms.windows } | ForEach-Object { [string]$_.platforms.windows.host_dll })
+$editionHostDllNames = @($editionTable.editions | Where-Object { $null -ne $_.platforms.windows } | ForEach-Object {
+    $name = [string]$_.platforms.windows.host_dll
+    $name
+    [IO.Path]::GetFileNameWithoutExtension($name) + '_tip.dll'
+})
 $tsf32Dependencies = @(); $tsf64Dependencies = @()
 if ($Windows7Architecture -eq '') {
 $tsf32Dependencies = @(
@@ -238,8 +265,9 @@ $tsf64Dependencies = @(
     }
 )
 }
-# 安装器从 tsf_dll\64 那一份把 x64 宿主 DLL 和这些依赖装进 Server 目录，包里只存一份；Server 输出里同名却内容不同的文件会被它悄悄替换，所以在替换任何旧的暂存内容之前就在这里拒绝。
-foreach ($shared in @($(if ($Windows7Architecture -eq 'x86') { $tsf32Host } else { $tsf64Host })) + $tsf64Dependencies) {
+# 安装器从 tsf_dll\64 那一份把 x64 普通宿主、TSF 静态 CRT 宿主和这些依赖装进 Server 目录，包里只存一份；Server 输出里同名却内容不同的文件会被它悄悄替换，所以在替换任何旧的暂存内容之前就在这里拒绝。
+foreach ($shared in @($(if ($Windows7Architecture -eq 'x86') { $tsf32Host } else { $tsf64Host })) +
+    @($(if ($Windows7Architecture -eq '') { $tsf64TipHost })) + $tsf64Dependencies) {
     $serverCopy = Join-Path $serverRelease (Split-Path -Leaf $shared)
     if ((Test-Path -LiteralPath $serverCopy -PathType Leaf) -and
         (Get-FileHash -LiteralPath $serverCopy).Hash -ne (Get-FileHash -LiteralPath $shared).Hash) {
@@ -272,9 +300,12 @@ Assert-PathExists -LiteralPath $license -Description '许可证 LICENSE'
 $desktopResources = @()
 if (-not $Light) {
     # Check pinned bytes before staging reads them.
-    $desktopResources = @(& (Join-Path $PSScriptRoot 'Get-VerifiedDesktopResources.ps1') `
+    $verifiedDesktopResources = @(& (Join-Path $PSScriptRoot 'Get-VerifiedDesktopResources.ps1') `
         -SourceDirectory $resourceSource `
         -ManifestPath $resourceLock)
+    $desktopResources = @($verifiedDesktopResources | Where-Object {
+        (Split-Path -Leaf $_) -notin $omitOnDemandNames
+    })
     Assert-PathExists -LiteralPath $factoryConfig -Description '出厂配置 default_config\config.default.toml'
     Assert-PathExists -LiteralPath $helpcodeSource -Description '辅助码目录'
     if (-not (Get-ChildItem -LiteralPath $helpcodeSource -File -Filter '*.txt')) {
@@ -413,7 +444,8 @@ if (-not $Light) {
     # that only passed its preflight hash check.
     $null = & (Join-Path $PSScriptRoot 'Get-VerifiedDesktopResources.ps1') `
         -SourceDirectory $targetResources `
-        -ManifestPath $resourceLock
+        -ManifestPath $resourceLock `
+        -OmitNames $omitOnDemandNames
 }
 # 非英文的候选释义（scripts/build_offline_glosses.py），每种目标语言一个 zh-<lang>.db，装在 resources 旁边而不是里面：校验过的资源目录必须与词库锁完全一致，Engine 也到这个同级目录找它们。可选；没有时候选释义只有英文。
 $glossesSource = Join-Path $RepoRoot 'target/offline-glosses'
@@ -501,7 +533,7 @@ if (-not $Light) {
         }
     }
 }
-# 粤拼、注音和笔画词库（scripts/fetch_language_dictionaries.py 下载到 target/language-dictionaries，版本由 resources/language-dictionaries.lock.json 固定），和译文一样装在 resources 旁边：host-api 在那里找到 language-dictionaries 并写进运行时配置。可选；缺少词库时对应方案显示为不可用并退回上次的中文方案，越南文和藏文不需要数据。每个词库只随它的授权文本一起分发，授权文本必须跟着数据走。设置 MSIME_REQUIRE_LANGUAGE_DICTIONARIES=1 时，没有带上 resources/language-dictionaries.lock.json 固定的每一个词库的包会失败。
+# 粤拼、注音和笔画词库（scripts/fetch_language_dictionaries.py 下载到 target/language-dictionaries，版本由 resources/language-dictionaries.lock.json 固定），和译文一样装在 resources 旁边：host-api 在那里找到 language-dictionaries 并写进运行时配置。现代 Windows 发布包默认不暂存它们，设置应用按需下载；Win7 和显式设置 MSIME_REQUIRE_LANGUAGE_DICTIONARIES=1 的构建照旧随包暂存。缺少词库时对应方案由资源包服务保持可选，越南文和藏文不需要数据。每个词库只随它的授权文本一起分发，授权文本必须跟着数据走。
 $languagesSource = Join-Path $RepoRoot 'target/language-dictionaries'
 $languagesTarget = Join-Path $targetServer 'language-dictionaries'
 if (Test-Path -LiteralPath $languagesTarget) {
@@ -511,7 +543,7 @@ if (-not $Light) {
     $stagedLanguages = @()
     foreach ($pair in @(@('msime-cantonese.db', 'msime-rime_cantonese_LICENSE.txt'), @('msime-zhuyin.db', 'msime-libchewing_data_LICENSE.txt'), @('msime-stroke.db', 'msime-rime_stroke_LICENSE.txt'))) {
         # 只带本版本的方案用得到的语言词库（版本表 language_dictionaries）。
-        if ($languageDictionaryNames -notcontains $pair[0]) { continue }
+        if ($omitLanguageDictionaries -or $languageDictionaryNames -notcontains $pair[0]) { continue }
         $database = Join-Path $languagesSource $pair[0]
         # 不能叫 $license：那是仓库的 GPL LICENSE，下面要复制成安装包的 LICENSE.txt。以前循环复用这个名字，LICENSE.txt 被换成最后一份语言词库的授权文本（full 是 rime-stroke 的），词库不在时打包则因找不到那份文件而失败。
         $languageLicense = Join-Path $languagesSource $pair[1]
@@ -605,7 +637,9 @@ Get-ChildItem -LiteralPath $targetServer -Recurse -File |
     } |
     Remove-Item -Force
 # CI 里 Server 输出目录同时也是 x64 TIP 的构建目录。TIP 和它的符号暂存在 tsf_dll\64 下，只从版本目录加载；宿主 DLL 和 TIP 的运行时 DLL 也从同一份 tsf_dll\64 进入 Server 目录（msime_setup.iss），所以它们都不重复暂存。Build-Client.ps1 也把宿主 DLL 的 PDB 留在这里；Collect-Symbols.ps1 直接从构建输出取它打进符号包，所以它完全不暂存。
-$sharedRemoval = if ($Windows7Architecture -eq '') { @($hostDllName,'msime_host_api.pdb') + @($tsf64Dependencies | ForEach-Object { Split-Path -Leaf $_ }) } else { @('windows7-runtime-closure.json','windows7-imports.txt','files.txt') }
+$sharedRemoval = if ($Windows7Architecture -eq '') {
+    @($hostDllName, $tipHostDllName, 'msime_host_api.pdb', 'msime_host_api_tip.pdb') + @($tsf64Dependencies | ForEach-Object { Split-Path -Leaf $_ })
+} else { @('windows7-runtime-closure.json','windows7-imports.txt','files.txt') }
 foreach ($name in @('MetasequoiaImeTsf.dll', 'MetasequoiaImeTsf.pdb', $werHelperName, 'MetasequoiaImeCrashWer.pdb') + $sharedRemoval) {
     $staged = Join-Path $targetServer $name
     if (Test-Path -LiteralPath $staged -PathType Leaf) { Remove-Item -LiteralPath $staged -Force }
@@ -634,6 +668,8 @@ Copy-Item -LiteralPath $tsf64Release -Destination $targetTsf64 -Force
 Copy-Item -LiteralPath $tsf64Pdb -Destination $targetTsf64 -Force
 Copy-Item -LiteralPath $tsf32Host -Destination $targetTsf32 -Force
 Copy-Item -LiteralPath $tsf64Host -Destination $targetTsf64 -Force
+Copy-Item -LiteralPath $tsf32TipHost -Destination $targetTsf32 -Force
+Copy-Item -LiteralPath $tsf64TipHost -Destination $targetTsf64 -Force
 # Arm64X TIP 的 ARM64EC 那一半导入 x64 宿主，它由 tsf_dll\64 那一份装进同一个版本目录；这里放 TIP、WER helper 和 ARM64 宿主，均静态链接 C 运行时。
 Copy-Item -LiteralPath $tsfArm64Release, $tsfArm64Pdb, $tsfArm64Host, $tsfArm64WerHelper -Destination $targetTsfArm64 -Force
 # Build-Client 把检查过架构的发布依赖收集到 TIP 旁边；只复制上面列出的那些，绝不复制共用 x64 目录里的其余文件。

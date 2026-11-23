@@ -4,6 +4,16 @@ import UIKit
 final class KeyboardKeyButton: UIButton {
   static let glossColumns: CGFloat = 3
 
+  /// 删除键的读屏激活不经过触摸按压；显式执行一次，避免伪造松手事件。
+  var onAccessibilityActivate: (() -> Void)?
+
+  override func accessibilityActivate() -> Bool {
+    guard let onAccessibilityActivate else { return super.accessibilityActivate() }
+    guard isEnabled else { return false }
+    onAccessibilityActivate()
+    return true
+  }
+
   static func glossColumnWidth(
     visible: CGFloat, spacing: CGFloat, insets: NSDirectionalEdgeInsets
   ) -> CGFloat {
@@ -217,6 +227,7 @@ final class KeyboardKeyButton: UIButton {
       removePressPreview()
       resetCornerHint()
       _ = nineKeySwipe.finish()
+      _ = nineKeyFlick.finish()
       restoreNineKeySwipeFace()
       touchDownLocation = nil
       pressFedBack = false
@@ -261,6 +272,8 @@ final class KeyboardKeyButton: UIButton {
   var cornerHintSwipeDirection: KeyboardLayoutPreference.SwipeDirection = .up
   /// 为真时上滑、下滑都输入角标，不看 `cornerHintSwipeDirection`，纵向位移还要大于横向，按满 `cornerHintHoldDelay` 还没滑出去就不再起滑动（`SwipeHintPolicy.swipedEitherWay`）。「长空格」的逗号用它，与 Android 的 `ImeBottomRow.bindCommaSwipe` 一致。
   var cornerHintSwipesEitherWay = false
+  /// 14/18 键同时保留双字母横滑，因此纵向角标滑动必须明显强于横向移动；26 键保持原有判定。
+  var cornerHintRequiresVerticalDominance = false
   /// 按住是否输入角标。为假时角标只靠滑动输入，按住留给按键自己的长按菜单（`menu`），例如 14 键「长空格」的逗号：上滑或下滑输入句号，长按仍打开常用标点。
   var holdsCornerHint = true
 
@@ -340,6 +353,15 @@ final class KeyboardKeyButton: UIButton {
 
   /// 当前这次触摸已经判出九键滑动。
   var nineKeySwipeGesture: NineKeySwipePolicy.Gesture { nineKeySwipe.gesture }
+  /// 九键字母层的前三个字母；为空时不接四向 flick。
+  var nineKeyFlickLetters: String?
+  /// 当前触摸是否仍处在全拼九键字母层；符号层、九键双拼、光标手势和读屏不接 flick。
+  var nineKeyFlickEnabled: (() -> Bool)?
+  /// 九键 flick 的共享判定阈值。
+  var nineKeyFlickThreshold: (() -> CGFloat)?
+  /// 九键 flick 松手时输入的字母。
+  var onNineKeyFlick: ((String) -> Void)?
+  private var nineKeyFlick = NineKeyFlickTracker()
 
   /// 被跟踪的手指按下的位置，用窗口坐标，免得按下缩放扭曲滑动距离。
   private var cornerHintDown: CGPoint = .zero
@@ -354,7 +376,11 @@ final class KeyboardKeyButton: UIButton {
     touchDownLocation = began && recordsTouchDown ? keyArea.map { touch.location(in: $0) } : nil
     restoreNineKeySwipeFace()
     _ = nineKeySwipe.finish()
+    _ = nineKeyFlick.finish()
     if began, nineKeySwipeDigit != nil { nineKeySwipe.begin(y: touch.location(in: nil).y) }
+    if began, nineKeyFlickLetters != nil, nineKeyFlickEnabled?() == true {
+      nineKeyFlick.begin(at: touch.location(in: nil))
+    }
     guard began, cornerHint != nil else { return began }
     cornerHintDown = touch.location(in: nil)
     cornerHintDownTime = touch.timestamp
@@ -370,6 +396,12 @@ final class KeyboardKeyButton: UIButton {
   }
 
   override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+    if nineKeyFlickEnabled?() == true, let letters = nineKeyFlickLetters, !nineKeyFlick.consumed,
+       let decided = nineKeyFlick.move(to: touch.location(in: nil), letters: letters,
+                                       threshold: nineKeyFlickThreshold?() ?? NineKeyFlickPolicy.threshold) {
+      beginNineKeyFlick(decided)
+      return true
+    }
     if let digit = nineKeySwipeDigit, nineKeySwipe.gesture == .none, let mode = nineKeySwipeMode?(),
        let decided = nineKeySwipe.move(y: touch.location(in: nil).y, mode: mode, hasLetters: nineKeySwipeHasLetters) {
       beginNineKeySwipe(decided, digit: digit)
@@ -383,6 +415,9 @@ final class KeyboardKeyButton: UIButton {
 
   private func cornerHintSwiped(_ touch: UITouch) -> Bool {
     let current = touch.location(in: nil)
+    if cornerHintRequiresVerticalDominance {
+      guard abs(current.y - cornerHintDown.y) > abs(current.x - cornerHintDown.x) else { return false }
+    }
     guard cornerHintSwipesEitherWay else {
       return SwipeHintPolicy.swiped(direction: cornerHintSwipeDirection, downY: cornerHintDown.y, currentY: current.y)
     }
@@ -392,7 +427,7 @@ final class KeyboardKeyButton: UIButton {
 
   override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
     // 判出九键滑动之后这次触摸不再是点按：键停在判出时的样子（输入数字时保持按下，弹出字母时松开），不随手指进出按键变化。
-    guard nineKeySwipe.gesture == .none else { return }
+    guard nineKeySwipe.gesture == .none, !nineKeyFlick.consumed else { return }
     super.touchesMoved(touches, with: event)
     if nineKeySwipe.gesture != .none { isHighlighted = nineKeySwipe.gesture == .digit }
   }
@@ -403,6 +438,16 @@ final class KeyboardKeyButton: UIButton {
   }
 
   private func endTouches(_ touches: Set<UITouch>, with event: UIEvent?) {
+    let consumedFlick = nineKeyFlick.consumed
+    let flicked = nineKeyFlick.finish()
+    if consumedFlick {
+      super.touchesCancelled(touches, with: event)
+      resetCornerHint()
+      touchDownLocation = nil
+      let character = NineKeyFlickPolicy.character(nineKeyFlickLetters ?? "", flicked)
+      if !character.isEmpty { onNineKeyFlick?(character) }
+      return
+    }
     let swiped = nineKeySwipe.finish()
     if swiped != .none {
       // 和角标一样取消而不是结束这次触摸，按键自己的点按不会再触发；还原键面之后再上屏，上屏引起的重画看到的是原来的键面。
@@ -430,10 +475,22 @@ final class KeyboardKeyButton: UIButton {
   override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
     // 触摸被滑行输入、横滑移光标或长按接管，或被系统取消时，什么也不输入；已经换成数字的键面还原。
     _ = nineKeySwipe.finish()
+    _ = nineKeyFlick.finish()
     restoreNineKeySwipeFace()
     resetCornerHint()
     touchDownLocation = nil
     super.touchesCancelled(touches, with: event)
+  }
+
+  /// 判出九键 flick 后取消点按和长按，松手时才提交对应字母。
+  private func beginNineKeyFlick(_ letter: NineKeyFlickPolicy.Letter) {
+    touchDownLocation = nil
+    for hold in gestureRecognizers ?? [] where hold is UILongPressGestureRecognizer {
+      let enabled = hold.isEnabled
+      hold.isEnabled = false
+      hold.isEnabled = enabled
+    }
+    isHighlighted = true
   }
 
   /// 判出九键滑动的那一刻：取消这个键的长按（之后不会再弹长按菜单），点按由 `touchesEnded` 改成取消。输入数字时键保持按下、键面换成数字、角标藏起；弹出字母时立刻回调。

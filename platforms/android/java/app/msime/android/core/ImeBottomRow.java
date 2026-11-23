@@ -13,7 +13,7 @@ import app.msime.android.KeyboardGeometry;
 import android.widget.LinearLayout;
 
 /**
- * 键盘底行：按 {@link KeyboardActionRow#designEntries} 排布。26 键为 123 | 符 | 空格 | ， | 中 | ↵，逗号长按输入句号；14 键和大千注音保留独立逗号句号；手写为 123 | ， | 空格 | 。 | 中 | 重写 | ⌫ | ↵，逗号长按输入问号、句号长按输入叹号；拼音九键和笔画为 符 | 123 | 空格 | 中 | ↵。26 键、14/18 键和九键的字母层底行另按共享偏好里的底行样式排（{@link TouchKeyStyle}，{@link MSIMEInputService#bottomRowStyle}）。地球键按系统能力插在 123 之后，空格保留语音与移光标手势，回车始终使用操作色。
+ * 键盘底行：按 {@link KeyboardActionRow#designEntries} 排布。26 键为 123 | 符 | 。 | 空格 | ， | 中 | ↵（中文和英文同一排），逗号长按输入句号；14 键和大千注音保留独立逗号句号；手写为 123 | ， | 空格 | 。 | 中 | 重写 | ⌫ | ↵，逗号长按输入问号、句号长按输入叹号；拼音九键和笔画为 符 | 123 | 空格 | 中 | ↵。26 键、14/18 键和九键的字母层底行另按共享偏好里的底行样式排（{@link TouchKeyStyle}，{@link MSIMEInputService#bottomRowStyle}）。地球键按系统能力插在 123 之后，空格保留语音与移光标手势，回车始终使用操作色。
  *
  * <p>空格与回车换成画图标的 {@link SpaceKeyFace} / {@link KeyboardIconKey}：SVC 建的原按钮留作点击的执行者（它带着计数、反馈与动作），新键点一下就让原按钮 performClick，所以 SVC 里的动作不必搬动；节点 text 照旧由 SVC 设置（「空格」、「换行/确认/…」）。
  */
@@ -49,46 +49,48 @@ final class ImeBottomRow {
         if (enabled) bindCommaSwipe(bottomCommaSwipeButton);
     }
 
-    /** 数字层的逗号键和字母层共用同一手势。上滑和下滑都输入句号：#9881 要的是下滑，而字母键滑动输入符号默认是上滑（`platform.android.swipe_symbols_direction`），只认下滑时照字母键习惯上滑什么也不出。逗号键没有别的纵向手势，两个方向都接不会冲突。 */
+    /** 数字层的逗号键和字母层共用同一手势。上滑和下滑都输入句号：#9881 要的是下滑，而字母键滑动输入符号默认是上滑（`platform.android.swipe_symbols_direction`），只认下滑时照字母键习惯上滑什么也不出。逗号键没有别的纵向手势，两个方向都接不会冲突。滑出后可滑回 7 dp 以内取消、松手什么都不输入（#11822，{@link SymbolSwipe}），气泡跟着显示句号或把它画淡。 */
     void bindCommaSwipe(Button button) {
-        final float[] start = new float[2];
-        final boolean[] swiped = new boolean[1];
-        // 门槛与字母键滑动输入符号相同（14 dp，严格大于），不用约 8 dp 的 touch slop：上滑也算之后，点逗号时手指往上带一下就会误出句号。
-        final float threshold = SwipeHintPolicy.THRESHOLD_DP * s.getResources().getDisplayMetrics().density;
+        final SymbolSwipe swipe = new SymbolSwipe();
         final int longPress = ViewConfiguration.getLongPressTimeout();
         button.setOnTouchListener((ignored, event) -> {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN -> {
-                    start[0] = event.getX();
-                    start[1] = event.getY();
-                    swiped[0] = false;
+                    // 门槛是字母键「滑动距离」的出厂值（14 dp，严格大于），不跟那项设置走；不用约 8 dp 的 touch slop：上滑也算之后，点逗号时手指往上带一下就会误出句号。
+                    swipe.start(DimensionPolicy.fromPixels(s, event.getX()), DimensionPolicy.fromPixels(s, event.getY()),
+                        SymbolSwipe.EITHER, SwipeHintPolicy.THRESHOLD_DP, true);
                     return false;
                 }
                 case MotionEvent.ACTION_MOVE -> {
                     // 按满长按时限还没滑出去，这次触摸已经归长按（长按逗号输入句号），之后手指挪动不能再起滑动，否则松手会多输入一个。
-                    if (!swiped[0] && event.getEventTime() - event.getDownTime() >= longPress) return false;
-                    float dx = event.getX() - start[0];
-                    float dy = event.getY() - start[1];
-                    if (Math.abs(dy) > threshold && Math.abs(dy) > Math.abs(dx)) {
-                        swiped[0] = true;
-                        button.cancelLongPress();
-                        button.setPressed(false);
+                    if (!swipe.engaged() && event.getEventTime() - event.getDownTime() >= longPress) return false;
+                    boolean engaged = swipe.engaged();
+                    if (swipe.move(DimensionPolicy.fromPixels(s, event.getX()), DimensionPolicy.fromPixels(s, event.getY()))) {
+                        if (!engaged) {
+                            button.cancelLongPress();
+                            button.setPressed(false);
+                        }
+                        s.imeLetterRows.showSwipePreview(button, s.sendsChinesePunctuation() ? "。" : ".", !swipe.commits());
                     }
-                    return swiped[0];
+                    return swipe.engaged();
                 }
                 case MotionEvent.ACTION_UP -> {
-                    if (!swiped[0]) return false;
+                    if (!swipe.engaged()) return false;
+                    boolean commits = swipe.commits();
+                    swipe.reset();
+                    s.imeLetterRows.hideSwipePreview(button);
+                    if (!commits) return true;
                     s.imeKeyFeedback.playFeedback(button);
                     s.countKey(button);
                     s.type('.');
-                    swiped[0] = false;
                     return true;
                 }
                 case MotionEvent.ACTION_CANCEL -> {
-                    swiped[0] = false;
+                    swipe.reset();
+                    s.imeLetterRows.hideSwipePreview(button);
                     return false;
                 }
-                default -> { return swiped[0]; }
+                default -> { return swipe.engaged(); }
             }
         });
     }
@@ -116,8 +118,7 @@ final class ImeBottomRow {
         if (s.enterButton != null && !(s.enterButton instanceof KeyboardIconKey)) {
             Button original = s.enterButton;
             KeyboardIconKey key = forwardFace(original,
-                new KeyboardIconKey(s, s.clipboardMode == ClipboardModePolicy.Mode.VISITOR
-                    ? KeyboardIconKey.Kind.TRASH : KeyboardIconKey.Kind.RETURN), "Enter");
+                new KeyboardIconKey(s, KeyboardIconKey.Kind.RETURN), "Enter");
             // 组词时 SVC 把 text 设成「确认」（日语「確定」），这时按文字画；其他动作文字一律画 ↵。
             key.setTextFaces(java.util.Set.of("确认", "確定"));
             KeyboardTypographyPolicy.setFunctionKeyTextSize(key);
@@ -209,7 +210,8 @@ final class ImeBottomRow {
 
     /** 空格键面上的方案短名。 */
     private String spaceLabel() {
-        return SpaceKeyFace.schemeLabel(s.selectedScheme, s.wubiProfile, s.dedicatedEnglish);
+        return SpaceKeyFace.schemeLabel(s.selectedScheme, s.wubiProfile, s.dedicatedEnglish,
+            s.view == null ? null : s.view.optString("shuangpin_profile"));
     }
 
     void resetSpaceCursor() {
@@ -407,13 +409,13 @@ final class ImeBottomRow {
                             button.setText("移动光标");
                             if (button instanceof SpaceKeyFace face) face.setTransientLabel("移动光标");
                             button.setContentDescription("正在移动光标");
-                            moveEditorCursor(s.cursorMovement.advance(
+                            ImeSpaceCursor.move(s, button, s.cursorMovement.advance(
                                 event.getX(), s.connection, s.pixels(12)));
                         }
                         return true;
                     }
                     if (dragging[0]) {
-                        moveEditorCursor(s.cursorMovement.advance(
+                        ImeSpaceCursor.move(s, button, s.cursorMovement.advance(
                             event.getX(), s.connection, s.pixels(12)));
                         if (!s.cursorMovement.isActive()) {
                             dragging[0] = false;
@@ -434,8 +436,9 @@ final class ImeBottomRow {
                     if (copyGesture) {
                         resetSpaceCursor();
                         s.countKey(button);
-                        if (outcome == SpaceGesturePolicy.Outcome.COPY && copyTarget == s.connection)
-                            s.imeTextEditPanel.copyAllFromGesture();
+                        if (outcome == SpaceGesturePolicy.Outcome.COPY && copyTarget == s.connection
+                                && !s.imeTextEditPanel.copyAllFromGesture())
+                            s.showSpaceCopyFailure("当前输入框不支持复制全文");
                         return true;
                     }
                     if (!voiced[0] && !dragging[0] && !cancelled[0]
@@ -633,8 +636,17 @@ final class ImeBottomRow {
             face.setNumberPadFace(numberPad);
             face.setSchemeLabel(numberPad ? "" : spaceLabel());
         }
-        // 借用数字页的 0 记普通数字键，原拼音九键才记 Nine0；同一个常驻按键每次按当前键面重登。
-        if (numberPad) s.imeLayoutRows.bindNumberDigit(zeroButton(), 9);
+        // 九键双拼字母层的底行在空格右边多一个 0（组码键或字面 0），数字层把这一份并回 0 和空格，切层时其余键不动。
+        boolean shuangpinZero = layout == KeyboardLayout.QUANPIN_NINE_KEY_LAYOUT && s.nineKeyShuangpinDrawn();
+        // 借用数字页的 0 记普通数字键，原拼音九键才记 Nine0；同一个常驻按键每次按当前键面重登。字母层的 0 带着双拼提示，进数字层时擦掉。
+        if (numberPad) {
+            if (zeroButton() instanceof KeyHintButton hinted) hinted.setHintText("");
+            s.imeLayoutRows.bindNumberDigit(zeroButton(), 9);
+            s.imeKeyFaces.attachNineDigit(zeroButton(), false);
+        } else if (shuangpinZero) {
+            s.imeLayoutRows.bindShuangpinZero(zeroButton());
+            s.imeKeyFaces.attachNineDigit(zeroButton(), true);
+        }
         syncSplitSpace();
         if (s.globeButton != null) s.globeButton.setContentDescription("切换输入法");
         // Every keystroke reaches render(), and re-parenting eight keys under the pressed one is a
@@ -643,7 +655,7 @@ final class ImeBottomRow {
         boolean split = !ownBottom && s.splitKeyboardDrawn();
         boolean swapLanguageNumber = s.localSettings.bool(AndroidLocalSettings.SWAP_LANGUAGE_NUMBER_KEYS);
         TouchKeyStyle.Row style = s.bottomRowStyle(layout);
-        // 英文 26 键在空格左边多一个句点，中英切换时底行要重排。
+        // 中文方案的英文模式沿用 26 键底行样式，切换中英时按样式重排；中文标准底行与英文标准底行同一排。
         boolean english = s.dedicatedEnglish;
         // 「符」与「123」互换是键位习惯，密码框和数字字段里也照样互换（样式在那里退回标准底行，标准底行同样有 符）。
         boolean symbolFirst = s.twentySixSymbolFirst;
@@ -652,12 +664,15 @@ final class ImeBottomRow {
         boolean languageLeft = s.languageKeyLeft;
         String signature = layout + ":" + numberPad + ":" + globe + ":" + ownBottom + ":" + split + ":" + swapLanguageNumber
             + ":" + english + ":" + style + ":" + symbolFirst + ":" + numberPadSpace.resolved() + ":" + languageLeft
+            + ":" + shuangpinZero
             + (split ? ":" + s.imeLetterRows.splitWidthDp() : "")
             + (split && s.quickPunctuationButton != null ? ":" + s.quickPunctuationButton.getVisibility() : "");
         // 数字九宫格的底行跟着进入它的键面排：返回键留在原来 123 那一格（签名里已有 layout，换入口会重排）。
         java.util.List<KeyboardActionRow.DesignEntry> entries = ownBottom ? java.util.List.of()
             : numberPad ? KeyboardActionRow.numberPadEntries(layout, globe, swapLanguageNumber, style, symbolFirst, numberPadSpace, languageLeft)
             : KeyboardActionRow.designEntries(layout, globe, swapLanguageNumber, false, english, style, symbolFirst, numberPadSpace, languageLeft);
+        if (shuangpinZero && !entries.isEmpty()) entries = numberPad ? KeyboardActionRow.withShuangpinZeroShare(entries)
+            : KeyboardActionRow.withShuangpinZero(entries, false);
         // 每次重申可见性：回复面板会藏起功能行，长按语音保留原行测量与触摸流并覆盖它。
         ViewPolicy.setVisible(s.actionRow, !entries.isEmpty());
         if (s.imeVoiceEntry != null && s.imeVoiceEntry.coversActionRow()) ViewPolicy.setInvisible(s.actionRow);

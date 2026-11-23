@@ -10,6 +10,9 @@ use msime_client_services::dictionary::import::{
 use msime_client_services::dictionary::is_han_character;
 use serde_json::{json, Value};
 
+mod account_reset;
+pub use account_reset::request_with_account;
+
 /// The largest file text the page imports. The page refuses files over 32 MiB (`MAX_DICTIONARY_FILE_BYTES` in `packages/ui/src/dictionary/dictionary-file.ts`) before reading them, and a file that size decodes to at most 48 MiB of UTF-8, since a two-byte GBK or UTF-16 character becomes three; this is that bound, so a file the page accepted is never refused here. At 60 KiB a request, text this size is at least 820 requests, and more for a file of short lines, since a request also carries at most `import::MAX_ENTRIES` rows. That takes longer than the 30 seconds input sessions stay released, so every request renews the release before it goes: the lease through `QuiescedHosts::run` on Linux and macOS, the Server's DictionaryQuiesce on Windows.
 pub const MAX_IMPORT_TEXT_BYTES: usize = 3 * 16 * 1024 * 1024;
 
@@ -391,7 +394,7 @@ pub fn request(
 pub fn action_requires_quiesce(action: &Value) -> bool {
     matches!(
         action.get("operation").and_then(Value::as_str),
-        Some("edit" | "import" | "reset")
+        Some("edit" | "import" | "reset" | "clear_quick_phrases")
     )
 }
 
@@ -411,6 +414,7 @@ pub fn error_code(reason: &str) -> &'static str {
         "dictionary pinyin unavailable" => "dictionary_pinyin_unavailable",
         "dictionary access unavailable" => "dictionary_unavailable",
         "learned-data reset rejected" => "dictionary_reset_rejected",
+        "quick phrase clear rejected" => "dictionary_clear_rejected",
         "bundled dictionary entry is read-only" => "dictionary_bundled_readonly",
         // The host appends which rule the entry broke. The page words a code refusal per dictionary kind, so a word or weight refusal must not share that code, or it would send the user to fix a code that is already valid.
         reason if reason == crate::INVALID_DICTIONARY_ENTRY => "dictionary_invalid_entry",

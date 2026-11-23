@@ -51,10 +51,11 @@ const sizes: Record<ResourcePackId, number> = {
   "target-pronunciations": 3_749_258,
 };
 
-/** 一个假的资源包服务：install 返回的 promise 由测试决定何时完成或失败，进度由测试手动推送。`offered` 是宿主列出的资源包，缺省是 macOS 列出的全部。 */
+/** 一个假的资源包服务：install 返回的 promise 由测试决定何时完成或失败，进度由测试手动推送。`offered` 是宿主列出的资源包，缺省是桌面宿主常见的资源包集合。 */
 function fakePacks(
   state: Partial<Record<ResourcePackId, ResourcePackStatus["state"]>> = {},
   offered: ResourcePackId[] = ["japanese", "language-dictionaries", "handwriting", "settled-model"],
+  importFiles: Partial<Record<ResourcePackId, { name: string; url: string; size: number }[]>> = {},
 ) {
   const states: Record<ResourcePackId, ResourcePackStatus["state"]> = {
     japanese: "missing",
@@ -83,12 +84,14 @@ function fakePacks(
         state: states[id],
         size: sizes[id],
         schemes: [],
+        import_files: importFiles[id] ?? [],
       })),
     ),
     install: vi.fn(
       (id: ResourcePackId) =>
         new Promise<string>((resolve, reject) => pending.set(id, { resolve, reject })),
     ),
+    importPack: vi.fn(async () => null),
     cancel: vi.fn(async () => true),
     remove: vi.fn(async () => true),
     onProgress: vi.fn(async (listener: (progress: LocalVoiceModelProgress) => void) => {
@@ -400,8 +403,8 @@ test("using a model under the factory on-device recognition downloads the speech
   expect(packs.client.install).toHaveBeenCalledTimes(1);
 });
 
-test("a host that bundles the dictionaries never downloads them", async () => {
-  // Windows 和 Linux 随包带着日文词典和语言词库，宿主的列表里没有它们。
+test("a host that does not list bundled dictionaries never downloads them", async () => {
+  // 宿主已随包提供这些词库时，列表里没有它们，设置页不应发起下载。
   const packs = fakePacks({}, ["settled-model"]);
   renderSettings("windows", packs.client);
   await settingsFormReady();
@@ -924,6 +927,30 @@ test("语法模型卸载失败保留已安装状态并显示错误，允许重�
   fireEvent.click(screen.getByRole("button", { name: "删除语法模型·八股文（紧凑）" }));
   await waitFor(() => expect(packs.client.remove).toHaveBeenCalledTimes(2));
   await waitFor(() => expect(screen.queryByText("操作失败，请重试。")).toBeNull());
+});
+
+test("Linux 语法模型提供离线导入入口", async () => {
+  const packs = fakePacks({}, ["grammar-model-wanxiang"], {
+    "grammar-model-wanxiang": [
+      {
+        name: "wanxiang-lts-zh-hans.gram",
+        url: "https://github.com/amzxyz/rime-wanxiang-data/releases/download/LTS/wanxiang-lts-zh-hans.gram",
+        size: 398_497_836,
+      },
+    ],
+  });
+  renderSettings("linux", packs.client, {
+    ...initial,
+    preferences: {
+      ...initial.preferences,
+      sentence_association: { grammar_model: "wanxiang" },
+    },
+  });
+  await settingsFormReady();
+  selectSettingsTab("候选与联想");
+  const button = await screen.findByRole("button", { name: "从文件导入语法模型·万象" });
+  fireEvent.click(button);
+  expect(packs.client.importPack).toHaveBeenCalledWith("grammar-model-wanxiang");
 });
 
 test("语法模型只在用户检查后提示更新，下载仍需再次点击", async () => {

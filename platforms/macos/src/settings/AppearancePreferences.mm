@@ -1,4 +1,5 @@
 #import "AppearancePreferences.h"
+#import "QuickPhraseHotkeyControl.h"
 #import "SettingsLayout.h"
 #import "../backend/account/BackendAccountEntry.h"
 #import "../candidate/CandidateFontCache.h"
@@ -82,6 +83,7 @@ static NSString *const LayoutKey = @"MSIMEClientCandidatePanelStyle";
 static NSString *const CandidateFollowCursorKey = @"MSIMEClientCandidateFollowCursor";
 static NSString *const InputModeHUDKey = @"MSIMEClientInputModeHUD";
 static NSString *const InputModeStatusItemKey = @"MSIMEClientInputModeStatusItem";
+static NSString *const InputModeGlyphIconsKey = @"MSIMEClientInputModeGlyphIcons";
 static NSString *const AppLogoKey = @"MSIMEClientAppLogo";
 static NSString *const CandidateStatusKey = @"MSIMEClientCandidateStatus";
 static NSString *const CandidatePageNumberKey = @"MSIMEClientCandidatePageNumber";
@@ -336,6 +338,7 @@ static NSArray<NSString *> *PublishableVimModeApps(NSArray<NSString *> *apps) {
 }
 static NSString *const TraditionalKey = @"MSIMEClientTraditionalOutput";
 static NSString *const FullWidthKey = @"MSIMEClientFullWidthInput";
+static NSString *const CantoneseSimplifiedKey = @"MSIMEClientCantoneseSimplifiedOutput";
 static NSString *const ChinesePunctuationKey = @"MSIMEClientChinesePunctuation";
 static NSString *const SmartPunctuationKey = @"MSIMEClientSmartPunctuation";
 static NSString *const SmartPunctuationRepeatToChineseKey = @"MSIMEClientSmartPunctuationRepeatToChinese";
@@ -457,6 +460,7 @@ static NSDictionary<NSString *, NSString *> *SharedOverrideProperties() {
         CandidateFollowCursorKey : @"sharedCandidateFollowCursor",
         InputModeHUDKey : @"sharedInputModeHUD",
         InputModeStatusItemKey : @"sharedInputModeStatusItem",
+        InputModeGlyphIconsKey : @"sharedInputModeGlyphIcons",
         AppInputModeRulesKey : @"sharedAppInputModeRules",
         VimModeAppsKey : @"sharedVimModeApps",
         AppLogoKey : @"sharedShowsAppLogo",
@@ -621,6 +625,7 @@ static NSDictionary<NSString *, MSIMESettingProbe> *SettingProbes() {
             CandidateFollowCursorKey : ^id(MSIMEAppearancePreferences *p) { return @(p.candidateFollowCursor); },
             InputModeHUDKey : ^id(MSIMEAppearancePreferences *p) { return @(p.inputModeHUD); },
             InputModeStatusItemKey : ^id(MSIMEAppearancePreferences *p) { return @(p.inputModeStatusItem); },
+            InputModeGlyphIconsKey : ^id(MSIMEAppearancePreferences *p) { return @(p.inputModeGlyphIcons); },
             AppLogoKey : ^id(MSIMEAppearancePreferences *p) { return @(p.showsAppLogo); },
             CandidateStatusKey : ^id(MSIMEAppearancePreferences *p) { return @(p.showsCandidateStatus); },
             CandidatePageNumberKey : ^id(MSIMEAppearancePreferences *p) { return @(p.showsCandidatePageNumber); },
@@ -1114,6 +1119,10 @@ static NSArray<NSString *> *PinyinSpellings(NSString *text) {
     msime::mac::ToggleChord _fullWidthToggleChord;
     msime::mac::ToggleChord _punctuationToggleChord;
     msime::mac::ToggleChord _voiceInputToggleChord;
+    msime::mac::ToggleChord _quickPhraseToggleChord;
+    NSString *_sharedQuickPhraseHotkey;
+    NSDictionary *_quickPhraseKeybindings;
+    MSIMEQuickPhraseHotkeyControl *_quickPhraseHotkeyControl;
     NSSwitch *_characterSetShortcutToggle;
     NSMutableDictionary *_sharedHelpcodeOptions;
     // 共享文档里每个方案选中的辅助码表插件 id，空串是没有选；文档没读过时没有这一项。
@@ -1138,6 +1147,7 @@ static NSArray<NSString *> *PinyinSpellings(NSString *text) {
     NSSwitch *_mixedKaomojiToggle;
     NSSwitch *_mixedSymbolToggle;
     NSNumber *_sharedTraditionalOutput;
+    NSNumber *_sharedCantoneseSimplifiedOutput;
     NSString *_sharedTraditionalVariant;
     NSNumber *_sharedFullWidthInput;
     NSNumber *_sharedCloudCandidates;
@@ -1158,6 +1168,7 @@ static NSArray<NSString *> *PinyinSpellings(NSString *text) {
     NSNumber *_sharedCandidateFollowCursor;
     NSNumber *_sharedInputModeHUD;
     NSNumber *_sharedInputModeStatusItem;
+    NSNumber *_sharedInputModeGlyphIcons;
     NSNumber *_sharedShowsCandidateStatus;
     NSNumber *_sharedShowsAppLogo;
     NSNumber *_sharedShowsCandidatePageNumber;
@@ -1171,6 +1182,7 @@ static NSArray<NSString *> *PinyinSpellings(NSString *text) {
     NSString *_sharedCandidateFontWeight;
     NSSwitch *_inputModeHUDToggle;
     NSSwitch *_inputModeStatusItemToggle;
+    NSSwitch *_inputModeGlyphIconsToggle;
     NSSwitch *_appLogoToggle;
     NSSwitch *_candidatePageNumberToggle;
     NSSwitch *_expandCandidatesToggle;
@@ -1348,6 +1360,7 @@ static NSArray<NSString *> *PinyinSpellings(NSString *text) {
         _fullWidthToggleChord = msime::mac::FactoryFullWidthToggleChord();
         _punctuationToggleChord = msime::mac::FactoryPunctuationToggleChord();
         _voiceInputToggleChord = msime::mac::UnboundToggleChord();
+        _quickPhraseToggleChord = MSIMEDecodeToggleChord(MSIMEToggleHotkeyChords(@{@"enter_quick_phrase": self.quickPhraseHotkey})[@"quick_phrase"]);
         [self reloadSkins];
     }
     return self;
@@ -1416,6 +1429,11 @@ static NSArray<NSString *> *PinyinSpellings(NSString *text) {
 - (NSDictionary<NSString *, id> *)sharedPreferencesByMerging:(NSDictionary<NSString *, id> *)snapshot {
     if (![snapshot isKindOfClass:NSDictionary.class]) return nil;
     NSMutableDictionary *merged = [snapshot mutableCopy];
+    if ([_defaults objectForKey:@"MSIMEClientQuickPhraseHotkey"] != nil) {
+        NSMutableDictionary *keys = [snapshot[@"keybindings"] isKindOfClass:NSDictionary.class] ? [snapshot[@"keybindings"] mutableCopy] : [NSMutableDictionary dictionary];
+        keys[@"enter_quick_phrase"] = self.quickPhraseHotkey;
+        merged[@"keybindings"] = keys;
+    }
     if ([_defaults objectForKey:DefaultImeModeKey] != nil) merged[@"default_ime_mode"] = self.defaultImeMode;
     if ([_defaults objectForKey:ImeModeScopeKey] != nil) merged[@"ime_mode_scope"] = self.imeModeScope;
     // 整张表一起写，MSIMEMergePreferenceSnapshot 对这个键整体替换而不是逐项合并，移除的规则才会从文档里消失。表为空时写空对象，偏好库保存时把它省掉。载入过文档时取文档那张表（加上本窗口的改动和收得下、等待发布的旧规则），文档没有这个键时取本地键里的整张表；只写偏好库收得下的部分（PublishableInputModeRules），否则整份保存都会被拒。
@@ -1450,6 +1468,8 @@ static NSArray<NSString *> *PinyinSpellings(NSString *text) {
     }
     if ([_defaults objectForKey:TraditionalKey] != nil)
         merged[@"traditional_chinese_output"] = @(self.traditionalOutput);
+    if ([_defaults objectForKey:CantoneseSimplifiedKey] != nil)
+        merged[@"cantonese_simplified_output"] = @(self.cantoneseSimplifiedOutput);
     merged[@"character_width"] = self.fullWidthInput ? @"fullwidth" : @"halfwidth";
     if ([_defaults objectForKey:CloudCandidatesKey] != nil)
         merged[@"cloud_candidates"] = @(self.cloudCandidates);
@@ -1473,6 +1493,7 @@ static NSArray<NSString *> *PinyinSpellings(NSString *text) {
     merged[@"candidate_follow_cursor"] = @(self.candidateFollowCursor);
     merged[@"input_mode_hud"] = @(self.inputModeHUD);
     merged[@"input_mode_status_item"] = @(self.inputModeStatusItem);
+    merged[@"input_mode_glyph_icons"] = @(self.inputModeGlyphIcons);
     merged[@"show_app_logo"] = @(self.showsAppLogo);
     if ([_defaults objectForKey:CandidateStatusKey] != nil) merged[@"show_candidate_status"] = @(self.showsCandidateStatus);
     merged[@"show_candidate_page_number"] = @(self.showsCandidatePageNumber);
@@ -1677,6 +1698,8 @@ static NSArray<NSString *> *PinyinSpellings(NSString *text) {
         button.enabled = shiftLetterEntry || [button.identifier isEqual:ShiftLetterEntryMode];
     }
 }
+#include "AppearanceQuickPhraseHotkey.inc"
+
 - (void)localModeChanged:(NSButton *)sender {
     [self setLocalMode:sender.identifier enabled:sender.state == NSControlStateValueOn];
     [self refreshLocalModeButtons];
@@ -1904,6 +1927,15 @@ static NSString *SkinFilesIdentity(const std::vector<std::string> &paths) {
 - (void)setInputModeStatusItem:(BOOL)value {
     _sharedInputModeStatusItem = nil;
     [_defaults setBool:value forKey:InputModeStatusItemKey];
+    [self preferencesChanged];
+}
+- (BOOL)inputModeGlyphIcons {
+    if (_sharedInputModeGlyphIcons) return _sharedInputModeGlyphIcons.boolValue;
+    return [_defaults boolForKey:InputModeGlyphIconsKey];
+}
+- (void)setInputModeGlyphIcons:(BOOL)value {
+    _sharedInputModeGlyphIcons = nil;
+    [_defaults setBool:value forKey:InputModeGlyphIconsKey];
     [self preferencesChanged];
 }
 - (BOOL)showsCandidateStatus {
@@ -2304,6 +2336,10 @@ static NSString *SkinFilesIdentity(const std::vector<std::string> &paths) {
         _fullWidthToggleChord = MSIMEDecodeToggleChord(chords[@"full_width"]);
         _punctuationToggleChord = MSIMEDecodeToggleChord(chords[@"punctuation"]);
         _voiceInputToggleChord = MSIMEDecodeToggleChord(chords[@"voice_input"]);
+        _quickPhraseToggleChord = MSIMEDecodeToggleChord(chords[@"quick_phrase"]);
+        _quickPhraseKeybindings = [keys isKindOfClass:NSDictionary.class] ? [keys copy] : @{};
+        _sharedQuickPhraseHotkey = [_quickPhraseKeybindings[@"enter_quick_phrase"] isKindOfClass:NSString.class] ? _quickPhraseKeybindings[@"enter_quick_phrase"] : @"";
+        _quickPhraseHotkeyControl.recorder.binding = self.quickPhraseHotkey;
     }
     id punctuation = preferences[@"chinese_punctuation"];
     if (LocalModeBoolean(punctuation)) _sharedChinesePunctuation = punctuation;
@@ -2334,6 +2370,9 @@ static NSString *SkinFilesIdentity(const std::vector<std::string> &paths) {
     }
     id traditional = preferences[@"traditional_chinese_output"];
     if (LocalModeBoolean(traditional)) _sharedTraditionalOutput = traditional;
+    id cantoneseSimplified = preferences[@"cantonese_simplified_output"];
+    if (cantoneseSimplified == nil) _sharedCantoneseSimplifiedOutput = nil;
+    else if (LocalModeBoolean(cantoneseSimplified)) _sharedCantoneseSimplifiedOutput = cantoneseSimplified;
     // 缺省 s2t 不写进文档；缺键或认不出的值都按 s2t，避免上次的 s2tw 粘在会话里。
     id variant = preferences[@"traditional_chinese_variant"];
     if ([@[@"s2t", @"s2tw", @"s2twp"] containsObject:variant])
@@ -2547,6 +2586,9 @@ static NSString *SkinFilesIdentity(const std::vector<std::string> &paths) {
     [_inputModeRuleOverrides removeAllObjects];
 }
 - (BOOL)traditionalOutput { return _sharedTraditionalOutput ? _sharedTraditionalOutput.boolValue : [_defaults boolForKey:TraditionalKey]; }
+- (BOOL)cantoneseSimplifiedOutput {
+    return _sharedCantoneseSimplifiedOutput ? _sharedCantoneseSimplifiedOutput.boolValue : [_defaults boolForKey:CantoneseSimplifiedKey];
+}
 - (uint32_t)traditionalChineseVariant {
     NSString *name = _sharedTraditionalVariant;
     if (![name isKindOfClass:NSString.class] || !name.UTF8String) return 0;
@@ -2719,6 +2761,11 @@ static NSString *SkinFilesIdentity(const std::vector<std::string> &paths) {
 - (void)setTraditionalOutput:(BOOL)value {
     _sharedTraditionalOutput = nil;
     [_defaults setBool:value forKey:TraditionalKey];
+    [self preferencesChanged];
+}
+- (void)setCantoneseSimplifiedOutput:(BOOL)value {
+    _sharedCantoneseSimplifiedOutput = nil;
+    [_defaults setBool:value forKey:CantoneseSimplifiedKey];
     [self preferencesChanged];
 }
 - (void)setEnglishMode:(BOOL)value {
@@ -3340,6 +3387,8 @@ static NSString *SkinFilesIdentity(const std::vector<std::string> &paths) {
     if (LocalModeBoolean(inputModeHUD)) _sharedInputModeHUD = inputModeHUD;
     id inputModeStatusItem = preferences[@"input_mode_status_item"];
     if (LocalModeBoolean(inputModeStatusItem)) _sharedInputModeStatusItem = inputModeStatusItem;
+    id inputModeGlyphIcons = preferences[@"input_mode_glyph_icons"];
+    if (LocalModeBoolean(inputModeGlyphIcons)) _sharedInputModeGlyphIcons = inputModeGlyphIcons;
     id appLogo = preferences[@"show_app_logo"];
     if (LocalModeBoolean(appLogo)) _sharedShowsAppLogo = appLogo;
     id candidateStatus = preferences[@"show_candidate_status"];
@@ -3605,6 +3654,7 @@ static NSString *SkinFilesIdentity(const std::vector<std::string> &paths) {
     _textColorWell.color = CandidateColor(self.candidateTextColor, [self candidateSkinColorForProperty:@"candidateTextColor"]);
     _inputModeHUDToggle.state = self.inputModeHUD ? NSControlStateValueOn : NSControlStateValueOff;
     _inputModeStatusItemToggle.state = self.inputModeStatusItem ? NSControlStateValueOn : NSControlStateValueOff;
+    _inputModeGlyphIconsToggle.state = self.inputModeGlyphIcons ? NSControlStateValueOn : NSControlStateValueOff;
     _appLogoToggle.state = self.showsAppLogo ? NSControlStateValueOn : NSControlStateValueOff;
     _candidatePageNumberToggle.state = self.showsCandidatePageNumber ? NSControlStateValueOn : NSControlStateValueOff;
     _expandCandidatesToggle.state = self.expandCandidates ? NSControlStateValueOn : NSControlStateValueOff;
@@ -3894,6 +3944,7 @@ static NSString *SkinFilesIdentity(const std::vector<std::string> &paths) {
     _candidateThemeButton.action = @selector(candidateThemeChanged:);
     _inputModeHUDToggle = MSIMESettingSwitch(self, @selector(inputModeHUDChanged:), @"切换中英文时显示提示");
     _inputModeStatusItemToggle = MSIMESettingSwitch(self, @selector(inputModeStatusItemChanged:), @"菜单栏显示中/英状态");
+    _inputModeGlyphIconsToggle = MSIMESettingSwitch(self, @selector(inputModeGlyphIconsChanged:), @"使用模式字形图标");
     _appLogoToggle = MSIMESettingSwitch(self, @selector(appLogoChanged:), @"显示水杉 logo");
     _candidatePageNumberToggle = MSIMESettingSwitch(self, @selector(candidatePageNumberChanged:), @"显示页码和翻页按钮");
     _expandCandidatesToggle = MSIMESettingSwitch(self, @selector(expandCandidatesChanged:), @"展开候选");
@@ -4349,11 +4400,20 @@ static NSString *SkinFilesIdentity(const std::vector<std::string> &paths) {
         else [modeButtons addObject:button];
     }
     [self refreshLocalModeButtons];
+    __weak MSIMEAppearancePreferences *hotkeyPreferences = self;
+    _quickPhraseHotkeyControl = [[MSIMEQuickPhraseHotkeyControl alloc] initWithSnapshot:^NSDictionary *{
+        MSIMEAppearancePreferences *prefs = hotkeyPreferences;
+        if (!prefs) return @{};
+        return @{ @"keybindings": prefs->_quickPhraseKeybindings ?: @{}, @"voice_ctrl_f9": @(prefs.voiceHotkeyCtrlF9) };
+    } apply:^(NSString *chord) { hotkeyPreferences.quickPhraseHotkey = chord; }];
+    _quickPhraseHotkeyControl.recorder.binding = self.quickPhraseHotkey;
     NSBox *localModesCard = MSIMECardWithViews(@[
         MSIMEDetailLabel(@"未组词时按 Shift 加一个字母，临时切到另一种输入方式。关掉总开关后 Shift+字母照常打出大写字母，下面各模式的开关保留。"),
         shiftLetterEntryButton,
         MSIMECardSeparator(),
         [self settingCheckboxes:modeButtons columns:2],
+        MSIMECardSeparator(),
+        [self settingRow:@"快捷短语附加快捷键" control:_quickPhraseHotkeyControl],
     ], 8.0);
     localModesCard.accessibilityLabel = @"快捷模式卡片";
 
@@ -4407,6 +4467,10 @@ static NSString *SkinFilesIdentity(const std::vector<std::string> &paths) {
                   detail:@"在菜单栏常驻显示当前模式：中文时是所用方案，英文时是「英」。不需要把「英」加成输入源。"
                  control:_inputModeStatusItemToggle
                      aka:@[@"状态栏", @"菜单栏图标"]],
+        [self settingRow:@"使用模式字形图标"
+                  detail:@"在系统输入源菜单和切换条中显示「中」「双」「五」等模式字形；关闭后使用水杉品牌图标。"
+                 control:_inputModeGlyphIconsToggle
+                     aka:@[@"输入源图标", @"模式字形", @"切换条"]],
         [self settingRow:@"显示水杉 logo"
                   detail:@"在候选窗和悬浮工具栏左端显示水杉图标。"
                  control:_appLogoToggle
@@ -4482,7 +4546,7 @@ static NSString *SkinFilesIdentity(const std::vector<std::string> &paths) {
     _candidateSettingsTabs.selectedSegment = 0;
     _candidateSettingsTabContents = @[
         @[[self sectionHeader:@"布局" keys:@[LayoutKey, PageSizeKey, CandidateFollowCursorKey,
-            InputModeHUDKey, InputModeStatusItemKey, AppLogoKey, CandidatePageNumberKey, ExpandCandidatesKey, CandidateExpandButtonKey]], candidateWindowCard],
+            InputModeHUDKey, InputModeStatusItemKey, InputModeGlyphIconsKey, AppLogoKey, CandidatePageNumberKey, ExpandCandidatesKey, CandidateExpandButtonKey]], candidateWindowCard],
         @[[self sectionHeader:@"字体大小" keys:@[FontFamilyKey, CandidateEnglishFontKey, FallbackFontsKey,
             FontKey, PreeditFontKey, CandidateScaleKey]], fontCard],
         @[[self sectionHeader:@"窗口样式" keys:@[CandidateOpacityKey, CandidateCornerRadiusKey, CandidatePaddingKey]], windowStyleCard,
@@ -6056,6 +6120,7 @@ static NSString *CandidateColorHex(NSColor *color) {
 }
 - (void)inputModeHUDChanged:(NSSwitch *)sender { self.inputModeHUD = sender.state == NSControlStateValueOn; }
 - (void)inputModeStatusItemChanged:(NSSwitch *)sender { self.inputModeStatusItem = sender.state == NSControlStateValueOn; }
+- (void)inputModeGlyphIconsChanged:(NSSwitch *)sender { self.inputModeGlyphIcons = sender.state == NSControlStateValueOn; }
 - (void)appLogoChanged:(NSSwitch *)sender { self.showsAppLogo = sender.state == NSControlStateValueOn; }
 - (void)candidatePageNumberChanged:(NSSwitch *)sender { self.showsCandidatePageNumber = sender.state == NSControlStateValueOn; }
 - (void)expandCandidatesChanged:(NSSwitch *)sender { self.expandCandidates = sender.state == NSControlStateValueOn; }

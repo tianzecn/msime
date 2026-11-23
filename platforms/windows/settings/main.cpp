@@ -13,6 +13,8 @@
 #include "../common/SurfaceRouteArgument.h"
 #include "SettingsInstance.h"
 #include "LocalTranslationWindow.h"
+#include "DictionaryCollectionsWindow.h"
+#include "CloudQuickPhraseClearWindow.h"
 #undef GetCurrentTime
 #undef GetObject
 
@@ -69,6 +71,7 @@
 #include "HistoryPagination.h"
 #include "InputSettingsModel.h"
 #include "LexiconImportModel.h"
+#include "LearningResetFeedback.h"
 #include "McpConnect.h"
 #include "ModelErrorMessages.h"
 #include "PluginEditorModel.h"
@@ -76,7 +79,10 @@
 #include "PreferencePath.h"
 #include "PreferencesSaveFailure.h"
 #include "PunctuationSettings.h"
+#include "QuickPhraseClearModel.h"
+#include "QuickPhraseSettingsModel.h"
 #include "SentencePackModel.h"
+#include "SchemeResourcePackCatalog.h"
 #include "SettingsDocumentFile.h"
 #include "SettingsMascotIntro.h"
 #include "SettingsNavIcons.h"
@@ -90,6 +96,9 @@
 #include "ToolbarLayout.h"
 #include "TranslationServiceSettings.h"
 #include "TypingStatisticsModel.h"
+#include "TypingAchievementsView.h"
+#include "TypingKeyLanguagesData.h"
+#include "TypingKeyLanguagePicker.h"
 #include "VoiceSettings.h"
 #include "../src/input/ToggleHotkeyChord.h"
 #include "msime_client.h"
@@ -98,6 +107,7 @@
 #include <winrt/base.h>
 #include <microsoft.ui.xaml.window.h>
 
+#include <winrt/Microsoft.UI.Composition.SystemBackdrops.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Input.h>
 #include <winrt/Microsoft.UI.Windowing.h>
@@ -418,6 +428,8 @@ std::wstring dictionary_error_text(std::wstring const &code, std::wstring_view k
     return L"拼音表不可用，无法校验这条词的读音。";
   if (code == L"dictionary_reset_rejected")
     return L"清除学习数据失败，请关闭正在使用输入法的程序后重试。";
+  if (code == L"dictionary_clear_rejected")
+    return L"清空快捷短语失败，请关闭正在使用输入法的程序后重试。";
   if (code == L"dictionary_unavailable")
     return L"无法打开用户词库，请检查输入法是否正在运行。";
   if (code == L"dictionary_invalid_word")
@@ -607,13 +619,14 @@ Response dictionary_sync_call(std::optional<std::string> const &options, std::st
       dictionary_sync_conflicted);
 }
 
-// 改「我的词条」的三种词库写操作，与 settings_dictionary::action_requires_quiesce 相同。
+// 改「我的词条」的词库写操作，与 settings_dictionary::action_requires_quiesce 相同。
 bool dictionary_write(std::string const &action) {
   JsonObject parsed{nullptr};
   if (!JsonObject::TryParse(text(action), parsed))
     return false;
   const auto operation = named_string(parsed, L"operation");
-  return operation == L"edit" || operation == L"import" || operation == L"reset";
+  return operation == L"edit" || operation == L"import" || operation == L"reset" ||
+         operation == L"clear_quick_phrases";
 }
 
 // 以 local_change 记一次本机改动：只记录、不联网，Rust 按防抖稍后发送；没配网盘时 Rust 只答 dictionary_sync_not_configured。另放到线程池上跑，词库页不等它：Server 的自动同步正在联网时它要等那把文件锁。
@@ -803,8 +816,8 @@ public:
     return lookup(defaults_, nav::preference_path(key));
   }
 
-  bool Boolean(std::wstring_view key, bool fallback) const {
-    const auto value = Value(key);
+  bool Boolean(std::wstring_view key, bool fallback, bool stored_only = false) const {
+    const auto value = stored_only ? lookup(preferences_, nav::preference_path(key)) : Value(key);
     return value && value.ValueType() == JsonValueType::Boolean
                ? value.GetBoolean()
                : fallback;
@@ -956,12 +969,11 @@ Color rgba(int red, int green, int blue, double alpha) {
 
 Color transparent_color() { return Color{0, 0, 0, 0}; }
 
-// 设置与输入浮层采用 macOS 的品牌绿及分层表面；Windows 控件仍由 WinUI 提供。`window_bg` 是侧栏（窗口底色），`content_bg` 是正文和它上方的标题栏那一列，`edge` 是侧栏右侧的边线，`title_edge` 是标题栏内容列底部的细线，`hover` 是侧栏导航项悬停、按下和选中共用的中性底色，数值取自共享设置 UI 的 macOS 外壳（`settings-style.ts` 的 `sidebar`、`content`、`macosToolbar` 和 `platform-tokens.ts` 的 `hover`）。`accent` 只用于开关、复选框、滑块这类不带文字的填充；底上是白字的填充（主按钮、提示条按钮、头像、社区资源图块）用 `accent_strong`，深浅两种外观都是浅色模式的品牌绿，与共享页的 `--accent-strong` 一样保证白字可读。
+// 设置与输入浮层用品牌绿作强调色，中性表面跟随 WinUI 3 的 Fluent token（见 `make_palette`）。`hover` 是整行按钮悬停和按下的中性底色。`accent` 只用于开关、复选框、滑块这类不带文字的填充；底上是白字的填充（主按钮、提示条按钮、头像、社区资源图块）用 `accent_strong`，深浅两种外观都是浅色模式的品牌绿，与共享页的 `--accent-strong` 一样保证白字可读。
 struct Palette {
   bool dark = false;
   Color text, sub, faint, subtle, subtle2, card, stroke, stroke2, divider,
-      accent, accent_strong, on_accent, seg_well, preview_bg, window_bg, content_bg, edge,
-      title_edge, hover;
+      accent, accent_strong, on_accent, seg_well, preview_bg, window_bg, hover;
 };
 
 Palette make_palette(bool dark) {
@@ -970,41 +982,35 @@ Palette make_palette(bool dark) {
   p.accent = dark ? rgba(0x5F, 0xBF, 0x84, 1) : rgba(0x2C, 0x7A, 0x4B, 1);
   p.accent_strong = rgba(0x2C, 0x7A, 0x4B, 1);
   p.on_accent = rgba(255, 255, 255, 1);
+  // 中性色取 WinUI 3（Fluent）的主题 token，与 ThemeResource 解析出的值相同：文字是 TextFillColorPrimary／Secondary／Tertiary，卡片是 CardBackgroundFillColorDefault 与 CardStrokeColorDefault，分隔线是 DividerStrokeColorDefault，悬停是 SubtleFillColorSecondary。卡片底是半透明的，叠在 NavigationView 正文的 LayerFillColorDefault 和窗口的 Mica 上，与 Windows 11 设置一样。`window_bg` 只在系统不支持 Mica 时铺（SolidBackgroundFillColorBase）。
   if (dark) {
-    p.text = rgba(0xF5, 0xF5, 0xF7, 1);
-    p.sub = rgba(0x98, 0x98, 0x9D, 1);
-    p.faint = rgba(255, 255, 255, .6);
+    p.text = rgba(255, 255, 255, 1);
+    p.sub = rgba(255, 255, 255, 0xC5 / 255.0);
+    p.faint = rgba(255, 255, 255, 0x87 / 255.0);
     p.subtle = rgba(255, 255, 255, .0605);
     p.subtle2 = rgba(255, 255, 255, .0837);
-    // macOS 的深色分组底是 #1F1F21 正文上叠 4.5% 白（rgba(255,255,255,.045)），这里取合成后的不透明色。
-    p.card = rgba(0x29, 0x29, 0x2B, 1);
-    p.stroke = rgba(255, 255, 255, .07);
+    p.card = rgba(255, 255, 255, 0x0D / 255.0);
+    p.stroke = rgba(0, 0, 0, 0x19 / 255.0);
     p.stroke2 = rgba(255, 255, 255, .093);
-    p.divider = rgba(255, 255, 255, .0837);
+    p.divider = rgba(255, 255, 255, 0x15 / 255.0);
     p.seg_well = rgba(0, 0, 0, .12);
     p.preview_bg = rgba(0x2C, 0x2C, 0x2C, 1);
-    p.window_bg = rgba(0x2E, 0x2E, 0x30, 1);
-    p.content_bg = rgba(0x1F, 0x1F, 0x21, 1);
-    p.edge = rgba(0, 0, 0, .5);
-    p.title_edge = rgba(255, 255, 255, .08);
-    p.hover = rgba(255, 255, 255, .1);
+    p.window_bg = rgba(0x20, 0x20, 0x20, 1);
+    p.hover = rgba(255, 255, 255, 0x0F / 255.0);
   } else {
-    p.text = rgba(0x1D, 0x1D, 0x1F, 1);
-    p.sub = rgba(0x6E, 0x6E, 0x73, 1);
-    p.faint = rgba(0, 0, 0, .45);
+    p.text = rgba(0, 0, 0, 0xE4 / 255.0);
+    p.sub = rgba(0, 0, 0, 0x9E / 255.0);
+    p.faint = rgba(0, 0, 0, 0x72 / 255.0);
     p.subtle = rgba(0, 0, 0, .0373);
     p.subtle2 = rgba(0, 0, 0, .0578);
-    p.card = rgba(255, 255, 255, 1);
-    p.stroke = rgba(0, 0, 0, .0578);
+    p.card = rgba(255, 255, 255, 0xB3 / 255.0);
+    p.stroke = rgba(0, 0, 0, 0x0F / 255.0);
     p.stroke2 = rgba(0, 0, 0, .0803);
-    p.divider = rgba(0, 0, 0, .0803);
+    p.divider = rgba(0, 0, 0, 0x0F / 255.0);
     p.seg_well = rgba(0, 0, 0, .04);
     p.preview_bg = rgba(255, 255, 255, 1);
-    p.window_bg = rgba(0xE8, 0xE8, 0xEA, 1);
-    p.content_bg = rgba(0xF2, 0xF2, 0xF4, 1);
-    p.edge = rgba(0, 0, 0, .08);
-    p.title_edge = rgba(0, 0, 0, .07);
-    p.hover = rgba(0, 0, 0, .06);
+    p.window_bg = rgba(0xF3, 0xF3, 0xF3, 1);
+    p.hover = rgba(0, 0, 0, 0x09 / 255.0);
   }
   return p;
 }
@@ -3297,6 +3303,8 @@ namespace typing = msime::settings::typing;
 // 打字统计的一次状态：统计、文件是否写过和最后写入的时间。signature 是整个回答，轮询时据此判断有没有新数据，与共享页比较 JSON.stringify(next) 一样。
 struct StatisticsStatus {
   typing::Statistics statistics;
+  std::optional<typing::AchievementsSnapshot> achievements;
+  typing::DailyKeyLanguages key_languages;
   bool never_written = true;
   std::optional<uint64_t> last_written_ms;
   std::string signature;
@@ -3399,6 +3407,9 @@ std::optional<StatisticsStatus> statistics_status(Response const &response) {
     if (const auto keys = named(L"dailyKeys"); keys.ValueType() == JsonValueType::Object)
       for (auto const &entry : keys.GetObject())
         statistics.daily_keys[utf8(entry.Key())] = statistics_counts(entry.Value());
+    const auto languages = typing::key_languages_from_winrt(named(L"dailyKeyLanguages"));
+    if (!languages) return std::nullopt;
+    status.key_languages = std::move(*languages);
     return status;
   } catch (...) {
     return std::nullopt;
@@ -3494,6 +3505,9 @@ struct MainWindow : WindowT<MainWindow> {
     // 窗口标题与 macOS 设置窗口相同，写作「水杉输入法 · 设置」（任务栏和 Alt+Tab 里看得到）；标题和侧栏的产品名按版本取，full 仍是「水杉输入法」。
     Title(MSIME_EDITION_DISPLAY_NAME L" · 设置");
     ExtendsContentIntoTitleBar(true);
+    // Windows 11 上整个窗口铺 Mica，侧栏和标题栏透出它；Windows 10 不支持 Mica，`build_shell` 改铺不透明的窗口底色。
+    mica_ = Microsoft::UI::Composition::SystemBackdrops::MicaController::IsSupported();
+    if (mica_) SystemBackdrop(Microsoft::UI::Xaml::Media::MicaBackdrop());
     reload_document();
     load_catalog();
     system_dark_ = system_dark();
@@ -4000,7 +4014,7 @@ private:
   void build_shell(double offset) {
     Grid root;
     root.RequestedTheme(palette_.dark ? ElementTheme::Dark : ElementTheme::Light);
-    root.Background(brush(palette_.window_bg));
+    root.Background(brush(mica_ ? transparent_color() : palette_.window_bg));
     apply_accent_resources(root.Resources());
 
     RowDefinition title_row;
@@ -4060,18 +4074,7 @@ private:
     bar.ColumnDefinitions().Append(content);
     bar.ColumnDefinitions().Append(caption);
 
-    // 与 macOS 的页面工具栏一样，标题栏里正文上方那一列（连同窗口按钮）用正文底色，底部一条细线；左边那条 1 DIP 边线接着下面侧栏右侧的边线。侧栏那一列留给窗口底色，和侧栏连成一片。只是着色，整条标题栏仍是 SetTitleBar 的拖动区。
-    Border content_fill;
-    content_fill.Background(brush(palette_.content_bg));
-    content_fill.BorderBrush(brush(palette_.edge));
-    content_fill.BorderThickness(Thickness{1, 0, 0, 0});
-    Border content_rule;
-    content_rule.BorderBrush(brush(palette_.title_edge));
-    content_rule.BorderThickness(Thickness{0, 0, 0, 1});
-    content_fill.Child(content_rule);
-    Grid::SetColumn(content_fill, 1);
-    Grid::SetColumnSpan(content_fill, 2);
-    bar.Children().Append(content_fill);
+    // 标题栏不着色，与 Windows 11 设置一样整条透出窗口底下的 Mica；正文的分层底色从下面 NavigationView 的正文格开始。
 
     // 品牌行照 macOS 侧栏顶部：24 DIP 图标、8 DIP 间距、15 DIP 半粗体产品名，左缘取导航项的 12 DIP 外边距加 10 DIP 内边距，与下面各项的图标列对齐。图标不另裁圆角：msime.ico 的四角本来就是透明的。
     StackPanel identity;
@@ -4248,41 +4251,12 @@ private:
     view.IsTitleBarAutoPaddingEnabled(false);
     view.AlwaysShowHeader(false);
 
-    // 通过模板资源统一侧栏和正文配色，保留原生导航行为。
+    // 侧栏、选中指示条、导航项尺寸和正文格（LayerFillColorDefault 底色、左上 8 DIP 圆角加描边）都用 WinUI 模板的默认值，与 Windows 11 设置一致。侧栏底色设成透明，让窗口的 Mica 透出来。
     auto resources = view.Resources();
-    auto put = [&resources](const wchar_t *key, Color const &color) {
-      resources.Insert(box_value(hstring(key)), brush(color));
-    };
-    put(L"NavigationViewContentBackground", palette_.content_bg);
-    // 侧栏右侧的 1 DIP 边线由正文格的左边框画出，正文格不再有 Windows 11 那个带上边框的左上圆角：上方是标题栏底部的细线，与 macOS 的侧栏和工具栏一致。
-    put(L"NavigationViewContentGridBorderBrush", palette_.edge);
-    resources.Insert(box_value(L"NavigationViewContentGridBorderThickness"),
-                     box_value(Thickness{1, 0, 0, 0}));
-    resources.Insert(box_value(L"NavigationViewContentGridCornerRadius"),
-                     box_value(CornerRadius{0, 0, 0, 0}));
-    put(L"NavigationViewExpandedPaneBackground", transparent_color());
-    put(L"NavigationViewDefaultPaneBackground", transparent_color());
-    put(L"NavigationViewSelectionIndicatorForeground", transparent_color());
-    // 选中项与 macOS 一样只铺一层中性底色，文字和图标仍是正文色，没有强调色胶囊；悬停和按下用同一层底色（macOS 的 `--p-hover`）。模板里图标的前景也取 NavigationViewItemForeground* 这组键。
-    put(L"NavigationViewItemBackgroundSelected", palette_.hover);
-    put(L"NavigationViewItemBackgroundSelectedPointerOver", palette_.hover);
-    put(L"NavigationViewItemBackgroundPointerOver", palette_.hover);
-    put(L"NavigationViewItemBackgroundPressed", palette_.hover);
-    put(L"NavigationViewItemForegroundPressed", palette_.text);
-    put(L"NavigationViewItemForegroundSelected", palette_.text);
-    put(L"NavigationViewItemForegroundSelectedPointerOver", palette_.text);
-    put(L"NavigationViewItemForegroundSelectedPressed", palette_.text);
-    put(L"NavigationViewItemIconForegroundSelected", palette_.text);
-    put(L"NavigationViewItemIconForegroundSelectedPointerOver", palette_.text);
-    put(L"NavigationViewItemIconForegroundSelectedPressed", palette_.text);
-    put(L"NavigationViewItemBackgroundSelectedPressed", palette_.hover);
-    // 导航项照 macOS 侧栏：可见的底色块高 36 DIP，项与项之间 2 DIP。模板在底色块外留 NavigationViewItemButtonMargin（默认左右 4、上下 2），这里收成上下各 1，左右的间距改由导航项自己的 12 DIP 外边距给出，与侧栏搜索框的左右边距一致；所以导航项本身高 38。
-    resources.Insert(box_value(L"NavigationViewItemOnLeftMinHeight"), box_value(36.0));
-    resources.Insert(box_value(L"NavigationViewItemButtonMargin"),
-                     box_value(Thickness{0, 1, 0, 1}));
-    // 模板把图标装进这个高度的 Viewbox 里缩放（默认 16），macOS 侧栏的图标是 15。
-    resources.Insert(box_value(L"NavigationViewItemOnLeftIconBoxHeight"), box_value(15.0));
-    put(L"NavigationViewItemSeparatorForeground", palette_.divider);
+    resources.Insert(box_value(L"NavigationViewExpandedPaneBackground"),
+                     brush(transparent_color()));
+    resources.Insert(box_value(L"NavigationViewDefaultPaneBackground"),
+                     brush(transparent_color()));
 
     view.PaneHeader(make_search_field());
     view.PaneCustomContent(make_search_results());
@@ -4295,18 +4269,8 @@ private:
       const auto &label = page_label(page.id);
       NavigationViewItem item;
       item.Content(box_value(hstring(label.title)));
-      // 产品图标照 macOS 侧栏：15 DIP、不透明度 0.9（`settings-style.ts` 的 `navIcon`）。前景交给模板的 NavigationViewItemForeground* 这组键，也就是正文色。
-      auto icon = make_nav_icon(page.id, 15);
-      icon.Opacity(0.9);
-      item.Icon(icon);
-      item.FontSize(14);
-      item.MinHeight(38);
-      item.Height(38);
-      // 圆角经模板的 TemplateBinding 落到底色块上；不能改 ControlCornerRadius，那会连正文里的控件一起改掉。
-      item.CornerRadius(CornerRadius{8, 8, 8, 8});
-      item.Margin(Thickness{12, 0, 12, 0});
-      item.Padding(Thickness{10, 0, 10, 0});
-      item.VerticalContentAlignment(VerticalAlignment::Center);
+      // 图标 16 DIP，与模板的 NavigationViewItemOnLeftIconBoxHeight 相同；字号、行高、圆角和边距都交给模板。
+      item.Icon(make_nav_icon(page.id, 16));
       item.Tag(box_value(text(page.id)));
       A11y::SetAutomationId(item, text(page.id));
       view.MenuItems().Append(item);
@@ -5795,8 +5759,8 @@ private:
 
   void bool_row(StackPanel const &group, wchar_t glyph, std::wstring const &title,
                 std::wstring const &subtitle, std::wstring key, bool fallback,
-                bool redraw = false, bool enabled = true) {
-    const bool on = document_.Boolean(key, fallback);
+                bool redraw = false, bool enabled = true, bool stored_only = false) {
+    const bool on = document_.Boolean(key, fallback, stored_only);
     add_row(group, glyph, title, subtitle,
             toggle_control(title, on,
                            [this, key, redraw](bool value) {
@@ -8692,8 +8656,14 @@ private:
     card.BorderBrush(brush(selected ? palette_.accent : palette_.stroke));
     card.BorderThickness(selected ? Thickness{2, 2, 2, 2} : Thickness{1, 1, 1, 1});
     card.CornerRadius(CornerRadius{10, 10, 10, 10});
-    card.VerticalAlignment(VerticalAlignment::Top);
-    StackPanel body;
+    // 轮播里所有卡片等高（取最高那张，见 add_theme_carousel）：卡片撑满 FlipView，多出来的高度给中间那行预览面，矮卡片是预览面留得多，卡片外面没有空白。
+    card.VerticalAlignment(VerticalAlignment::Stretch);
+    Grid body;
+    for (const auto unit : {GridUnitType::Auto, GridUnitType::Star, GridUnitType::Auto}) {
+      RowDefinition row;
+      row.Height(GridLength{1, unit});
+      body.RowDefinitions().Append(row);
+    }
 
     Grid header;
     header.Padding(Thickness{24, 20, 24, 20});
@@ -8738,10 +8708,12 @@ private:
     const double inner = selected ? 8 : 9;
     surface.CornerRadius(last ? CornerRadius{0, 0, inner, inner} : CornerRadius{0, 0, 0, 0});
     surface.Child(stages);
+    Grid::SetRow(surface, 1);
     body.Children().Append(surface);
     if (!last) {
       notes.Spacing(4);
       notes.Padding(Thickness{24, 8, 24, 12});
+      Grid::SetRow(notes, 2);
       body.Children().Append(notes);
     }
     card.Child(body);
@@ -8846,7 +8818,7 @@ private:
     }, true);
   }
 
-  // 主题轮播（共享页 theme-carousel.tsx 的 ThemeCarousel）：内置主题和皮肤包的卡片放进一个 FlipView，一次显示一张整宽卡片，触控板横滑、FlipView 获得焦点时的左右方向键和它自带的悬停箭头都能切换；下面一行是 28 DIP 的圆形「‹」、PipsPager 圆点（最多 9 个，超过时跟着当前卡片滚动，当前的用强调色）、12 DIP 的「n / N」和「›」，到头时箭头变灰不可用。FlipView 的高度不会跟随当前项，选中项换了或宽度变了时按当前卡片在这个宽度下的自然高度设高度。停在哪张卡片按 `sk::carousel_index` 和成员 `theme_carousel_*`：选中的主题换了时跟过去，否则重画页面（切换卡片的预览明暗、重扫皮肤目录）后留在原来那张；搜索落到某款主题或皮肤时停在那张（`focused`）。指针停在卡片上时，竖向滚轮交给页面滚动，免得滚轮翻卡片；横向滚轮照常翻。
+  // 主题轮播（共享页 theme-carousel.tsx 的 ThemeCarousel）：内置主题和皮肤包的卡片放进一个 FlipView，一次显示一张整宽卡片，触控板横滑、FlipView 获得焦点时的左右方向键和它自带的悬停箭头都能切换；下面一行是 28 DIP 的圆形「‹」、PipsPager 圆点（最多 9 个，超过时跟着当前卡片滚动，当前的用强调色）、12 DIP 的「n / N」和「›」，到头时箭头变灰不可用。FlipView 自己不会跟着内容定高，选中项换了或宽度变了时按所有卡片在这个宽度下自然高度的最大值设高度，卡片撑满（make_skin_card_frame），翻页时导航行不跳。停在哪张卡片按 `sk::carousel_index` 和成员 `theme_carousel_*`：选中的主题换了时跟过去，否则重画页面（切换卡片的预览明暗、重扫皮肤目录）后留在原来那张；搜索落到某款主题或皮肤时停在那张（`focused`）。指针停在卡片上时，竖向滚轮交给页面滚动，免得滚轮翻卡片；横向滚轮照常翻。
   void add_theme_carousel(StackPanel const &page, std::vector<std::wstring> keys,
                           std::vector<FrameworkElement> const &cards, size_t selected,
                           std::optional<size_t> focused) {
@@ -8986,10 +8958,15 @@ private:
       const double width = view.ActualWidth() > 0 ? view.ActualWidth() : estimate;
       if (width <= 0)
         return;
-      const auto card = view.Items().GetAt(static_cast<uint32_t>(at)).as<FrameworkElement>();
-      card.Measure(Windows::Foundation::Size{static_cast<float>(width),
-                                             static_cast<float>(INFINITY)});
-      view.Height(card.DesiredSize().Height);
+      // 所有卡片取最高那张的高度，翻页时卡片和下面的导航行都不跳（共享页 theme-carousel.tsx 同样让卡片拉伸到同一高度）。
+      double tallest = 0;
+      for (const auto &item : view.Items()) {
+        const auto card = item.as<FrameworkElement>();
+        card.Measure(Windows::Foundation::Size{static_cast<float>(width),
+                                               static_cast<float>(INFINITY)});
+        tallest = std::max(tallest, static_cast<double>(card.DesiredSize().Height));
+      }
+      view.Height(tallest);
     };
     flip.SelectionChanged(
         [sync](Inspectable const &, SelectionChangedEventArgs const &) { sync(); });
@@ -12702,6 +12679,8 @@ private:
         1, 9);
     const double font = std::clamp(document_.Number(L"candidate_font_size", 18),
                                    12.0, 32.0);
+    const bool preedit_area =
+        document_.Boolean(L"show_candidate_preedit_area", true);
     const bool preedit =
         document_.String(L"candidate_preedit_style", L"pinyin") != L"empty";
     // 首行的水杉 logo 随 `show_app_logo`（缺值读成关，与「布局」里那一行相同）。
@@ -12789,7 +12768,7 @@ private:
     body.Margin(Thickness{pad_x, pad_y, pad_x, 10 * scale});
     body.Spacing(6 * scale);
     // 首行照共享页的样例：打头是水杉 logo（候选窗的 16 DIP 见方、隔 6 DIP，CandidateCardSize.h 的 logo_side、logo_gap），再是拼音 ni'mf 和光标；拼音隐藏时首行只剩 logo，logo 也不画时整行不画，与候选窗一致。
-    if (brand || preedit) {
+    if (preedit_area && (brand || preedit)) {
       StackPanel head;
       head.Orientation(Orientation::Horizontal);
       head.Spacing(6 * scale);
@@ -12803,7 +12782,7 @@ private:
         head.Children().Append(logo);
       }
       // The candidate window draws the preedit in the accent colour at semibold; the caret after it is the shared sample's 1.5 DIP bar, 1.2 em high.
-      if (preedit) {
+      if (preedit_area && preedit) {
         const double preedit_size =
             std::clamp(document_.Number(L"candidate_preedit_font_size", 15), 12.0, 32.0) *
             scale;
@@ -12992,6 +12971,9 @@ private:
 
     if (in_tab(tab, L"preedit")) {
       auto preedit = add_group(page, L"预编辑");
+      bool_row(preedit, 0xE8D2, L"显示候选窗预编辑区",
+               L"关闭后候选窗只显示候选项列表", L"show_candidate_preedit_area", true,
+               true);
       number_select_row(preedit, 0xE8E9, L"预编辑字号", L"",
                         L"candidate_preedit_font_size", candidate_font_sizes(), 15, L"");
       select_row(
@@ -13258,6 +13240,92 @@ private:
     below.Children().Append(problem);
     add_row(group, 0xE71D, L"应用例外",
             L"切到这些程序时从指定的中文或英文开始，优先于上面的默认状态和记忆，「全局统一」下也生效；在程序里手动切换后，到下次切回这个程序之前不再套用。",
+            box, below);
+  }
+
+  // Vim 模式（`vim_mode_apps`）：名单里的程序收到不带修饰键的 Esc 时，Esc 照常交给程序，水杉同时切到英文。输入框加「添加」按钮，每个程序一行带「移除」；程序名的规范化和校验与应用例外同一套（AppInputModeRuleList.h），偏好库对两张表用同一条规则。共享名单里也装着 macOS 的 bundle id，它们原样保留。
+  void vim_mode_app_row(StackPanel const &group) {
+    const auto names = document_.Strings(L"vim_mode_apps");
+    InfoBar problem;
+    problem.IsOpen(false);
+    problem.IsClosable(true);
+    problem.Severity(InfoBarSeverity::Error);
+    problem.Margin(Thickness{0, 0, 0, 16});
+    problem.Visibility(Visibility::Collapsed);
+    problem.Closed([](InfoBar const &sender, InfoBarClosedEventArgs const &) {
+      sender.Visibility(Visibility::Collapsed);
+    });
+    TextBox input;
+    input.Width(180);
+    input.PlaceholderText(L"例如 code.exe");
+    input.IsEnabled(loaded_);
+    A11y::SetName(input, L"Vim 模式的程序文件名");
+    StackPanel box;
+    box.Orientation(Orientation::Horizontal);
+    box.Spacing(8);
+    box.Children().Append(input);
+    box.Children().Append(button_control(
+        L"添加",
+        [this, weak_input = make_weak(input), weak_problem = make_weak(problem)] {
+          auto field = weak_input.get();
+          if (!field)
+            return;
+          const auto name = nav::normalize_app_input_mode_rule(std::wstring_view(field.Text()));
+          if (const auto error = nav::validate_app_input_mode_rule(name, document_.Strings(L"vim_mode_apps"))) {
+            if (auto bar = weak_problem.get()) {
+              const wchar_t *message = app_input_mode_rule_problem(*error);
+              if (*error == nav::AppInputModeRuleError::Duplicate)
+                message = L"这个程序已经在 Vim 模式名单里了。";
+              else if (*error == nav::AppInputModeRuleError::TooMany)
+                message = L"Vim 模式名单最多 32 个程序，请先移除不再需要的。";
+              bar.Message(hstring(message));
+              bar.Visibility(Visibility::Visible);
+              bar.IsOpen(true);
+            }
+            return;
+          }
+          change([&](PreferencesDocument &doc) {
+            auto current = doc.Strings(L"vim_mode_apps");
+            current.push_back(name);
+            doc.SetStrings(L"vim_mode_apps", std::move(current));
+          }, true);
+        },
+        loaded_));
+    StackPanel below;
+    if (!names.empty()) {
+      StackPanel list;
+      list.Spacing(4);
+      list.Margin(Thickness{0, 0, 0, 16});
+      for (auto const &name : names) {
+        Grid item;
+        item.ColumnSpacing(16);
+        ColumnDefinition name_column;
+        name_column.Width(GridLength{1, GridUnitType::Star});
+        ColumnDefinition action_column;
+        action_column.Width(GridLength{1, GridUnitType::Auto});
+        item.ColumnDefinitions().Append(name_column);
+        item.ColumnDefinitions().Append(action_column);
+        auto label = make_text(name, 14, palette_.text);
+        label.VerticalAlignment(VerticalAlignment::Center);
+        Grid::SetColumn(label, 0);
+        item.Children().Append(label);
+        auto remove_button = button_control(L"移除", [this, name] {
+          change([&](PreferencesDocument &doc) {
+            auto current = doc.Strings(L"vim_mode_apps");
+            current.erase(std::remove(current.begin(), current.end(), name), current.end());
+            doc.SetStrings(L"vim_mode_apps", std::move(current));
+          }, true);
+        }, loaded_);
+        A11y::SetName(remove_button, hstring(L"把 " + name + L" 从 Vim 模式名单移除"));
+        Grid::SetColumn(remove_button, 1);
+        item.Children().Append(remove_button);
+        list.Children().Append(item);
+      }
+      below.Children().Append(list);
+    }
+    below.Children().Append(problem);
+    add_row(group, 0xE765, L"Vim 模式",
+            L"在这些程序里，不带修饰键的 Esc 在交给程序的同时把水杉切到英文；组字或候选开着时 Esc 仍只取消组字，再按一次才切。终端里的 Vim 要填终端程序。",
             box, below);
   }
 
@@ -13853,6 +13921,7 @@ private:
                L"切换输入模式后，在光标附近短暂显示“中”或“英”，不会抢占焦点。",
                L"input_mode_hud", true);
       app_input_mode_rule_row(language);
+      vim_mode_app_row(language);
     }
     if (in_tab(tab, L"selection"))
       build_selection_keys(page);
@@ -13905,6 +13974,11 @@ private:
     }
     if (chinese(scheme) && chinese_schemes.size() > 1)
       scheme_cards(group, chinese_schemes, scheme);
+
+    if (const auto *pack = msime::settings::scheme_resource::for_scheme(scheme)) {
+      request_sentence_packs();
+      sentence_pack_row(group, std::wstring(pack->id), std::wstring(pack->title));
+    }
 
     if (scheme == L"shuangpin") {
       // 选项顺序与共享页 shuangpinProfileOptions 相同。Windows 还没有自定义双拼的编辑页，平时不列「自定义双拼」；文档里已经是它（比如在 macOS 上选的、同步过来）时照共享页列出一项灰的，否则下拉框找不到当前值，显示成空白。
@@ -14225,6 +14299,9 @@ private:
     bool_row(word, 0xE8AB, L"退格键回退已选候选词",
              L"关闭后，退格只删除剩余拼写，保留已选文字；拼写删空时上屏已选文字。",
              L"backspace_reverts_selection", true);
+    bool_row(word, 0xE8AB, L"Esc 保留已选词",
+             L"造词时按 Esc 只清除还没选的拼音、保留已选的词，再按一次 Esc 整体取消。",
+             L"escape_keeps_selected_word", false);
 
     // Tab 和 PageUp/PageDown 两组固定开启，不再列出（NavigationPolicy.h 的 preference_navigation，HostCapabilities.tab_page_paging_switches）：关掉只会让它们在组字时被吃掉，并不交还应用。
     const std::array<std::pair<const wchar_t *, const wchar_t *>, 6> paging_keys{{
@@ -14268,6 +14345,8 @@ private:
     }
     bool_row(group, 0xE753, L"云候选", L"仅将当前正在组的拼写发送给 " + cloud_recipient + L"；不发送已上屏内容、词库或历史",
              L"cloud_candidates", false);
+    bool_row(group, 0xE753, L"显示云候选来源角标", L"在云候选末尾显示 ☁️；关闭后只隐藏标识，不影响候选内容和选词",
+             L"candidate_cloud_badge", true);
 
     const auto stored = document_.Value(L"cloud_candidate_provider");
     const std::wstring stored_text = stored && stored.ValueType() == JsonValueType::Object
@@ -14478,7 +14557,7 @@ private:
     const bool installing = sentence_pack_installing_.count(pack) > 0;
     const bool removing = sentence_pack_removing_.count(pack) > 0;
     // 副标题和按钮由 SentencePackModel.h 决定：状态没读回时只说「正在读取」、读失败时只给「重试」，都不给「下载」（#10839）。
-    const auto view = spk::row_view(sentence_packs_.knowledge, sentence_pack_status(pack), installing,
+    const auto view = msime::settings::scheme_resource::row_view(pack, sentence_packs_.knowledge, sentence_pack_status(pack), installing,
                                     sentence_pack_importing_.count(pack) > 0, removing,
                                     grammar_updates_available_.count(pack) > 0);
     const std::wstring subtitle(view.subtitle);
@@ -14537,7 +14616,10 @@ private:
       below.Margin(Thickness{0, 6, 0, 0});
       extra = below;
     }
-    inline_subtitle(add_row(group, 0xE8C1, title, subtitle, actions, extra));
+    auto row = add_row(group, 0xE8C1, title, subtitle, actions, extra);
+    A11y::SetAutomationId(row, L"resource-pack-" + pack);
+    auto status = row_subtitle(row);
+    A11y::SetAutomationId(status, L"resource-pack-" + pack + L"-state");
   }
 
   static std::wstring grammar_pack_for_model(std::wstring const &model) {
@@ -14578,8 +14660,12 @@ private:
     request.SetNamedValue(L"state_root", JsonValue::CreateStringValue(hstring(root.wstring())));
     run_host(
         [body = utf8(request.Stringify())] {
-          return take_response(msime_client_resource_packs(
+          auto response = take_response(msime_client_resource_packs(
               reinterpret_cast<const uint8_t *>(body.data()), body.size()));
+          if (response.ok)
+            response.text = msime::settings::scheme_resource::with_bundled_resources(
+                response.text, runtime_options_document());
+          return response;
         },
         [this](Response const &response) {
           bool ok = false;
@@ -14593,7 +14679,8 @@ private:
                 const auto object = item.GetObject();
                 const auto id = named_string(object, L"id");
                 if (id == L"settled-model" || id == L"grammar-model-wanxiang" ||
-                    id == L"grammar-model-baguwen" || id == L"grammar-model-baguwen-compact") {
+                    id == L"grammar-model-baguwen" || id == L"grammar-model-baguwen-compact" ||
+                    msime::settings::scheme_resource::find(id)) {
                   SentencePackStatus status{id, named_string(object, L"state"), {}};
                   for (auto const &file : named_objects(object, L"import_files"))
                     status.import_files.push_back({named_string(file, L"name"), named_string(file, L"url"),
@@ -14739,8 +14826,10 @@ private:
 
   fire_and_forget remove_sentence_pack(std::wstring const &id) {
     const bool settled = id == L"settled-model";
-    if (!co_await confirm(settled ? L"删除桌面神经联想模型" : L"删除语法模型",
-                          settled ? L"删除后切换输入框即可退回不经神经模型重排的整句候选。确定删除？"
+    const bool dictionary = msime::settings::scheme_resource::find(id) != nullptr;
+    if (!co_await confirm(dictionary ? L"删除方案词库" : settled ? L"删除桌面神经联想模型" : L"删除语法模型",
+                          dictionary ? L"删除后对应方案可能不可用，需要重新下载词库。确定删除？"
+                              : settled ? L"删除后切换输入框即可退回不经神经模型重排的整句候选。确定删除？"
                                   : L"删除后切换输入框即可退回无语法模型的候选行为。确定删除？",
                           L"删除"))
       co_return;
@@ -14834,11 +14923,15 @@ private:
       bool_row(candidates, 0xE8BD, L"上屏后联想",
                L"选词上屏后推荐后续文字，点选、按数字键或空格上屏，继续输入其他内容时消失；使用现有词库，开启学习时也参考个人词序，隐私输入不显示",
                L"next_word_prediction", false);
+      bool_row(candidates, 0xE8AB, L"回车学英文词",
+               L"按回车上屏输入的英文时，把这个单词写入英文词库，之后可以作为候选出现。",
+               L"enter_learns_english_word", true);
       // 与共享页一样，少有人改的混输开关收在组末的「更多选项」里。
       auto candidates_more = add_more_options(
           candidates, candidates_more_open_,
           focus_row_ == L"符号混输" || focus_row_ == L"颜文字混输" ||
-              focus_row_ == L"日文混输（实验）" || focus_row_ == L"只出单字" ||
+              focus_row_ == L"日文混输（实验）" || focus_row_ == L"快捷短语混输" ||
+              focus_row_ == L"只出单字" ||
               focus_row_ == L"移动光标后编辑光标后的部分" ||
               focus_row_ == L"本地整句联想");
       // 符号混输是后加的可选键，默认开，文档里平时没有它，回退值必须是 true。
@@ -14858,7 +14951,13 @@ private:
       bool_row(candidates_more, 0xE8C1, L"只出单字",
                L"候选只列单个汉字，不出词组和整句；选一个字后接着拼下一个字",
                L"single_character_only", false);
-      // 后加的可选键，关着时共享序列化不写它，回退值必须是 false（client-core 的 `caret_edit_suffix`）。共享页把它排在「快捷短语混输」旁边，Windows 没有那一行，排在「只出单字」后面。
+      // 快捷短语开启时共享层省略字段；只读已存对象，按共享层的缺字段规则回退为开启。
+      bool_row(candidates_more, 0xE8C1,
+               std::wstring(msime::settings::quick_phrase::title),
+               std::wstring(msime::settings::quick_phrase::description),
+               std::wstring(msime::settings::quick_phrase::preference),
+               msime::settings::quick_phrase::fallback, false, mixed_enabled, true);
+      // 后加的可选键，关着时共享序列化不写它，回退值必须是 false（client-core 的 `caret_edit_suffix`）。
       bool_row(candidates_more, 0xE8C1, L"移动光标后编辑光标后的部分",
                L"组字光标移到拼音中间时，光标前的部分固定为当前转换，候选改为编辑光标后的部分；首选是整句",
                L"caret_edit_suffix", false);
@@ -14875,16 +14974,23 @@ private:
 
     if (in_tab(tab, L"output")) {
       auto output = add_group(page, L"输出");
-      // 「中文输出」与共享页 TraditionalChineseOutputSection 一样是简体 / 繁体两段，说明随选项和方案变（InputSettingsModel.h）。Windows 不认繁体变体，只写 traditional_chinese_output。
-      const bool traditional = document_.Boolean(L"traditional_chinese_output", false);
+      // 「中文输出」与共享页 TraditionalChineseOutputSection 一样是简体 / 繁体两段；粤拼的存储值是简体开关，其他方案仍是繁体开关。
+      const auto scheme = document_.String(L"scheme", MSIME_EDITION_DEFAULT_SCHEME_W);
+      const bool cantonese = scheme == L"cantonese";
+      const bool traditional = cantonese
+                                   ? !document_.Boolean(L"cantonese_simplified_output", false)
+                                   : document_.Boolean(L"traditional_chinese_output", false);
       add_row(output, 0xE8C1, L"中文输出",
               ism::chinese_output_description(
-                  traditional, document_.String(L"scheme", MSIME_EDITION_DEFAULT_SCHEME_W)),
+                  traditional, scheme),
               segmented_control(L"中文输出", {{L"simplified", L"简体"}, {L"s2t", L"繁体"}},
                                 traditional ? L"s2t" : L"simplified",
-                                [this](std::wstring const &value) {
+                                [this, cantonese](std::wstring const &value) {
                                   change([&](PreferencesDocument &doc) {
-                                    doc.SetBoolean(L"traditional_chinese_output", value == L"s2t");
+                                    if (cantonese)
+                                      doc.SetBoolean(L"cantonese_simplified_output", value != L"s2t");
+                                    else
+                                      doc.SetBoolean(L"traditional_chinese_output", value == L"s2t");
                                   }, true);
                                 }));
       bool_row(output, 0xE8D2, L"中英文之间加空格",
@@ -16003,7 +16109,7 @@ private:
     return object;
   }
 
-  // Sends one dictionary action; `done` gets the response on the UI thread. Without host options there is nothing to send to.
+  // 词库操作在工作线程执行，清除经共享账号屏障；没有宿主选项时不发请求。
   void lexicon_request(JsonObject const &action, std::function<void(Response const &)> done) {
     const auto options = runtime_options_document();
     if (!options) {
@@ -16012,7 +16118,16 @@ private:
     }
     lexicon_busy_ = true;
     run_host(
-        [options = *options, body = utf8(action.Stringify())] {
+        [options = *options, body = utf8(action.Stringify()),
+         reset = action.GetNamedString(L"operation", L"") == L"reset"] {
+          if (reset) {
+            auto request = account_action(L"learning_reset_settings");
+            request.SetNamedValue(L"options", JsonValue::Parse(text(options)));
+            auto response = account_call(account_body(request));
+            if (response.ok)
+              note_dictionary_sync_change(options);
+            return response;
+          }
           return settings_dictionary_call(options, body);
         },
         [this, done = std::move(done)](Response const &response) {
@@ -16262,6 +16377,39 @@ private:
     });
   }
 
+  fire_and_forget clear_quick_phrases() {
+    if (lexicon_busy_ || !lexicon_resource_kind_.empty() || lexicon_kind_ != L"quick_phrase")
+      co_return;
+    auto strong = get_strong();
+    if (!co_await confirm(std::wstring(msime::settings::quick_phrase_clear::title),
+                          std::wstring(msime::settings::quick_phrase_clear::confirmation),
+                          std::wstring(msime::settings::quick_phrase_clear::confirm_button)))
+      co_return;
+    JsonObject action;
+    action.SetNamedValue(L"operation", JsonValue::CreateStringValue(text(msime::settings::quick_phrase_clear::operation)));
+    lexicon_feedback_.clear();
+    lexicon_request(action, [this](Response const &response) {
+      if (!response.ok) {
+        set_lexicon_feedback(dictionary_error_text(response_error(response), L"quick_phrase",
+                                                   L"清空快捷短语失败，请稍后重试。"),
+                             InfoBarSeverity::Error);
+        return;
+      }
+      try {
+        const auto value = JsonObject::Parse(text(response.text)).GetNamedObject(L"value");
+        const auto cleared = msime::settings::quick_phrase_clear::count_from_number(
+            value.GetNamedNumber(L"cleared"));
+        if (!cleared)
+          throw std::runtime_error("invalid quick phrase clear count");
+        set_lexicon_feedback(msime::settings::quick_phrase_clear::success_message(*cleared),
+                             InfoBarSeverity::Success);
+        lexicon_list(0);
+      } catch (...) {
+        set_lexicon_feedback(L"清空快捷短语后无法刷新词库，请手动刷新确认。", InfoBarSeverity::Error);
+      }
+    });
+  }
+
   fire_and_forget reset_learned_data() {
     if (lexicon_busy_)
       co_return;
@@ -16282,6 +16430,17 @@ private:
         learned_feedback_error_ = true;
         return;
       }
+      bool collections_pending = false;
+      try {
+        const auto value = JsonObject::Parse(text(response.text)).GetNamedObject(L"value");
+        if (!value.GetNamedBoolean(L"reset", false))
+          throw std::runtime_error("unconfirmed reset");
+        collections_pending = value.HasKey(L"collections_error");
+      } catch (...) {
+        learned_feedback_ = msime::settings::learning_reset::unconfirmed;
+        learned_feedback_error_ = true;
+        return;
+      }
       ++lexicon_list_generation_;
       lexicon_listing_ = false;
       lexicon_entries_.clear();
@@ -16289,8 +16448,9 @@ private:
       lexicon_offset_ = 0;
       lexicon_status_ = L"已清除学习数据";
       lexicon_list_error_.clear();
-      learned_feedback_ = L"已清除所有学习数据；输入方案和设置保持不变。";
-      learned_feedback_error_ = false;
+      learned_feedback_ = collections_pending ? msime::settings::learning_reset::collections_pending
+                                               : msime::settings::learning_reset::completed;
+      learned_feedback_error_ = collections_pending;
     });
   }
 
@@ -16920,7 +17080,7 @@ private:
     add_row(group, 0xE72C, L"检查词库更新", L"",
       button_control(running ? L"更新中…" : L"检查更新", [this] { dictionary_update_request(L"check"); }, known && !running));
     if (known && dictionary_update_status_->GetNamedBoolean(L"can_rollback", false))
-      add_row(group, 0xE777, L"恢复上一版词库", L"恢复后关闭自动更新，下次启动生效",
+      add_row(group, 0xE777, L"恢复上一版词库", L"恢复后跳过这一版，有更新的版本时仍会自动更新；下次启动生效",
         button_control(L"恢复", [this] { dictionary_update_request(L"rollback"); }, !running));
     auto note = group_note(dictionary_update_text());
     A11y::SetAutomationId(note, L"dictionary-update-status");
@@ -16932,6 +17092,12 @@ private:
 
   // 共享页的 DictionarySettingsPage 在 macOS 桌面上的样子。顶上是词库页的导航（make_lexicon_nav），然后是词库操作的结果（make_lexicon_feedback，在标签下面、面板上面，切标签时清掉），「完善公共词库」在所有标签之上一直显示。「查找词库」是本地词库管理（build_lexicon_lookup）；「管理词库」依次是导入与导出、词库更新、「更多」里的背单词和学习数据（build_lexicon_manage）；「云端词库」只有打开云词库面板的一行：共享页在这里内嵌整个云词库，本窗口不嵌网页，面板仍由 MSIME.exe 显示。背单词是从「管理词库」进入的子页（build_vocabulary_view），打开时整页只画它。
   void build_lexicon_page(StackPanel const &page) {
+    auto groups = add_group(page, L"词库分组");
+    add_row(groups, 0xE8F1, L"词库分组", L"", button_control(L"管理分组…", [this] {
+      HWND owner = nullptr;
+      check_hresult(get_strong().as<Window>().as<::IWindowNative>()->get_WindowHandle(&owner));
+      if (const auto options = runtime_options_document()) msime::settings::show_dictionary_collections(owner, *options);
+    }));
     if (!indexing_) {
       lexicon_results_host_ = nullptr;
       lexicon_feedback_bar_ = nullptr;
@@ -16966,6 +17132,13 @@ private:
       auto cloud = add_group(page, L"云词库");
       shell_row(cloud, 0xE753, L"云词库", L"管理同步到账号的词条和备份", L"打开云词库",
                 nav::shell_links::cloud_dictionary);
+      auto clear = button_control(L"清空…", [this] {
+        HWND owner = nullptr;
+        check_hresult(get_strong().as<Window>().as<::IWindowNative>()->get_WindowHandle(&owner));
+        msime::settings::show_cloud_quick_phrase_clear(owner, account_body(account_action(L"status")));
+      });
+      A11y::SetAutomationId(clear, L"lexicon-clear-cloud-quick-phrases");
+      add_row(cloud, 0xE74D, L"清空云端快捷短语", L"其他云端词库保留；确认前显示实际条数。", clear);
       build_dictionary_sync(page);
     }
   }
@@ -17159,10 +17332,20 @@ private:
     footer.ColumnDefinitions().Append(gap_column);
     footer.ColumnDefinitions().Append(pager_column);
     if (!resource) {
+      StackPanel actions;
+      actions.Orientation(Orientation::Horizontal);
+      actions.Spacing(8);
       auto add = button_control(L"新增词条", [this] { edit_lexicon_entry(std::nullopt); }, !lexicon_busy_);
       add.as<Button>().Padding(Thickness{12, 0, 12, 0});
       A11y::SetAutomationId(add, L"lexicon-add");
-      footer.Children().Append(add);
+      actions.Children().Append(add);
+      if (kind == L"quick_phrase") {
+        auto clear = button_control(L"清空快捷短语", [this] { clear_quick_phrases(); }, !lexicon_busy_);
+        clear.as<Button>().Padding(Thickness{12, 0, 12, 0});
+        A11y::SetAutomationId(clear, L"lexicon-clear-quick-phrases");
+        actions.Children().Append(clear);
+      }
+      footer.Children().Append(actions);
     }
     StackPanel pager;
     pager.Orientation(Orientation::Horizontal);
@@ -19324,6 +19507,7 @@ private:
     stats_day_.reset();
     stats_selected_.reset();
     stats_tab_ = L"keys";
+    stats_key_language_ = "all";
     stats_calendar_offset_ = 0;
     stats_details_offset_ = 0;
     stats_upload_.reset();
@@ -19435,11 +19619,19 @@ private:
     request.SetNamedValue(L"action", action);
     request.SetNamedValue(L"status", JsonValue::CreateBooleanValue(true));
     const auto body = utf8(request.Stringify());
+    const bool with_achievements = current_page_ == "stats";
+    const auto statistics_directory = state_directory().wstring();
+    const auto statistics_day = local_day();
     auto weak = get_weak();
     auto queue = DispatcherQueue();
     co_await resume_background();
     auto status = statistics_status(take_response(msime_client_typing_statistics(
         reinterpret_cast<const uint8_t *>(body.data()), body.size())));
+    if (status && with_achievements) {
+      status->achievements = typing::load_achievements(statistics_directory, statistics_day,
+                                                     runtime_options_document());
+      status->signature += status->achievements ? status->achievements->signature : "summary_unavailable";
+    }
     queue.TryEnqueue([weak, done = std::move(done), status = std::move(status)] {
       if (auto self = weak.get(); self && !self->closed_)
         done(status);
@@ -20133,8 +20325,13 @@ private:
   // 「按键热力图」：当前范围内每个键按了多少次，画在记下这些次数的那种键盘上。
   void stats_keys(StackPanel const &page, typing::Statistics const &statistics,
                   std::optional<std::vector<std::string>> const &scope, std::wstring const &scope_label) {
-    const auto model = typing::keyboard_model(typing::scoped_key_counts(statistics.daily_keys, scope));
+    const typing::KeyLanguageSnapshot languages(statistics.daily_keys, stats_->key_languages, scope);
+    stats_key_language_ = languages.resolved(stats_key_language_);
+    const auto model = typing::keyboard_model(languages.counts(stats_key_language_));
     auto body = stats_section(page, L"按键热力图 · " + scope_label);
+    typing::append_key_language_picker(body, languages, stats_key_language_,
+        [this](std::wstring const &title) { return make_text(title, 13, palette_.text); },
+        [this](std::string const &language) { stats_key_language_ = language; redraw_stats(); });
     if (model.total == 0) {
       body.Children().Append(stats_empty(L"这段时间还没有按键记录"));
     } else {
@@ -20644,14 +20841,14 @@ private:
     auto tabs = segmented_control(
         L"统计内容",
         {{L"keys", L"按键"}, {L"trend", L"趋势"}, {L"kind", L"类型"}, {L"mode", L"模式"},
-         {L"scheme", L"方案"}, {L"ranks", L"候选"}},
+         {L"scheme", L"方案"}, {L"ranks", L"候选"}, {L"achievements", L"成就"}},
         stats_tab_,
         [this](std::wstring const &value) {
           // 桌面上切换标签时保留选中的那一天：它的柱子在「趋势」里，其他标签正是用来看这一天的分项。
           stats_tab_ = value;
           redraw_stats();
         },
-        true, false, 6, L"statistics-tab");
+        true, false, 7, L"statistics-tab");
     tabs.HorizontalAlignment(HorizontalAlignment::Left);
     tabs.Margin(Thickness{0, 24, 0, 0});
     page.Children().Append(tabs);
@@ -20677,6 +20874,11 @@ private:
       stats_details(page, statistics, today);
     if (stats_tab_ == L"ranks")
       stats_candidate_ranks(page, statistics);
+    if (stats_tab_ == L"achievements")
+      typing::append_achievements(stats_section(page, L"成就"), status.achievements,
+          [this](std::wstring const &text, bool title) {
+            return make_text(text, title ? 15 : 13, title ? palette_.text : palette_.sub);
+          });
 
     auto group = add_group(page, L"");
     group.Margin(Thickness{0, 28, 0, 0});
@@ -20828,6 +21030,7 @@ private:
     value.combo_counter = document_.Boolean(L"plugins.combo_counter", value.combo_counter);
     value.combo_tier_sound = document_.Boolean(L"plugins.combo_tier_sound", value.combo_tier_sound);
     value.phrase_tables = document_.Strings(L"plugins.phrase_tables");
+    value.plugin_order = document_.Strings(L"plugins.plugin_order");
     value.helpcode_pack_quanpin =
         document_.String(L"plugins.helpcode_pack_quanpin", value.helpcode_pack_quanpin);
     value.helpcode_pack_shuangpin =
@@ -20872,6 +21075,7 @@ private:
     flag(L"plugins.combo_counter", before.combo_counter, after.combo_counter);
     flag(L"plugins.combo_tier_sound", before.combo_tier_sound, after.combo_tier_sound);
     list(L"plugins.phrase_tables", before.phrase_tables, after.phrase_tables);
+    list(L"plugins.plugin_order", before.plugin_order, after.plugin_order);
     word(L"plugins.helpcode_pack_quanpin", before.helpcode_pack_quanpin, after.helpcode_pack_quanpin);
     word(L"plugins.helpcode_pack_shuangpin", before.helpcode_pack_shuangpin,
          after.helpcode_pack_shuangpin);
@@ -20883,6 +21087,22 @@ private:
     if (next == before)
       return;
     change([&](PreferencesDocument &doc) { write_plugin_preferences(doc, before, next); }, true);
+  }
+
+  // 列表卡片的排序只写展示顺序，不改变指令表、短语表或脚本插件的运行顺序。
+  void reorder_plugin_list(std::wstring const &source, std::wstring const &target) {
+    auto next = plugin_preferences();
+    auto order = pg::normalized_plugin_order(plugin_catalog_.packages, next.plugin_order);
+    const auto from = std::find(order.begin(), order.end(), source);
+    const auto to = std::find(order.begin(), order.end(), target);
+    if (from == order.end() || to == order.end() || from == to)
+      return;
+    const auto item = *from;
+    order.erase(from);
+    const auto target_after = std::find(order.begin(), order.end(), target);
+    order.insert(target_after, item);
+    next.plugin_order = std::move(order);
+    change_plugins(next);
   }
 
   // 指令表详情和 @ 名单里的「打开」按钮就地打开「输入 → 快捷模式」里的开关，写的是同一个键。
@@ -21406,12 +21626,14 @@ private:
 
   // 插件库的一张卡片（macOS 插件库的 `LibraryCard`）：整张是一个按钮，读屏读到标题，说明和标记作为帮助文本。左边 40 DIP 的图标块，中间是半粗体标题、次要色说明和强调色标记，右边淡出的「›」；12 圆角、1 DIP 细描边、分组卡片的底色，悬停和按下时底色和描边换成淡强调色。`shortcut` 是顶部的快捷卡片（「声音与效果」「@ 名单」）：至少 80 DIP 高、16 内边距、图标与文字相隔 14、14 DIP 标题和 12 DIP 说明，图标块 12 圆角、铺淡强调色、图标用强调色；插件卡片至少 76 DIP 高、14 内边距、相隔 12、13 DIP 标题（放不下时截断，悬停提示全名）和 11 DIP 说明，图标块 10 圆角、中性底、次要色图标，悬停和按下时图标换成强调色。
   Button plugin_library_card(wchar_t glyph, std::wstring const &title, std::wstring const &description,
-                             std::wstring const &marker, bool shortcut, std::function<void()> open) {
+                             std::wstring const &marker, bool shortcut, std::function<void()> open,
+                             std::vector<FrameworkElement> controls = {},
+                             std::wstring drag_key = {}) {
     record(title, description);
     Grid content;
     content.ColumnSpacing(shortcut ? 14 : 12);
     for (auto width : {GridLength{40, GridUnitType::Pixel}, GridLength{1, GridUnitType::Star},
-                       GridLength{1, GridUnitType::Auto}}) {
+                       GridLength{1, GridUnitType::Auto}, GridLength{1, GridUnitType::Auto}}) {
       ColumnDefinition column;
       column.Width(width);
       content.ColumnDefinitions().Append(column);
@@ -21450,11 +21672,21 @@ private:
       texts.Children().Append(make_text(marker, 11, palette_.accent));
     Grid::SetColumn(texts, 1);
     content.Children().Append(texts);
+    if (!controls.empty()) {
+      StackPanel actions;
+      actions.Orientation(Orientation::Horizontal);
+      actions.Spacing(4);
+      actions.VerticalAlignment(VerticalAlignment::Center);
+      for (auto const &control : controls)
+        actions.Children().Append(control);
+      Grid::SetColumn(actions, 2);
+      content.Children().Append(actions);
+    }
     auto chevron = make_icon(0xE76C, 12, palette_.sub);
     chevron.Opacity(.6);
     chevron.VerticalAlignment(VerticalAlignment::Center);
     A11y::SetAccessibilityView(chevron, Microsoft::UI::Xaml::Automation::Peers::AccessibilityView::Raw);
-    Grid::SetColumn(chevron, 2);
+    Grid::SetColumn(chevron, 3);
     content.Children().Append(chevron);
 
     Button card;
@@ -21492,6 +21724,33 @@ private:
     if (!help.empty())
       A11y::SetHelpText(card, hstring(help));
     card.Click([open = std::move(open)](Inspectable const &, RoutedEventArgs const &) { open(); });
+    if (!shortcut && !drag_key.empty()) {
+      card.CanDrag(true);
+      card.AllowDrop(true);
+      card.DragStarting([drag_key](
+                            Microsoft::UI::Xaml::UIElement const &,
+                            Microsoft::UI::Xaml::DragStartingEventArgs const &args) {
+        args.Data().SetText(hstring(drag_key));
+        args.Data().RequestedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move);
+      });
+      card.DragOver([](Inspectable const &, Microsoft::UI::Xaml::DragEventArgs const &args) {
+        args.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move);
+      });
+      card.Drop([this, drag_key](Inspectable const &, Microsoft::UI::Xaml::DragEventArgs const &args) {
+        const auto view = args.DataView();
+        if (!view.Contains(Windows::ApplicationModel::DataTransfer::StandardDataFormats::Text()))
+          return;
+        args.AcceptedOperation(Windows::ApplicationModel::DataTransfer::DataPackageOperation::Move);
+        view.GetTextAsync().Completed(
+            [this, drag_key](auto const &operation, Windows::Foundation::AsyncStatus status) {
+              if (status != Windows::Foundation::AsyncStatus::Completed)
+                return;
+              const std::wstring source = operation.GetResults().c_str();
+              if (source != drag_key)
+                reorder_plugin_list(source, drag_key);
+            });
+      });
+    }
     mark_search_target(title, card);
     return card;
   }
@@ -21933,6 +22192,10 @@ private:
         indexing_ ? std::wstring(pg::library_all) : pg::library_selected_kind(plugin_library_kind_, categories);
     const auto query = indexing_ ? std::wstring() : pg::library_query(plugin_library_query_);
     const auto groups = pg::library_groups(plugin_catalog_.packages, missing, categories, selected, query);
+    const auto plugin_order = pg::normalized_plugin_order(plugin_catalog_.packages, preferences.plugin_order);
+    std::map<std::wstring, std::size_t> plugin_order_index;
+    for (std::size_t index = 0; index < plugin_order.size(); ++index)
+      plugin_order_index.emplace(plugin_order[index], index);
     if (plugin_catalog_state_ == PluginCatalogState::loading && !indexing_)
       sections.Children().Append(plugin_empty_message(L"正在读取插件…"));
     if (plugin_catalog_state_ == PluginCatalogState::failed)
@@ -21940,7 +22203,11 @@ private:
     if (loaded && groups.empty())
       sections.Children().Append(plugin_empty_message(pg::library_empty_message(query)));
     const auto running = plugin_running_scripts();
-    for (auto const &group : groups) {
+    for (auto group : groups) {
+      std::stable_sort(group.packs.begin(), group.packs.end(), [&](auto const *left, auto const *right) {
+        return plugin_order_index.at(pg::plugin_key(left->kind, left->id)) <
+               plugin_order_index.at(pg::plugin_key(right->kind, right->id));
+      });
       const auto title = pg::library_section_title(group.kind);
       if (indexing_)
         group_index_ = title;
@@ -21973,14 +22240,47 @@ private:
       if (group.packs.empty() && group.gone.empty() && loaded)
         note(L"还没有导入指令表。");
       auto grid = responsive_grid(245, 10, 2);
-      for (auto const *pack : group.packs) {
+      for (std::size_t pack_index = 0; pack_index < group.packs.size(); ++pack_index) {
+        auto const *pack = group.packs[pack_index];
         const auto key = L"pack/" + pack->kind + L"/" + pack->id;
         const auto marker = pack->kind == L"script" ? pg::script_marker(*pack, plugin_grants(), running)
                                                     : pg::pack_marker(*pack, preferences, kinds, modes);
+        std::vector<FrameworkElement> controls;
+        if (pack->kind == L"command_table" || pack->kind == L"phrase_table") {
+          const bool command = pack->kind == L"command_table";
+          const auto table = command ? pg::command_table_switch(preferences, pack->id)
+                                     : pg::phrase_table_switch(preferences, pack->id);
+          controls.push_back(toggle_control(L"启用", table.on, [this, command, id = pack->id](bool on) {
+            auto next = plugin_preferences();
+            auto &tables = command ? next.command_tables : next.phrase_tables;
+            tables = pg::with_table(tables, id, on);
+            change_plugins(next);
+          }, !table.full));
+        }
+        // WinUI 的拖放事件和共享页使用同一份顺序字段；另外提供键盘和读屏可达的上移、下移操作。
+        const auto source_order_key = pg::plugin_key(pack->kind, pack->id);
+        if (pack_index > 0) {
+          const auto target_order_key = pg::plugin_key(group.packs[pack_index - 1]->kind,
+                                                       group.packs[pack_index - 1]->id);
+          controls.push_back(button_control(L"↑", [this, source_order_key, target_order_key] {
+            reorder_plugin_list(source_order_key, target_order_key);
+          }));
+        } else {
+          controls.push_back(button_control(L"↑", [] {}, false));
+        }
+        if (pack_index + 1 < group.packs.size()) {
+          const auto target_order_key = pg::plugin_key(group.packs[pack_index + 1]->kind,
+                                                       group.packs[pack_index + 1]->id);
+          controls.push_back(button_control(L"↓", [this, source_order_key, target_order_key] {
+            reorder_plugin_list(source_order_key, target_order_key);
+          }));
+        } else {
+          controls.push_back(button_control(L"↓", [] {}, false));
+        }
         auto card = plugin_library_card(plugin_kind_glyph(pack->kind), pack->name, pg::pack_row_description(*pack),
                                         marker, false, [this, kind = pack->kind, id = pack->id, key] {
                                           open_plugin_view(PluginView::pack, kind, id, key);
-                                        });
+                                        }, std::move(controls), pg::plugin_key(pack->kind, pack->id));
         grid.Children().Append(card);
         rows.emplace_back(key, card);
       }
@@ -27870,6 +28170,7 @@ private:
   std::optional<std::string> stats_selected_;
   std::optional<std::string> stats_day_;
   std::wstring stats_tab_ = L"keys";
+  std::string stats_key_language_ = "all";
   // 日历热力图和按日明细的横向滚动位置，跨重画保留。
   double stats_calendar_offset_ = 0;
   double stats_details_offset_ = 0;
@@ -28025,6 +28326,7 @@ private:
   // AI 服务商下拉的品牌图标，按服务商 id 缓存解码好的位图（没有图标的服务商存空），见 ai_provider_icon。
   std::map<std::wstring, Imaging::BitmapImage> provider_icon_bitmaps_;
   NavigationView navigation_{nullptr};
+  bool mica_ = false;
   ScrollViewer scroll_{nullptr};
   Border preview_host_{nullptr};
   Grid preview_frame_{nullptr};
@@ -28082,6 +28384,8 @@ private:
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
+  const int repair = msime::settings::input_method::run_if_requested(command);
+  if (repair >= 0) return repair;
   const int gameProfileResult = msime::windows::game_profile::run_if_requested(command);
   if (gameProfileResult >= 0) return gameProfileResult;
   const auto route = msime::windows::requested_surface_route("settings");

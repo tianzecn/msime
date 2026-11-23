@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod withdrawal;
+
 const API: &str =
     "https://api.github.com/repos/metasequoiaime/msime-dictionary/releases?per_page=100";
 const DOWNLOAD: &str = "https://github.com/metasequoiaime/msime-dictionary/releases/download/";
@@ -439,6 +441,23 @@ pub fn bundled_resources(state: &Path, baseline: &ResourceSet) -> Option<PathBuf
         .map(|s| s.bundled_resources.clone())
 }
 
+/// 更新记录里记下的随包资源目录，`active` 在前、`previous` 在后，只要绝对路径。
+///
+/// `bundled_resources` 记的是安装包把资源解到了哪里，不是对词库内容的断言：词库文件在准备代次时按当前的锁校验，随包目录里的其他内容（内置辅助码表）由宿主随安装包刷新。所以这里与 [`bundled_resources`] 不同，不按本版本的词库锁校验记录。覆盖安装换了随包词库锁之后，旧版本留下的记录过不了新基线，但它记的仍是安装包解包的地方。
+///
+/// 只读两个 `bundled_resources` 字段，不按 [`Installed`] 的类型整份解析：记录里的词库清单换了格式时，位置照样读得出来。要按锁校验词库的调用方仍用 [`bundled_resources`]。
+pub fn recorded_bundled_directories(state: &Path) -> Vec<PathBuf> {
+    let Ok(installed) = read::<serde_json::Value>(&root(state).join("installed.json")) else {
+        return Vec::new();
+    };
+    ["active", "previous"]
+        .into_iter()
+        .filter_map(|key| installed.get(key)?.get("bundled_resources")?.as_str())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .collect()
+}
+
 /// 已有输入会话的快照仍按它自己的代次校验，不能被后台刚发布的新选择误判成旧锁。
 pub fn set_for_directory(state: &Path, baseline: &ResourceSet, path: &Path) -> Option<ResourceSet> {
     let installed: Installed = read(&root(state).join("installed.json")).ok()?;
@@ -599,11 +618,16 @@ pub fn rollback(context: &UpdateContext) -> Result<UpdateStatus, UpdateError> {
     if let Some(previous) = &installed.previous {
         validate_selection(previous, &context.baseline)?;
     }
+    if let Some(current) = &installed.active {
+        validate_selection(current, &context.baseline)?;
+        // 先记住跳过的版本再发布回退，不改开关；中断只会多跳过一次，不会立即重装问题版本。
+        withdrawal::remember_skipped(&context.state_root, &current.version)?;
+    } else if installed.previous.is_none() {
+        return Err(UpdateError::Invalid);
+    }
     let current = installed.active.take();
     installed.active = installed.previous.take();
     installed.previous = current;
-    // 回退同时关闭自动更新，避免下一次检查立即装回同一版。
-    write(&folder.join("config.json"), &Config { enabled: false })?;
     write(&folder.join("installed.json"), &installed)?;
     let mut result = status(context);
     result.phase = "rolled_back".into();
@@ -1055,9 +1079,18 @@ fn check_with(
     write(&folder.join("status.json"), &status)?;
     let result = (|| {
         let bytes = fetch(transport, API, 16 * 1024 * 1024)?;
+        if switched_off(&folder, enabled_at_start) {
+            return Err(UpdateError::Cancelled);
+        }
         let mut releases: Vec<Release> =
             serde_json::from_slice(&bytes).map_err(|_| UpdateError::Invalid)?;
+        if withdrawal::restore_previous(context, &releases)? {
+            status.phase = "rolled_back".into();
+            return Ok(());
+        }
+        let skipped = withdrawal::skipped_version(&context.state_root)?;
         releases.retain(|r| !r.draft && !r.prerelease && version(&r.tag_name).is_some());
+        releases.retain(|r| version(&r.tag_name) != skipped);
         releases.sort_by_key(|r| std::cmp::Reverse(version(&r.tag_name)));
         let current = version(&status.version);
         let active = selected(&context.state_root, &context.baseline);

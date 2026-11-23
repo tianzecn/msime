@@ -8,6 +8,7 @@
 @property(nonatomic) NSRange selection;
 @property(nonatomic) NSRange marking;
 @property(nonatomic) BOOL unreadable;
+@property(nonatomic) BOOL keepMarkAfterCommit;
 @end
 @implementation SpacingClient
 - (NSString *)bundleIdentifier { return @"app.example.Writer"; }
@@ -22,10 +23,11 @@
     NSRange target = range.location != NSNotFound ? range : self.marking.location != NSNotFound ? self.marking : self.selection;
     self.document = [self.document stringByReplacingCharactersInRange:target withString:text];
     self.selection = NSMakeRange(target.location + text.length, 0);
-    self.marking = NSMakeRange(NSNotFound, 0);
+    if (!self.keepMarkAfterCommit) self.marking = NSMakeRange(NSNotFound, 0);
 }
 - (void)setMarkedText:(id)value selectionRange:(NSRange)selection replacementRange:(NSRange)replacement {
     NSString *text = [value isKindOfClass:NSAttributedString.class] ? [value string] : value;
+    if (self.keepMarkAfterCommit && !text.length) return;
     NSRange target = replacement.location != NSNotFound ? replacement : self.marking.location != NSNotFound ? self.marking : self.selection;
     self.document = [self.document stringByReplacingCharactersInRange:target withString:text ?: @""];
     self.marking = text.length ? NSMakeRange(target.location, text.length) : NSMakeRange(NSNotFound, 0);
@@ -35,12 +37,23 @@
 
 @interface SpacingController : MSIMEInputController
 @property(nonatomic) BOOL secure;
+@property(nonatomic) BOOL switchesModeDuringEvent;
+@property(nonatomic) msime::mac::TypingSource lastKeySource;
 @end
 @implementation SpacingController
 - (void)ensureAppearance {}
 - (void)prepareSession {}
 - (BOOL)secureEventInputActive { return self.secure; }
-- (void)recordKeyPress:(NSEvent *)event client:(id)sender { (void)event; (void)sender; }
+- (void)recordKeyPress:(NSEvent *)event client:(id)sender source:(msime::mac::TypingSource)source {
+    (void)event; (void)sender;
+    self.lastKeySource = source;
+}
+- (BOOL)handleKeyEvent:(NSEvent *)event client:(id)sender {
+    if (!self.switchesModeDuringEvent) return [super handleKeyEvent:event client:sender];
+    MSIMEAppearancePreferences *appearance = [self valueForKey:@"appearance"];
+    appearance.englishMode = YES;
+    return NO;
+}
 - (void)recordPassthroughKey:(NSEvent *)event client:(id)sender { (void)event; (void)sender; }
 - (void)reportKeyToLifecycle:(NSEvent *)event { (void)event; }
 - (void)renderCandidates {}
@@ -117,6 +130,19 @@ int main() {
             [controller apply:[session typeASCII:character shift:NO error:nil]];
         [controller apply:[session command:MSIME_COMMIT_CANDIDATE error:nil]];
         assert([client.document isEqual:@"A 甲"]);
+        // IMK 客户端若在提交回调后仍报告旧 marked text，不能再做绝对范围替换，
+        // 否则同一段英文会被追加一次（#11149）。
+        appearance.englishMode = NO;
+        client = Client(@"甲mcp");
+        client.selection = NSMakeRange(client.document.length, 0);
+        client.marking = NSMakeRange(1, 3);
+        client.keepMarkAfterCommit = YES;
+        [controller setValue:client forKey:@"activeClient"];
+        [controller setValue:@YES forKey:@"clientHasMarkedText"];
+        [controller apply:@{@"commit":@"mcp", @"commit_context":@{@"scheme":@0, @"local_mode":@"none"},
+            @"view":@{@"scheme":@0, @"editing_text":@"", @"candidates":@[]}}];
+        assert([client.document isEqual:@"甲mcp"]);
+        assert(NSEqualRanges(client.marking, NSMakeRange(1, 3)));
         client = Client(@"甲");
         [controller setValue:client forKey:@"activeClient"];
         [controller apply:@{@"commit": @"AB", @"commit_context": @{@"scheme": @0, @"local_mode": @"temporary_english"},
@@ -137,6 +163,22 @@ int main() {
         [controller apply:@{@"commit":@"AB", @"commit_context":@{@"scheme":@0, @"local_mode":@"temporary_english"},
             @"view":[session viewWithError:nil]}];
         assert([client.document isEqual:@"甲AB"]);
+        // 通过真实事件分派检查快照时序：键内切模式也不能重标这个键。
+        const bool statisticsBefore = MSIMETypingStatisticsEnabled.exchange(true);
+        controller.switchesModeDuringEvent = YES;
+        appearance.englishMode = NO;
+        [controller setValue:client forKey:@"activeClient"];
+        [controller setValue:@{@"scheme": @0, @"local_mode": @"none"} forKey:@"view"];
+        [controller handleEvent:Key(@"A") client:client];
+        assert(appearance.englishMode && controller.lastKeySource == msime::mac::TypingSource::Quanpin);
+        // 英文关闭态不被上一次留下的临时日文模式覆盖。
+        [controller setValue:@{@"scheme": @0, @"local_mode": @"temporary_japanese"} forKey:@"view"];
+        [controller handleEvent:Key(@"A") client:client];
+        assert(controller.lastKeySource == msime::mac::TypingSource::English);
+        // 尚未接管的新客户端不能借用旧客户端视图。
+        [controller handleEvent:Key(@"A") client:Client(@"合成")];
+        assert(controller.lastKeySource == msime::mac::TypingSource::Unknown);
+        MSIMETypingStatisticsEnabled.store(statisticsBefore);
         [controller setValue:nil forKey:@"session"];
         session = nil;
         assert([NSFileManager.defaultManager removeItemAtPath:root error:nil]);

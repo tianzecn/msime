@@ -93,6 +93,8 @@ export type Preferences = PunctuationPreferences &
     candidate_fixed_badge_style?: "paperclip" | "pushpin" | "dot";
     /** AI 联想候选的来源角标样式；缺省为 `robot`（🤖），另一档是 `whale`（🐳）。 */
     candidate_ai_badge_style?: "robot" | "whale";
+    /** 云候选来源角标是否显示；Windows 原生候选窗消费，缺省开启。 */
+    candidate_cloud_badge?: boolean;
     english_suggestions?: boolean;
     english_online_candidates?: boolean;
     translation_target_language?: TranslationLanguage;
@@ -161,6 +163,8 @@ export type Preferences = PunctuationPreferences &
     touch_twenty_six_key_style?: "standard" | "comma_period" | "long_space" | "emoji";
     /** 手机触屏 14 键与 18 键字母层（全拼、双拼、五笔 14 键）底行的样式。缺省为现有底行，client-core 不写进文档；桌面宿主保留、不读。 */
     touch_fourteen_key_style?: "standard" | "long_space" | "emoji";
+    /** 手机触屏 14/18 键三排字母键宽度；缺省为现有等宽。 */
+    touch_fourteen_key_letter_widths?: "equal" | "varied";
     /** 手机触屏九键字母层（拼音九键、九键双拼、笔画）底行的样式；除 `tall_return`（右侧大回车：回车跨右列下两行，符 移到符号栏下方，右列的 ！ 并进符号栏）外，符号栏和右侧功能列不变。缺省为现有底行，client-core 不写进文档；桌面宿主保留、不读。 */
     touch_nine_key_style?: "standard" | "comma_period" | "emoji" | "tall_return";
     /** 手机触屏九键字母层（拼音九键、九键双拼、笔画）左侧符号栏的符号，按显示顺序。缺省或空数组是各端出厂表（三端都是 ， 。 ？），等于出厂表时写空数组；读入时 client-core 逐项丢掉不合规的项（空串、含空白或控制字符、超过 4 个码位、重复），最多 30 项、用空格连起来不超过 200 个 UTF-16 单元。空数组不写进文档；桌面宿主保留、不读。 */
@@ -187,6 +191,8 @@ export type Preferences = PunctuationPreferences &
     touch_language_key_side?: "right" | "left";
     /** 手机触屏拼音九键字母层 1–9 键的滑动：`up` 上滑输入键上的数字、下滑弹出数字和字母，`down` 反过来，`off` 没有滑动手势。缺键或不认识的值按 `off`，client-core 不写默认值；桌面宿主保留、不读。 */
     touch_nine_key_swipe_digits?: "off" | "up" | "down";
+    /** 手机触屏拼音九键字母 flick 阈值，14–48、步进 2，默认 24。 */
+    touch_nine_key_flick_threshold?: number;
     /** 触屏键盘的拼写写进输入框还是只画在候选栏；缺省为输入框。与桌面候选窗的 `candidate_preedit_style` 无关。 */
     touch_spelling_position?: "editor" | "candidate_bar";
     touch_toolbar?: Partial<TouchToolbarPreferences>;
@@ -235,6 +241,8 @@ export type Preferences = PunctuationPreferences &
     /** macOS 菜单栏里常驻显示当前输入模式（中/双/五/日……，英文时为「英」）的状态项，默认关闭。 */
     input_mode_status_item?: boolean;
     candidate_layout?: "horizontal" | "vertical";
+    /** Windows 候选窗是否保留预编辑首行；缺字段按开启，文字样式仍由 `candidate_preedit_style` 决定。 */
+    show_candidate_preedit_area?: boolean;
     show_candidate_page_number?: boolean;
     /** macOS 候选窗首行的输入状态文字和枝叶装饰，缺省显示。 */
     show_candidate_status?: boolean;

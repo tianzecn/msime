@@ -45,6 +45,8 @@ final class EighteenKeyKeyboardTests: XCTestCase {
     XCTAssertEqual(EighteenKeyLayout.rows.joined().compactMap(\.keyID).count, 18,
                    "every key counts on an id client-services accepts, or the whole batch is refused")
     XCTAssertEqual(FourteenKeyLayout.rows[0][0].keyID, "FourteenQW", "the 14 keys keep their own ids")
+    XCTAssertEqual(EighteenKeyLayout.rows.joined().compactMap(\.cornerHint),
+                   [";", "…", "-", "¥", "&", "(", ")", "@", "#", "%", "*", ":", "\"", "~", "、", "?", "!", "/"])
   }
 
   /// 横滑的规则与 Android 相同：超过 24pt 且横向大于纵向 1.5 倍才选字母，左滑取左字母、右滑取右字母，单字母键不选。
@@ -62,7 +64,7 @@ final class EighteenKeyKeyboardTests: XCTestCase {
 
   // MARK: - 桥接
 
-  /// 全拼 18 键按组码打出「你好」，会话重建后网格仍在；全拼不收横滑的精确大写，换回 26 键后网格关掉。
+  /// 全拼 18 键按组码打出「你好」，会话重建后网格仍在；精确大写在全拼网格里同样限定字母（#11040），换回 26 键后网格关掉。
   func testTheBridgeTypesNihaoOnTheQuanpinGridAndKeepsItAcrossARebuild() throws {
     let bridge = MetasequoiaInputSessionBridge()
     XCTAssertNil(bridge.switchToEighteenKey().diagnosticText)
@@ -74,7 +76,10 @@ final class EighteenKeyKeyboardTests: XCTestCase {
     var snapshot = type("bihai")
     XCTAssertTrue(snapshot.isHandled)
     XCTAssertTrue(snapshot.candidates.contains("你好"), "\(snapshot.candidates)")
-    XCTAssertFalse(bridge.gridKey("N").isHandled, "the exact marker belongs to the shuangpin grid only")
+    snapshot = type("NIhai")
+    XCTAssertTrue(snapshot.isHandled, "the quanpin grid takes exact letters too")
+    XCTAssertTrue(snapshot.candidates.contains("你好"), "\(snapshot.candidates)")
+    XCTAssertFalse(snapshot.nineKeySpellings.contains { $0.hasPrefix("b") }, "\(snapshot.nineKeySpellings)")
     _ = bridge.cancel()
     XCTAssertTrue(bridge.suspendDictionarySession())
     try bridge.resumeDictionarySession()
@@ -217,7 +222,7 @@ final class EighteenKeyKeyboardTests: XCTestCase {
 
   // MARK: - 输入
 
-  /// 全拼 18 键点 BN IO H A IO 打出「你好」：组码不写进输入框，读音行显示拼音，分词键在组字中写「分词」；全拼不接横滑。
+  /// 全拼 18 键点 BN IO H A IO 打出「你好」：组码不写进输入框，读音行显示拼音，分词键在组字中写「分词」；两字母键可横滑限定字母。
   func testTypingNihaoOnTheQuanpinKeys() throws {
     let controller = makeController(width: 390)
     defer { controller.viewDidDisappear(false) }
@@ -227,7 +232,7 @@ final class EighteenKeyKeyboardTests: XCTestCase {
     XCTAssertEqual(controller.inlineMarkedText, "", "the group codes are not written into the editor")
     XCTAssertEqual(try button("eighteenKeySeparator", in: controller).configuration?.title, "分词")
     let swipe = try swipeGesture(on: "BN", in: controller)
-    XCTAssertFalse(controller.gestureRecognizerShouldBegin(swipe), "quanpin 18 keys only tap, as on Android")
+    XCTAssertTrue(controller.gestureRecognizerShouldBegin(swipe), "quanpin 18 keys accept exact-letter swipes")
     attachScreenshot(of: controller, named: "Eighteen-key quanpin nihao")
   }
 
@@ -289,21 +294,15 @@ final class EighteenKeyKeyboardTests: XCTestCase {
     XCTAssertNil(spellingButton("bi", in: controller), "the lift-off flick was taken as the whole BN group")
   }
 
-  /// 长按两个字母的键弹出这两个字母，与 14 键相同；单字母键没有长按。
-  func testHoldingAKeyOffersItsLetters() throws {
+  /// 14/18 键长按直接输入角标符号，不再弹出字母选项。
+  func testHoldingAKeyUsesItsCornerSymbol() throws {
     let controller = makeController(width: 390)
     defer { controller.viewDidDisappear(false) }
     for key in EighteenKeyLayout.rows.joined() {
-      let holds = (try button("eighteenKey\(key.face)", in: controller).gestureRecognizers ?? [])
-        .compactMap { $0 as? UILongPressGestureRecognizer }
-      XCTAssertEqual(holds.count, key.holdLetters.isEmpty ? 0 : 1, key.face)
+      let keyButton = try button("eighteenKey\(key.face)", in: controller)
+      XCTAssertEqual((keyButton as? KeyboardKeyButton)?.cornerHint, key.cornerHint, key.face)
+      XCTAssertFalse((keyButton.gestureRecognizers ?? []).contains { $0 is UILongPressGestureRecognizer }, key.face)
     }
-    let we = try button("eighteenKeyWE", in: controller)
-    let hold = try XCTUnwrap(we.gestureRecognizers?.compactMap { $0 as? UILongPressGestureRecognizer }.first)
-    hold.state = .began
-    controller.perform(NSSelectorFromString("handleFourteenKeyHold:"), with: hold)
-    XCTAssertTrue(shown(try button("nineKeyHoldOption-w", in: controller)))
-    XCTAssertTrue(shown(try button("nineKeyHoldOption-e", in: controller)))
   }
 
   /// 设置页把双拼布局从 14 键换成 18 键：空闲时键面立即换成 18 键，方案和读音行高度不变；微软双拼的 L 键说明分号入口。

@@ -8,6 +8,7 @@ import android.graphics.Typeface;
 import android.view.View;
 import app.msime.android.ColorPolicy;
 import app.msime.android.DimensionPolicy;
+import app.msime.android.FourteenKeyLayout;
 import app.msime.android.ThemeColorPolicy;
 import app.msime.android.ViewPolicy;
 import java.util.List;
@@ -92,12 +93,14 @@ final class KeyLayoutPreview extends View {
             List<KeyLayoutStylesPolicy.Key> row = rows.get(r);
             float weights = 0;
             for (KeyLayoutStylesPolicy.Key key : row) weights += key.weight();
-            // 和键盘的 LinearLayout 一样，按份额铺满整行。
-            float unit = (innerWidth - gap * (row.size() - 1)) / weights;
+            // 和键盘一样先按份额切格（KeyCellEdges），键宽是格宽减一个键距，各行同一列的边对齐。
+            float span = innerWidth + gap;
             float top = padding + r * (rowHeight + gap);
-            float x = padding;
+            float prefix = 0;
             for (KeyLayoutStylesPolicy.Key key : row) {
-                float width = unit * key.weight();
+                float x = padding + span * prefix / weights;
+                prefix += key.weight();
+                float width = padding + span * prefix / weights - gap - x;
                 if (key.rows() > 0) {
                     float height = key.rows() * rowHeight + (key.rows() - 1) * gap;
                     int background = switch (key.tone()) {
@@ -121,7 +124,6 @@ final class KeyLayoutPreview extends View {
                         }
                     }
                 }
-                x += width + gap;
             }
         }
     }
@@ -143,6 +145,8 @@ final class KeyLayoutPreview extends View {
     private void drawFace(Canvas canvas, String face, float left, float top, float width, float height,
             float maxText, float minText, int color) {
         if (face.isEmpty()) return;
+        // 14/18 键双字母键面与键盘同样的字距（#11051）；其他键面是 0。量宽度时已算进字距。
+        label.setLetterSpacing(FourteenKeyLayout.faceLetterSpacing(face));
         label.setTextSize(maxText);
         float available = width - DimensionPolicy.floatPixels(getContext(), 4);
         float measured = label.measureText(face);

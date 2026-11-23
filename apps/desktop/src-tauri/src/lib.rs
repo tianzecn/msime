@@ -91,7 +91,7 @@ use std::collections::HashMap;
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -205,12 +205,12 @@ fn host_capabilities(app: tauri::AppHandle) -> HostCapabilities {
     let host_options = app
         .try_state::<DictionaryHostOptions>()
         .and_then(|options| options.snapshot().ok());
-    // macOS 上选用粤拼/注音/笔画会下载对应的语言词库，所以即便还没下载，这些方案也保持可选；但锁文件没固定其词库的方案下载了也用不上，照样去掉。Linux 安装没有随包带齐这几份词库时，设置应用同样提供语言词库资源包（见 `desktop_resource_packs::offered_by`），按同样的规则处理；带齐时照旧按随包的词库判断。
+    // macOS、以及省略了语言词库的 Windows 和 Linux 安装，选用粤拼/注音/笔画会下载对应资源包，所以即便还没下载，这些方案也保持可选；但锁文件没固定其词库的方案下载了也用不上，照样去掉。带齐词库时照旧按随包的词库判断。
     let downloads_language_dictionaries = cfg!(target_os = "macos")
-        || (cfg!(target_os = "linux")
+        || ((cfg!(target_os = "windows") || cfg!(target_os = "linux"))
             && host_options
                 .as_ref()
-                .is_some_and(|document| !msime_host_api::packaged_language_dictionaries(document)));
+                .is_none_or(|document| !msime_host_api::packaged_language_dictionaries(document)));
     if downloads_language_dictionaries {
         drop_unpinned_language_schemes(&mut capabilities);
     } else {
@@ -523,28 +523,31 @@ async fn capture_voice_pcm(milliseconds: u32) -> Result<Vec<f32>, CommandError> 
 
 #[derive(Clone)]
 struct ClipboardHistoryState(Arc<Mutex<ClipboardHistoryStore>>);
+/// 设置应用发给 Host API 的 HostOptions（我的词条、词条同步、辅助码表等）。Linux 和 macOS 记的是 `runtime-options.json` 的路径，每次请求现读：输入法换了词库代次（在线词库更新、升级换锁）会改写这份文件里的 `dictionaries`，设置应用一直开着时，用启动那一刻的文档就会把「我的词条」的改动写进输入法已经不读的旧代次，要等下次重新准备代次时回放日志才生效。
 #[derive(Clone)]
 struct DictionaryHostOptions {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     path: PathBuf,
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     document: Arc<Value>,
 }
 
 impl DictionaryHostOptions {
     fn snapshot(&self) -> Result<Value, CommandError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             // Keep the installer-selected path separate from the IBus runtime path; deployments can supply different files for these roles.
+            #[cfg_attr(target_os = "macos", allow(unused_mut))]
             let mut document =
                 read_runtime_options(&self.path).map_err(|_| CommandError { code: "storage" })?;
             // By default this is the same file the skin catalog is published into, and the Host API rejects the unknown field, so it is dropped here as the IBus and Fcitx5 hosts drop it before their own calls.
+            #[cfg(target_os = "linux")]
             if let Some(object) = document.as_object_mut() {
                 object.remove("candidate_skin_catalog");
             }
             Ok(document)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             Ok((*self.document).clone())
         }
@@ -1269,14 +1272,15 @@ struct RuntimeOptionsState {
 
 #[cfg(unix)]
 impl RuntimeOptionsState {
+    /// 有路径时现读文件，内存里那份只是上一次读到的；理由同 [`DictionaryHostOptions`]：输入法换代次后 `resources` 和 `dictionaries` 都会变。
     fn snapshot(&self) -> Result<Value, std::io::Error> {
         let document = self
             .document
             .lock()
             .map_err(|_| std::io::Error::other("runtime options lock poisoned"))?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut document = document;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(path) = self.path.as_ref() {
             *document = read_runtime_options(path)?;
         }
@@ -1284,10 +1288,10 @@ impl RuntimeOptionsState {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 const RUNTIME_OPTIONS_READ_LIMIT: u64 = 2 << 20;
 
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
 fn read_runtime_options_bytes(path: &Path) -> Result<Vec<u8>, std::io::Error> {
     if let Some(parent) = path.parent() {
         crate::shared::atomic_file::check_directory_ancestors(parent)?;
@@ -1310,7 +1314,7 @@ fn read_runtime_options_bytes(path: &Path) -> Result<Vec<u8>, std::io::Error> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_runtime_options(path: &Path) -> Result<Value, std::io::Error> {
     let document: Value = serde_json::from_slice(&read_runtime_options_bytes(path)?)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
@@ -1435,6 +1439,7 @@ impl From<PreferencesError> for CommandError {
                 PreferencesError::InvalidCloudClipboardRelay => "cloud_clipboard_relay_invalid",
                 PreferencesError::InvalidCloudClipboardWebDav => "cloud_clipboard_webdav_invalid",
                 PreferencesError::InvalidDictionarySyncWebDav => "dictionary_sync_webdav_invalid",
+                PreferencesError::InvalidSettingsSyncWebDav => "settings_sync_webdav_invalid",
                 PreferencesError::UnsupportedFormat | PreferencesError::Json(_) => "format",
                 _ => "storage",
             },
@@ -2082,16 +2087,18 @@ fn start_desktop_preferences_monitor(
 #[tauri::command]
 async fn dictionary_request(
     state: tauri::State<'_, DictionaryHostOptions>,
+    account: tauri::State<'_, desktop_account::AccountState>,
     action: serde_json::Value,
 ) -> Result<serde_json::Value, CommandError> {
     let options = state.inner().clone();
+    let session = Arc::clone(&account.session);
     tauri::async_runtime::spawn_blocking(move || {
         let options = options.snapshot()?;
-        let request = serde_json::json!({ "options": options, "action": action });
-        // The input hosts are released before a write, an import is batched and a refusal becomes the page's code in the host API, where the native Windows settings window gets the same through msime_client_settings_dictionary. The macOS input method is also told at once over a distributed notification when the release first goes up.
-        msime_host_api::settings_dictionary::request(
-            &request["options"],
-            &request["action"],
+        // 沿用词库维护握手；登录后的清除先持久保存账号屏障，不绕开命名分组重排。
+        msime_host_api::settings_dictionary::request_with_account(
+            &session,
+            &options,
+            &action,
             || {
                 #[cfg(target_os = "macos")]
                 msime_host_macos::quiesce_input_sessions();
@@ -2781,6 +2788,27 @@ async fn install_input_source(
     })?
 }
 
+/// 设置页「迁移到系统目录」：经一次管理员授权把用户目录里的输入法换成系统目录里的一份，结果和修复一样写回启动检查状态。
+#[cfg(target_os = "macos")]
+#[tauri::command]
+async fn migrate_input_source_to_system(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<InputSourceStartupState>>,
+) -> Result<(), HostActionError> {
+    let resource_directory = app.path().resource_dir().map_err(|_| HostActionError {
+        code: "unavailable",
+    })?;
+    let state = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = macos_input_source::migrate_to_system(&resource_directory);
+        finish_input_source_repair(&state, &resource_directory, result)
+    })
+    .await
+    .map_err(|_| HostActionError {
+        code: "unavailable",
+    })?
+}
+
 /// 「修复输入源」只在真正装坏时报失败：不是打包运行、没有随附的输入源（`SourceUnavailable`）时没有可装的，bundle 已经留在原处只等登记（`RegistrationPending`）时下一步的重新登记正好接上，这两种都让修复接着去重新登记。
 #[cfg(target_os = "macos")]
 fn repair_install_result(
@@ -2885,10 +2913,18 @@ fn run_input_source_startup(
     resource_directory: &std::path::Path,
     defer_first_install: bool,
 ) -> Option<InputSourceStartupStatus> {
-    input_source_startup_result(
+    let mut status = input_source_startup_result(
         resource_directory,
         macos_input_source::ensure_current(resource_directory, defer_first_install),
-    )
+    )?;
+    // 输入法本身是最新的，但系统安装的更新助手没装或者旧了：它只在管理员授权的安装里更换，所以和系统副本待更新一样提示授权修复。
+    if status.action == "up_to_date"
+        && status.installation_scope == Some(macos_input_source::InstallationScope::System)
+        && macos_input_source::system_updater_outdated(resource_directory)
+    {
+        status.action = "authorization_required";
+    }
+    Some(status)
 }
 
 #[cfg(target_os = "macos")]
@@ -3016,12 +3052,11 @@ async fn input_source_startup_status(
     })
 }
 
-/// 首次安装按钮按明确选择的范围安装；结果替换启动检查状态，供后续设置页读取。
+/// 首次安装一律装进 /Library/Input Methods（已有副本时沿用它的位置）：装在用户目录的输入法不算安全输入源，安全输入期间会被 macOS 停用。结果替换启动检查状态，供后续设置页读取。
 #[cfg(target_os = "macos")]
 #[tauri::command]
 async fn run_first_input_source_install(
     app: tauri::AppHandle,
-    scope: Option<macos_input_source::InstallationScope>,
     state: tauri::State<'_, Arc<InputSourceStartupState>>,
 ) -> Result<InputSourceStartupStatus, HostActionError> {
     let resource_directory = app.path().resource_dir().map_err(|_| HostActionError {
@@ -3029,10 +3064,12 @@ async fn run_first_input_source_install(
     })?;
     let state = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let scope = scope.unwrap_or(macos_input_source::InstallationScope::User);
         let status = input_source_startup_result(
             &resource_directory,
-            macos_input_source::first_install(&resource_directory, scope),
+            macos_input_source::first_install(
+                &resource_directory,
+                macos_input_source::InstallationScope::System,
+            ),
         );
         state.finish(status);
         input_source_status_now(
@@ -3052,7 +3089,7 @@ async fn run_first_input_source_install(
     })
 }
 
-/// 首次安装窗口为范围选项预留高度，完成后恢复设置窗口大小。
+/// 首次安装窗口的大小，完成后恢复设置窗口大小。
 #[cfg(target_os = "macos")]
 const FIRST_INSTALL_WINDOW_SIZE: (f64, f64) = (480.0, 480.0);
 /// The settings window's size and minimum, as declared for `main` in tauri.macos.conf.json.
@@ -3598,8 +3635,10 @@ async fn uninstall_input_source(
             macos_input_source::installed_bundle_path().map_err(|_| HostActionError {
                 code: "unavailable",
             })?;
-        if macos_input_source::installation_scope(&installed)
-            == macos_input_source::InstallationScope::System
+        // 两处都没装时这个路径也指向系统目录（新安装的默认位置），那不是一份要请管理员手动移除的系统安装。
+        if installed.exists()
+            && macos_input_source::installation_scope(&installed)
+                == macos_input_source::InstallationScope::System
         {
             return Err(HostActionError {
                 code: "system_input_source",
@@ -5325,9 +5364,9 @@ pub fn run() {
                 .filter(|path| path.is_absolute())
                 .or_else(|| Some(host_options_path.clone()));
             app.manage(DictionaryHostOptions {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 path: host_options_path,
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 document: Arc::new(host_document.clone()),
             });
             // 这次启动打开的是设置窗口，不是某个面板（屏幕键盘、表情、剪贴板等由输入法按需拉起）。
@@ -5580,6 +5619,8 @@ pub fn run() {
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             desktop_resource_packs::resource_pack_install,
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            desktop_resource_packs::resource_pack_import,
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             desktop_resource_packs::resource_pack_cancel,
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             desktop_resource_packs::resource_pack_remove,
@@ -5608,6 +5649,8 @@ pub fn run() {
             restart_input_method,
             #[cfg(target_os = "macos")]
             install_input_source,
+            #[cfg(target_os = "macos")]
+            migrate_input_source_to_system,
             #[cfg(target_os = "macos")]
             input_source_startup_status,
             #[cfg(target_os = "macos")]

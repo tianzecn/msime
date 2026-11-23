@@ -1,6 +1,7 @@
 import app.msime.android.EighteenKeySwipePolicy;
+import app.msime.android.InputSchemeTraits;
 
-/** 十八键横滑只限定双字母组；轻点、纵移和不完整触摸不选择字母。 */
+/** 14/18 键横滑只限定双字母组；轻点、纵移和不完整触摸不选择字母，五笔和单字母键不横滑。 */
 public final class EighteenKeySwipePolicySmoke {
     public static void main(String[] args) {
         check(letter(-25, 0) == 'W', "左滑取左字母");
@@ -16,34 +17,18 @@ public final class EighteenKeySwipePolicySmoke {
             check(EighteenKeySwipePolicy.letter(unsupported, 50, 0) == 0, "只接受两个小写字母");
         }
         check(EighteenKeySwipePolicy.letter(null, 50, 0) == 0, "缺少键面不选择字母");
-        EighteenKeySwipePolicy.Gesture gesture = new EighteenKeySwipePolicy.Gesture("we");
-        gesture.start(4, 100, 100);
-        gesture.move(4, 1, 110, 100);
-        check(!gesture.consumed() && gesture.selected() == 0, "轻点保留按钮点击");
-        gesture.move(4, 1, 65, 100);
-        check(gesture.consumed() && gesture.selected() == 'W', "横滑接管按钮");
-        gesture.move(4, 1, 135, 100);
-        check(gesture.selected() == 'E', "同次触摸可以反向重选");
-        gesture.move(4, 1, 100, 100);
-        check(gesture.consumed() && gesture.selected() == 0, "回中心仍接管，不补普通点击");
-        gesture.move(4, 2, 135, 100);
-        gesture.move(4, 1, 135, 100);
-        check(gesture.consumed() && gesture.selected() == 0, "多指后单指继续移动也不输入");
-        gesture.start(4, 100, 100);
-        gesture.move(5, 1, 135, 100);
-        check(gesture.consumed() && gesture.selected() == 0, "触摸指针更换不能提交");
-        gesture.start(4, 100, 100);
-        gesture.move(4, 1, 135, 100);
-        gesture.cancel();
-        check(gesture.consumed() && gesture.selected() == 0, "系统取消清除选择");
-        gesture.start(4, 100, 100);
-        gesture.hold();
-        gesture.move(4, 1, 135, 100);
-        check(!gesture.consumed() && gesture.selected() == 0, "长按已弹选项后不抢成横滑");
-        gesture.start(4, 100, 100);
-        gesture.move(4, 1, 135, 100);
-        check(gesture.selected() == 'E', "新按压不继承取消或长按状态");
-        System.out.println("Android eighteen-key exact swipe: passed");
+        // 横滑给 14/18 键全拼和双拼的两字母键（#11040）；单字母键、五笔 14 键和其他方案只点按。
+        for (int scheme : new int[]{InputSchemeTraits.QUANPIN, InputSchemeTraits.SHUANGPIN}) {
+            check("bn".equals(EighteenKeySwipePolicy.exactLetters("bn", scheme)), "全拼和双拼的两字母键能横滑");
+            check(EighteenKeySwipePolicy.exactLetters("m", scheme) == null, "单字母键没有横滑");
+            check(EighteenKeySwipePolicy.exactLetters("l;", scheme) == null, "L 分号键没有横滑");
+        }
+        for (int scheme : new int[]{InputSchemeTraits.WUBI, InputSchemeTraits.JAPANESE, -1}) {
+            check(EighteenKeySwipePolicy.exactLetters("bn", scheme) == null, "五笔和其他方案不横滑");
+        }
+        check(EighteenKeySwipePolicy.exactLetters(null, InputSchemeTraits.QUANPIN) == null, "缺少键面不横滑");
+        // 一次按压的状态（接管、重选、多指、取消、长按优先）由 GridKeyGesturePolicySmoke 覆盖。
+        System.out.println("Android grid exact swipe: passed");
     }
 
     private static char letter(float dx, float dy) {

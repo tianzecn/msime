@@ -274,6 +274,7 @@ final class ImeLayoutRows {
     void applySidebarRail() {
         if (s.nineKeySidebar == null) return;
         if (builtSidebarCapped) {
+            ViewPolicy.setPaddingIfChanged(s.nineKeySidebar, 0, 0, 0, 0);
             if (sidebarRailSurface != null) ViewPolicy.clearBackground(sidebarRailSurface);
             else ViewPolicy.clearBackground(s.nineKeySidebar);
             return;
@@ -281,15 +282,19 @@ final class ImeLayoutRows {
         GradientDrawable rail = DrawablePolicy.rounded(
             Color.parseColor(s.skin.sidebarBackground()), s.pixels(s.skin.cornerRadius()));
         int rowInset = s.halfSpacingPixels(s.touchRowSpacingTenths);
+        // 左右按键距内缩，底轨边缘与它下面的 符 和网格键的键帽对齐。整个侧栏按这个间距内缩，而不只是底色那一层：可滚动的符号列和挂进来的拼音列一起缩进去，看到的底轨、点得到的范围和读屏报的范围是同一块。只缩底色时，符号列仍铺满整列，比底轨和下面的 符 各宽出半个键距（Pixel 3 XL 上左右各 11 px）。
+        int columnInset = s.halfSpacingPixels(s.touchKeySpacingTenths);
+        ViewPolicy.setPaddingIfChanged(s.nineKeySidebar, columnInset, rowInset, columnInset, rowInset);
         if (sidebarRailSurface == null) {
-            // 兼容旧的侧栏实例；新实例走下面的独立底轨视图。
-            ViewPolicy.setBackground(s.nineKeySidebar, rowInset == 0
-                ? rail : new InsetDrawable(rail, 0, rowInset, 0, rowInset));
+            // 兼容旧的侧栏实例；新实例走下面的独立底轨视图。背景不受内边距影响，仍按同样的间距内缩着画。
+            ViewPolicy.setBackground(s.nineKeySidebar, rowInset == 0 && columnInset == 0
+                ? rail : new InsetDrawable(rail, columnInset, rowInset, columnInset, rowInset));
             return;
         }
+        // 底轨视图填满内缩后的侧栏，不再另加外边距。
         ViewPolicy.setBackground(sidebarRailSurface, rail);
         if (sidebarRailSurface.getLayoutParams() instanceof FrameLayout.LayoutParams params) {
-            params.setMargins(0, rowInset, 0, rowInset);
+            params.setMargins(0, 0, 0, 0);
             sidebarRailSurface.setLayoutParams(params);
         }
     }
@@ -324,14 +329,9 @@ final class ImeLayoutRows {
     }
 
     /**
-     * 九键、14 键与笔画键盘左侧的符号栏：数字键面默认一屏四项，笔画三项，其他键面最多五项，更多的上下滚动。九键与笔画使用独立键帽，14 键共用一条底轨；点按原样上屏（全角模式下转全角），完整符号对的光标停在中间。
-     */
-    private FrameLayout symbolSidebar(boolean digits, boolean capped) {
-        return symbolSidebar(digits, capped, false, false);
-    }
-
-    /**
-     * 同上；{@code tallReturn} 为真时按右侧大回车外框取符号（{@link #sidebarSymbols(boolean, boolean)}）。{@code zeroShortcut} 为真时，接到默认字母表末尾的 ！（{@link NineKeySidebarPolicy#appendedExclamationIndex}）带上拼音九键右列 ！ 原来的手势：右上角印 0，沿「九键滑动输入数字」的方向滑出 0（关闭或上滑时上滑，下滑时下滑，#10441），长按选上标 ⁰ 或下标 ₀，否则大回车外框的字母层就没有直接输入 0 的地方了。笔画右列的 ！ 本来没有这个手势（笔画网格里有 0 键），笔画不带。
+     * 九键与笔画键盘左侧的符号栏：数字键面默认一屏四项，笔画三项，其他键面最多五项，更多的上下滚动；点按原样上屏（全角模式下转全角），完整符号对的光标停在中间。{@code capped} 为假时整栏是一条按皮肤侧栏色画的底轨，符号不画键帽（字母层与 iOS 的 `drawBareInSidebar` 相同，数字层的运算符同样如此）；为真时每个符号一个键帽，目前没有键面这样画。
+     *
+     * <p>{@code tallReturn} 为真时按右侧大回车外框取符号（{@link #sidebarSymbols(boolean, boolean)}）。{@code zeroShortcut} 为真时，接到默认字母表末尾的 ！（{@link NineKeySidebarPolicy#appendedExclamationIndex}）带上拼音九键右列 ！ 原来的手势：右上角印 0，上滑滑出 0，长按选上标 ⁰ 或下标 ₀，否则大回车外框的字母层就没有直接输入 0 的地方了。笔画右列的 ！ 本来没有这个手势（笔画网格里有 0 键），笔画不带。
      */
     private FrameLayout symbolSidebar(boolean digits, boolean capped, boolean tallReturn, boolean zeroShortcut) {
         return symbolSidebar(digits, capped,
@@ -378,8 +378,7 @@ final class ImeLayoutRows {
             }
             // 「……」这类两个字宽的符号在窄栏里不折行。
             ViewPolicy.setSingleLine(key);
-            if (capped)
-                KeyboardTypographyPolicy.setKeyTextSize(key, KeyboardTypographyPolicy.NINE_KEY_SIDE_TEXT_SP);
+            KeyboardTypographyPolicy.setKeyTextSize(key, KeyboardTypographyPolicy.NINE_KEY_SIDE_TEXT_SP);
             // 全角「，」「。」「、」的墨迹只占字身左下角，直接当键面文字会缩成贴底的小点。
             if ("，".equals(symbol) || "。".equals(symbol) || "、".equals(symbol))
                 CenteredGlyphSpan.apply(key, symbol, 1.3f);
@@ -457,7 +456,7 @@ final class ImeLayoutRows {
      * 右侧大回车外框底行的一格：一个带底行高度角色的容器（{@link MSIMEInputService.KeyboardHeightRole#bottomRow}），与标准外框下方的功能行同高。外框整块按「三行加底行」定高，上面的部分按权重分到剩下的高度，所以符号栏、九宫格和右列上两格与标准外框里的三行一样高。
      */
     private LinearLayout tallReturnBottomCell(boolean horizontal) {
-        LinearLayout cell = horizontal ? LayoutPolicy.row(s) : LayoutPolicy.column(s);
+        LinearLayout cell = horizontal ? LayoutPolicy.keyRow(s) : LayoutPolicy.column(s);
         cell.setTag(MSIMEInputService.KeyboardHeightRole.bottomRow());
         return cell;
     }
@@ -470,12 +469,23 @@ final class ImeLayoutRows {
     }
 
     /**
-     * 右侧大回车外框的左列：符号栏（数字层下面照旧接 #+=）占三行，底行那一格是与左列同宽的 符。
+     * 数字层的左列：运算符底轨占网格前两行（一整条底色，可上下滚动），#+= 是一个键、占第三行，与网格和右列逐行对齐。此前 #+= 固定 40 dp、运算符各画一个小键帽，栏高被它挤成两行多一点，四五个小键帽与网格的行对不上，最下面一个还被渐隐截掉一半。
+     */
+    private void addNumberPadSidebar(LinearLayout left, FrameLayout sidebar, Button more) {
+        left.addView(sidebar, LayoutPolicy.weightedWidthParams(2));
+        // #+= 先放进一个没有外边距的行，与网格的每一行同样结构：直接按权重分时 LinearLayout 先扣掉键的上下外边距，底轨会比网格前两行矮、#+= 偏高。
+        LinearLayout row = LayoutPolicy.row(s);
+        addNineKey(row, more);
+        left.addView(row, LayoutPolicy.weightedWidthParams(1));
+    }
+
+    /**
+     * 右侧大回车外框的左列：符号栏占三行（数字层是运算符底轨占前两行、#+= 占第三行，{@link #addNumberPadSidebar}），底行那一格是与左列同宽的 符。
      */
     private LinearLayout tallReturnLeftColumn(FrameLayout sidebar, Button more) {
         LinearLayout left = LayoutPolicy.column(s);
-        left.addView(sidebar, LayoutPolicy.weightedWidthParams(1));
-        if (more != null) left.addView(more, LayoutPolicy.matchWidthHeightPx(s.pixels(40)));
+        if (more != null) addNumberPadSidebar(left, sidebar, more);
+        else left.addView(sidebar, LayoutPolicy.weightedWidthParams(1));
         LinearLayout cell = tallReturnBottomCell(true);
         s.imeBottomRow.placeKey(cell, KeyboardActionRow.DesignSlot.SYMBOL_PANEL, s.symbolPanelButton,
             LayoutPolicy.weightedMatchParentParams(1));
@@ -494,8 +504,11 @@ final class ImeLayoutRows {
         builtTallReturnGlobe = globe;
         boolean languageLeft = s.languageKeyLeft;
         builtTallReturnLanguageLeft = languageLeft;
-        for (KeyboardActionRow.DesignEntry entry : KeyboardActionRow.tallReturnEntries(gridShare, globe,
-                s.localSettings.bool(AndroidLocalSettings.SWAP_LANGUAGE_NUMBER_KEYS), digits, languageLeft)) {
+        java.util.List<KeyboardActionRow.DesignEntry> entries = KeyboardActionRow.tallReturnEntries(gridShare, globe,
+            s.localSettings.bool(AndroidLocalSettings.SWAP_LANGUAGE_NUMBER_KEYS), digits, languageLeft);
+        // 九键双拼字母层的 0 跟在空格后面，从空格里让出宽度：中列要与九宫格等宽。
+        if (!digits && s.nineKeyShuangpinDrawn()) entries = KeyboardActionRow.withShuangpinZero(entries, true);
+        for (KeyboardActionRow.DesignEntry entry : entries) {
             Button key = s.imeBottomRow.actionRowKey(entry.slot());
             if (key == null) continue;
             s.imeBottomRow.placeKey(cell, entry.slot(), key, LayoutPolicy.weightedMatchParentParams(entry.weight()));
@@ -520,10 +533,11 @@ final class ImeLayoutRows {
             upper.addView(key, params);
         }
         actions.addView(upper, LayoutPolicy.weightedWidthParams(weight));
-        LinearLayout cell = tallReturnBottomCell(false);
+        // 回车格跨右列的两行，不能挂单行 bottomRow 角色。
+        LinearLayout cell = LayoutPolicy.column(s);
         s.imeBottomRow.placeKey(cell, KeyboardActionRow.DesignSlot.RETURN, s.enterButton,
             LayoutPolicy.weightedCrossAxisFillParams(false, 1));
-        actions.addView(cell, tallReturnBottomParams(1));
+        actions.addView(cell, LayoutPolicy.weightedWidthParams(weight));
     }
 
     /**
@@ -548,7 +562,8 @@ final class ImeLayoutRows {
     private boolean numberDigitFacesEligible;
 
     boolean randomDigitsEntryVisible() {
-        return s.localSettings.bool(AndroidLocalSettings.TOOLBAR_RANDOM_DIGITS)
+        return s.toolbarItemVisible(s.localSettings.bool(AndroidLocalSettings.TOOLBAR_RANDOM_DIGITS),
+                ToolbarOrderPolicy.Item.RANDOM_DIGITS)
             && !s.toolbarHidden
             && !s.dedicatedEnglish
             && InputSchemeTraits.isChinese(InputViewValuePolicy.scheme(s.view, -1))
@@ -557,7 +572,8 @@ final class ImeLayoutRows {
 
     /** 随入口占工具栏一行的依据：只看设置和当前中文方案，不看此刻的中/英和临时模式，切换时键盘高度不跳。 */
     boolean randomDigitsKeepsToolbarRow() {
-        return s.localSettings.bool(AndroidLocalSettings.TOOLBAR_RANDOM_DIGITS)
+        return s.toolbarItemVisible(s.localSettings.bool(AndroidLocalSettings.TOOLBAR_RANDOM_DIGITS),
+                ToolbarOrderPolicy.Item.RANDOM_DIGITS)
             && InputSchemeTraits.isChinese(InputViewValuePolicy.scheme(s.view, -1));
     }
 
@@ -624,7 +640,7 @@ final class ImeLayoutRows {
         builtNineFrame = true;
         builtTallReturn = tallReturn;
         builtSpaceInColumn = null;
-        LinearLayout container = LayoutPolicy.row(s);
+        LinearLayout container = LayoutPolicy.keyRow(s);
         if (tallReturn) s.imeStyler.adjustBottomRowBlockHeight(container);
         else container.setTag(MSIMEInputService.KeyboardHeightRole.nineKeyGrid());
         s.keyRows.addView(container, LayoutPolicy.matchWidthHeightPx(
@@ -636,8 +652,8 @@ final class ImeLayoutRows {
         // 右侧大回车外框的列宽按画着的键面取：笔画的数字层借的是这块九宫格，沿用笔画外框的份额，和它的字母层是同一个外框，切层时 符、切换键和回车不横移。
         int frameLayout = s.displayedTouchLayout(s.view);
         float tallSide = KeyboardActionRow.tallReturnSideWeight(frameLayout);
-        // 左列符号可滚动和自定义，数字层左列底部另有 #+= 入口；数字层右列是删除、小数点和最下面一格：空格在右列时（Android 原来的排法）是带语音手势的空格、0 移到底行中间，空格在底行时是 ！（借用数字页同样如此，见 `touch_number_pad_space`）。
-        FrameLayout sidebar = symbolSidebar(digits, true, tallReturn, true);
+        // 左列是一整条底轨、符号不画键帽（字母层与 iOS 相同）；数字层的运算符底轨占前两行，#+= 占第三行。左列符号可滚动和自定义；数字层右列是删除、小数点和最下面一格：空格在右列时（Android 原来的排法）是带语音手势的空格、0 移到底行中间，空格在底行时是 ！（借用数字页同样如此，见 `touch_number_pad_space`）。
+        FrameLayout sidebar = symbolSidebar(digits, false, tallReturn, true);
         attachSpellings(sidebar, SpellingPlacement.SIDEBAR);
         if (tallReturn) {
             Button more = null;
@@ -648,10 +664,9 @@ final class ImeLayoutRows {
             container.addView(tallReturnLeftColumn(sidebar, more), LayoutPolicy.weightedMatchParentParams(tallSide));
         } else if (digits) {
             LinearLayout left = LayoutPolicy.column(s);
-            left.addView(sidebar, LayoutPolicy.weightedWidthParams(1));
             Button more = s.keyId(s.keyboardKey("#+=", "切换到更多符号", s.imeLetterRows::showMoreSymbols), "SoftLayer");
             KeyboardTypographyPolicy.setKeyTextSize(more, 14);
-            left.addView(more, LayoutPolicy.matchWidthHeightPx(s.pixels(40)));
+            addNumberPadSidebar(left, sidebar, more);
             container.addView(left, LayoutPolicy.weightedMatchParentParams(NineKeyLayout.SIDE_COLUMN_WEIGHT));
         } else container.addView(sidebar, LayoutPolicy.weightedMatchParentParams(NineKeyLayout.SIDE_COLUMN_WEIGHT));
 
@@ -661,14 +676,14 @@ final class ImeLayoutRows {
         boolean shuangpin = !digits && s.nineKeyShuangpinDrawn();
         builtNineKeyGrid = true;
         builtShuangpinFaces = shuangpin ? s.nineKeyShuangpinFaces() : null;
-        if (shuangpin) addShuangpinGrid(grid, composing);
+        if (shuangpin) addShuangpinGrid(grid);
         for (java.util.List<NineKeyLayout.Key> keys : shuangpin ? java.util.List.<java.util.List<NineKeyLayout.Key>>of() : NineKeyLayout.rows()) {
-            LinearLayout row = LayoutPolicy.row(s);
+            LinearLayout row = LayoutPolicy.keyRow(s);
             for (NineKeyLayout.Key key : keys) {
-                String description = NineKeyLayout.description(key, digits, composing);
+                String description = NineKeyLayout.description(key, digits, composing, s.nineKeyCompositionAction);
                 // 数字层按字面上屏，不把数字交给拼音组码或选词。
                 NineKeyDigitButton keyButton = s.nineKeyGridKey(
-                    NineKeyLayout.face(key, digits, composing), description,
+                    NineKeyLayout.face(key, digits, composing, s.nineKeyCompositionAction), description,
                     digits ? () -> commitNumberPadText(NineKeyLayout.digitInput(key))
                         : NineKeyLayout.offersPunctuation(key, false) ? () -> symbolKey(key)
                         : () -> s.character(key.input()));
@@ -693,7 +708,9 @@ final class ImeLayoutRows {
                     });
                 }
                 if (digits) bindNumberDigit(keyButton, key.digit() - 1);
-                else bindNineKeySwipe(keyButton, key);
+                else bindNineKeyFlick(keyButton, key);
+                if (digits) s.imeKeyFaces.attachNineDigit(keyButton, false);
+                else s.imeKeyFaces.attachNineLetter(keyButton);
                 addNineKey(row, keyButton);
             }
             grid.addView(row, LayoutPolicy.weightedWidthParams(1));
@@ -709,13 +726,13 @@ final class ImeLayoutRows {
         Button delete = s.keyId(s.backspaceKey(deleteAction), "Backspace");
         s.imeLetterRows.bindBackspaceRepeat(delete, deleteAction);
         if (delete instanceof KeyboardPressButton press) press.setKeyboardRole(KeyboardKeyRole.ACCENT);
-        // 九键双拼的网格有四行，⌫ 占两格，右列仍与网格逐行对齐。
-        if (shuangpin) actions.addView(delete, LayoutPolicy.weightedCrossAxisFillParams(false, 2));
-        else addNineKey(actions, delete);
+        addNineKey(actions, delete);
+        s.imeKeyFaces.attachFunction(delete, false);
         if (tallReturn) {
-            // 右侧大回车：⌫ 下面一格在字母层是重输，数字层是按字面上屏的小数点（空格在中列 0 的右边，与 iOS、鸿蒙相同）。右列原来最下面的 ！ 去掉，接到符号栏默认表的末尾。回车占第三行和底行；九键双拼的 ⌫ 照旧占网格的两行，回车接在网格第四行上。
+            // 右侧大回车：⌫ 下面一格在字母层是重输，数字层是按字面上屏的小数点（空格在中列 0 的右边，与 iOS、鸿蒙相同）。右列原来最下面的 ！ 去掉，接到符号栏默认表的末尾。回车占第三行和底行。
             if (digits) addNineKey(actions, nineKeyDecimalKey());
             else addNineKey(actions, nineKeyRewriteKey());
+            if (digits) attachLastNineDigit(actions);
             addTallReturnKey(actions);
             container.addView(actions, LayoutPolicy.weightedMatchParentParams(tallSide));
             hideActionRowForTallReturn();
@@ -724,6 +741,7 @@ final class ImeLayoutRows {
         if (digits) {
             // 小数点按字面上屏；0 由底行提供。
             addNineKey(actions, nineKeyDecimalKey());
+            attachLastNineDigit(actions);
             boolean spaceInColumn = s.numberPadSpace.inRightColumn();
             builtSpaceInColumn = spaceInColumn;
             // 空格在右列：移动原空格键，保留点按、长按语音与光标手势。空格在底行（0 的左边或右边）：这一格放 ！，与 iOS、鸿蒙数字层右列相同。
@@ -739,11 +757,12 @@ final class ImeLayoutRows {
         String last = punctuation.get(punctuation.size() - 1);
         NineKeyDigitButton exclamation = s.keyId(s.nineKeyGridKey(last, "符号 " + last,
             () -> commitNineKeyLiteral(last)), "SoftPunctuation");
-        // 沿「九键滑动输入数字」的方向滑出 0（关闭或上滑时上滑，下滑时下滑，#10441），在右上角沿用九键数字提示，点按和长按行为不变。
+        // 上滑 14 dp 滑出 0，与 123 / #+= 层的 ！ 相同，在右上角沿用九键数字提示，点按和长按行为不变。
         exclamation.setDigitText("0");
         s.imeLetterRows.bindNineKeySuperscriptShortcut(exclamation, last);
         KeyboardTypographyPolicy.setKeyTextSize(exclamation, KeyboardTypographyPolicy.NINE_KEY_LABEL_TEXT_SP);
         exclamation.setKeyboardRole(KeyboardKeyRole.ACCENT);
+        s.imeKeyFaces.attachNineLetter(exclamation);
         addNineKey(actions, exclamation);
         container.addView(actions, LayoutPolicy.weightedMatchParentParams(NineKeyLayout.SIDE_COLUMN_WEIGHT));
     }
@@ -756,7 +775,13 @@ final class ImeLayoutRows {
             () -> commitNineKeyLiteral(last)), "SoftPunctuation");
         KeyboardTypographyPolicy.setKeyTextSize(exclamation, KeyboardTypographyPolicy.NINE_KEY_LABEL_TEXT_SP);
         exclamation.setKeyboardRole(KeyboardKeyRole.ACCENT);
+        s.imeKeyFaces.attachNineDigit(exclamation, false);
         return exclamation;
+    }
+
+    /** 刚放进 {@code column} 的键（数字九宫格右列的小数点）放进九键数字组；侧边数字键盘（ImeSidePad）也用 {@link #nineKeyDecimalKey}，那里不放。 */
+    private void attachLastNineDigit(LinearLayout column) {
+        s.imeKeyFaces.attachNineDigit((Button) column.getChildAt(column.getChildCount() - 1), false);
     }
 
     /** 数字层右列的小数点：按字面上屏 `.`，记 `Period`；标准外框和右侧大回车外框都放在 ⌫ 下面，大屏单手的侧边数字键盘（ImeSidePad）放在底行最左。 */
@@ -774,40 +799,63 @@ final class ImeLayoutRows {
         });
         KeyboardTypographyPolicy.setKeyTextSize(rewrite, KeyboardTypographyPolicy.NINE_KEY_ACTION_TEXT_SP);
         if (rewrite instanceof KeyboardPressButton press) press.setKeyboardRole(KeyboardKeyRole.ACCENT);
+        s.imeKeyFaces.attachFunction(rewrite, false);
         return rewrite;
     }
 
     /**
-     * 九键双拼（#6572）的数字网格：四行，前三行是 1–9，最后一行是分词键、0 和逗号，与拼音九键同一个三行高的外框。
+     * 九键双拼（#6572）的数字网格：1–9 三行，与拼音九键同一个外框，左列符号栏、右列 ⌫ / 重输 / ！ 逐行对齐。
      *
-     * <p>每个数字键以数字为主标签，附单行简短提示（{@link NineKeyShuangpinKeypad#compactHint}），点按把数字交给引擎；表没用到的键印着数字本身，点按什么也不送。拼音九键的 1 键是「@#」或「分词」，九键双拼的 1 常常放着韵母（米旮旯、辜氏都用它），所以「@#」和「分词」挪到最后一行最左边，它仍是 {@link MSIMEInputService#nineKeySymbolKey}，随组字状态换键面。0 在 8 的正下方：表用到 0 时它是组码键（米旮旯 3 的 u ü ei），否则原样上屏 0。键上的长按和滑动只属于拼音九键（它们给的是键上的字母），这里不绑。
+     * <p>每个数字键以数字为主标签，附单行简短提示（{@link NineKeyShuangpinKeypad#compactHint}），点按把数字交给引擎；表没用到的键印着数字本身，点按什么也不送。九键双拼的 1 常常放着韵母（米旮旯、辜氏都用它），所以没有拼音九键 1 键的「@#」常用标点；组字时的「分词」是底行最左的 符（{@link #symbolPanelKey}），0 在底行空格右边（{@link #bindShuangpinZero}），与 iOS、鸿蒙相同。键上的长按和滑动只属于拼音九键（它们给的是键上的字母），这里不绑。
      */
-    private void addShuangpinGrid(LinearLayout grid, boolean composing) {
+    private void addShuangpinGrid(LinearLayout grid) {
         java.util.List<NineKeyShuangpinKeypad.Face> faces = s.nineKeyShuangpinFaces();
         for (java.util.List<NineKeyLayout.Key> keys : NineKeyLayout.rows()) {
-            LinearLayout row = LayoutPolicy.row(s);
+            LinearLayout row = LayoutPolicy.keyRow(s);
             for (NineKeyLayout.Key key : keys) addNineKey(row, shuangpinKey(faces, (char) ('0' + key.digit())));
             grid.addView(row, LayoutPolicy.weightedWidthParams(1));
         }
-        LinearLayout lastRow = LayoutPolicy.row(s);
-        NineKeyLayout.Key symbols = NineKeyLayout.rows().get(0).get(0);
-        NineKeyDigitButton separator = s.nineKeyGridKey(NineKeyLayout.face(symbols, false, composing),
-            NineKeyLayout.description(symbols, false, composing), () -> symbolKey(symbols));
-        s.nineKeySymbolKey = separator;
-        s.keyId(separator, "SoftSymbol");
-        addNineKey(lastRow, separator);
-        addNineKey(lastRow, shuangpinKey(faces, '0'));
-        boolean chinese = s.sendsChinesePunctuation();
-        String commaFace = ChineseSymbolFaces.face(",", chinese);
-        Button comma = s.keyId(s.keyboardKey(commaFace, "逗号", () -> {
-            if (s.dedicatedEnglish || !s.punctuation(',')) commitNineKeyLiteral(",");
-        }), KeyPressIds.forCharacter(','));
-        if ("，".equals(commaFace)) CenteredGlyphSpan.apply(comma, commaFace, 1.3f);
-        if (comma instanceof KeyboardPressButton press) press.setKeyboardRole(KeyboardKeyRole.KEY);
-        addNineKey(lastRow, comma);
-        grid.addView(lastRow, LayoutPolicy.weightedWidthParams(1));
     }
 
+    /** 九键双拼字母层此刻要不要把底行的 符 当「分词」：正在组字。九键双拼的 1 是组码键，分词借 符 的位置，与 14 键第三排左端的「符/分词」同一个做法；空闲时它照旧打开符号面板。 */
+    boolean shuangpinSeparatorShown() {
+        return s.keyboardLayer == KeyboardLayout.Layer.LETTERS && s.nineKeyShuangpinDrawn() && s.hasEngineComposition();
+    }
+
+    /** 底行 符 的点按：九键双拼组字时把 ' 送给引擎（在已打的数字末尾定一个音节分界，8 分词 4 是 zh 和 g 两个声母），其余时候打开符号面板。 */
+    void symbolPanelKey() {
+        if (shuangpinSeparatorShown()) s.character('\'', false);
+        else s.imePanels.showSymbolPanel();
+    }
+
+    /** 底行 符 的键面跟着组字状态在「符」和「分词」之间换，render 时调用；只有九键双拼字母层会换成「分词」，离开后换回。 */
+    private void updateSymbolPanelSeparator() {
+        Button key = s.symbolPanelButton;
+        if (key == null) return;
+        boolean split = shuangpinSeparatorShown();
+        String face = split ? "分词" : "符";
+        if (face.contentEquals(key.getText())) return;
+        key.setText(face);
+        key.setContentDescription(symbolPanelContentDescription());
+    }
+
+    /** 底行 符 的无障碍描述；九键双拼组字时沿用分词描述。 */
+    String symbolPanelContentDescription() {
+        return shuangpinSeparatorShown()
+            ? "按键 " + NineKeyLayout.description(NineKeyLayout.rows().get(0).get(0), false, true)
+            : "打开符号面板";
+    }
+
+    /** 九键双拼字母层底行的 0（空格右边，{@link KeyboardActionRow#withShuangpinZero}）：数字作主标签，表用到 0 时附简短提示。 */
+    void bindShuangpinZero(Button zero) {
+        NineKeyShuangpinKeypad.Face face = NineKeyShuangpinKeypad.face(s.nineKeyShuangpinFaces(), '0');
+        if (!"0".contentEquals(zero.getText())) zero.setText("0");
+        if (zero instanceof NineKeyDigitButton key)
+            key.setHintText(face == null ? "" : NineKeyShuangpinKeypad.compactHint(face));
+        zero.setContentDescription("按键 " + (face == null ? "数字 0" : NineKeyShuangpinKeypad.description(face)));
+        s.keyId(zero, "Nine0");
+        s.bindCountedAction(zero, face == null ? () -> commitNineKeyLiteral("0") : () -> s.character('0'));
+    }
     /** 九键双拼的一个数字键：数字作主标签，表用到它时附简短提示、点按送这个数字；没用到时只印数字，0 原样上屏，其他键不送。 */
     private NineKeyDigitButton shuangpinKey(java.util.List<NineKeyShuangpinKeypad.Face> faces, char digit) {
         NineKeyShuangpinKeypad.Face face = NineKeyShuangpinKeypad.face(faces, digit);
@@ -825,6 +873,7 @@ final class ImeLayoutRows {
                 digit == '0' ? () -> commitNineKeyLiteral("0") : () -> {});
         }
         s.keyId(key, digit == '0' ? "Nine0" : KeyPressIds.forNineKeyDigit(digit - '0'));
+        s.imeKeyFaces.attachNineDigit(key, true);
         return key;
     }
 
@@ -840,7 +889,7 @@ final class ImeLayoutRows {
         builtNineFrame = true;
         builtTallReturn = tallReturn;
         builtSpaceInColumn = null;
-        LinearLayout container = LayoutPolicy.row(s);
+        LinearLayout container = LayoutPolicy.keyRow(s);
         if (tallReturn) s.imeStyler.adjustBottomRowBlockHeight(container);
         else s.imeStyler.adjustThreeRowBlockHeight(container);
         s.keyRows.addView(container, LayoutPolicy.matchWidthHeightPx(
@@ -848,13 +897,14 @@ final class ImeLayoutRows {
 
         // 外框和拼音九键一样三行对齐：左列是和拼音九键同一张可滚动的符号表，！ 在右列最下；中间两行笔画下面再一行 @#、0、句点。原来左列四个、中间两行、右列三个，三列互不对齐，看起来像少了一行。右侧大回车没有右列的 ！，它接在符号表末尾，符号栏和拼音九键一样一屏最多五项，四个符号均分整栏。
         java.util.List<String> symbols = NineKeyLayout.punctuation();
-        FrameLayout sidebar = tallReturn ? symbolSidebar(false, true, true, false) : symbolSidebar(false, true, 3);
+        // 笔画字母层的左列与九键同样是一整条底轨。
+        FrameLayout sidebar = tallReturn ? symbolSidebar(false, false, true, false) : symbolSidebar(false, false, 3);
         container.addView(tallReturn ? tallReturnLeftColumn(sidebar, null) : sidebar,
             LayoutPolicy.weightedMatchParentParams(STROKE_SIDE_WEIGHT));
 
         LinearLayout grid = LayoutPolicy.column(s);
         for (java.util.List<StrokeKeyboardLayout.Key> keys : StrokeKeyboardLayout.rows()) {
-            LinearLayout row = LayoutPolicy.row(s);
+            LinearLayout row = LayoutPolicy.keyRow(s);
             for (StrokeKeyboardLayout.Key key : keys) {
                 Button keyButton = s.keyboardKey(StrokeKeyboardLayout.face(key),
                     StrokeKeyboardLayout.accessibilityLabel(key), () -> strokeKey(key));
@@ -869,7 +919,7 @@ final class ImeLayoutRows {
             }
             grid.addView(row, LayoutPolicy.weightedWidthParams(1));
         }
-        LinearLayout lastRow = LayoutPolicy.row(s);
+        LinearLayout lastRow = LayoutPolicy.keyRow(s);
         Button symbolsKey = s.keyId(s.keyboardKey("@#", "符号", s.imePanels::showSymbolPanel), KeyPressIds.forNineKeyDigit(1));
         Button zero = s.keyId(s.keyboardKey("0", "数字 0", () -> commitNineKeyLiteral("0")), "Nine0");
         String periodFace = ChineseSymbolFaces.face(".", s.sendsChinesePunctuation());
@@ -892,12 +942,14 @@ final class ImeLayoutRows {
         s.imeLetterRows.bindBackspaceRepeat(delete, deleteAction);
         if (delete instanceof KeyboardPressButton press) press.setKeyboardRole(KeyboardKeyRole.ACCENT);
         addNineKey(actions, delete);
+        s.imeKeyFaces.attachFunction(delete, false);
         // 右列和拼音九键一样三等分（⌫、拆分、！）、与三行网格逐行对齐；原来 ⌫ 独占两行，看起来像别的键盘拼进来的。笔画不需要拆分，中间这格是「重输」：丢掉已打的整串笔画。
         Button rewrite = s.keyboardKey("重输", "重新输入笔画", () -> {
             if (s.hasEngineComposition()) s.discardComposition();
         });
         KeyboardTypographyPolicy.setKeyTextSize(rewrite, KeyboardTypographyPolicy.NINE_KEY_ACTION_TEXT_SP);
         if (rewrite instanceof KeyboardPressButton press) press.setKeyboardRole(KeyboardKeyRole.ACCENT);
+        s.imeKeyFaces.attachFunction(rewrite, false);
         addNineKey(actions, rewrite);
         if (tallReturn) {
             // 右侧大回车：！ 去掉，回车占第三行和底行。
@@ -936,7 +988,7 @@ final class ImeLayoutRows {
      */
     void rebuildZhuyinNineKeyRows() {
         dismissNineKeyHoldOptions();
-        LinearLayout container = LayoutPolicy.row(s);
+        LinearLayout container = LayoutPolicy.keyRow(s);
         // 和日语九键一样不要底栏，四行都在这一块里，总高度是三行九键加一条底栏，与其他九键键盘一样高：四行挤进三行高时键太扁。底栏的 123、中/英、空格、换行挪进两侧的列。
         s.imeStyler.adjustBottomRowBlockHeight(container);
         s.keyRows.addView(container, LayoutPolicy.matchWidthHeightPx(
@@ -957,19 +1009,19 @@ final class ImeLayoutRows {
             if (key instanceof KeyboardPressButton press) press.setKeyboardRole(KeyboardKeyRole.KEY);
             addNineKey(tones, key);
         }
-        container.addView(tones, LayoutPolicy.weightedMatchParentParams(0.7f));
+        container.addView(tones, LayoutPolicy.weightedMatchParentParams(NineKeyLayout.SIDE_COLUMN_WEIGHT));
 
         LinearLayout grid = LayoutPolicy.column(s);
         for (java.util.List<ZhuyinNineKeyLayout.Key> keys : ZhuyinNineKeyLayout.rows()) {
-            LinearLayout row = LayoutPolicy.row(s);
+            LinearLayout row = LayoutPolicy.keyRow(s);
             for (ZhuyinNineKeyLayout.Key key : keys) addNineKey(row, zhuyinNineKeySoundKey(key));
             grid.addView(row, LayoutPolicy.weightedWidthParams(1));
         }
         // 最后一行：123（数字与符号层，？！ 和其他符号都在那里）、0（仍在 8 的正下方）、逗号和句号各占半格。
-        LinearLayout lastRow = LayoutPolicy.row(s);
+        LinearLayout lastRow = LayoutPolicy.keyRow(s);
         adoptBarKey(lastRow, s.localSettings.bool(AndroidLocalSettings.SWAP_LANGUAGE_NUMBER_KEYS) ? s.languageButton : s.layerButton, KeyboardKeyRole.ACCENT);
         addNineKey(lastRow, zhuyinNineKeySoundKey(ZhuyinNineKeyLayout.zero()));
-        LinearLayout marks = LayoutPolicy.row(s);
+        LinearLayout marks = LayoutPolicy.keyRow(s);
         boolean chinese = s.sendsChinesePunctuation();
         String commaFace = ChineseSymbolFaces.face(",", chinese);
         Button comma = s.keyId(s.keyboardKey(commaFace, "逗号", () -> {
@@ -986,7 +1038,7 @@ final class ImeLayoutRows {
         }
         lastRow.addView(marks, LayoutPolicy.weightedMatchParentParams(1));
         grid.addView(lastRow, LayoutPolicy.weightedWidthParams(1));
-        container.addView(grid, LayoutPolicy.weightedMatchParentParams(3));
+        container.addView(grid, LayoutPolicy.weightedMatchParentParams(NineKeyLayout.GRID_WEIGHT));
 
         // 右列与网格的四行对齐：⌫、中/英、空格、换行。后三个是底栏那几个常驻键，连同它们的手势、图标和「确认」状态一起挪过来。
         LinearLayout actions = LayoutPolicy.column(s);
@@ -997,27 +1049,21 @@ final class ImeLayoutRows {
         s.imeLetterRows.bindBackspaceRepeat(delete, deleteAction);
         if (delete instanceof KeyboardPressButton press) press.setKeyboardRole(KeyboardKeyRole.ACCENT);
         addNineKey(actions, delete);
+        s.imeKeyFaces.attachFunction(delete, false);
         adoptBarKey(actions, s.localSettings.bool(AndroidLocalSettings.SWAP_LANGUAGE_NUMBER_KEYS) ? s.layerButton : s.languageButton, KeyboardKeyRole.ACCENT);
         adoptBarKey(actions, s.spaceButton, KeyboardKeyRole.KEY);
         adoptBarKey(actions, s.enterButton, s.imeBottomRow.returnKeyRole());
-        container.addView(actions, LayoutPolicy.weightedMatchParentParams(0.8f));
+        container.addView(actions, LayoutPolicy.weightedMatchParentParams(NineKeyLayout.SIDE_COLUMN_WEIGHT));
 
         // 挂在最后，盖在候选滚动区上面。
         if (s.candidateViewport != null) attachSpellings(s.candidateViewport, SpellingPlacement.CANDIDATE_ROW);
     }
 
-    /** 拼音选择使用九键 / 14 键侧栏、注音九键候选行或 18 键读音行。 */
+    /** 拼音选择使用九键侧栏、注音九键候选行或 14/18 键读音行。 */
     enum SpellingPlacement { SIDEBAR, CANDIDATE_ROW, READING_ROW }
 
-    /** 14 键共用九键的左侧符号栏；组字时由纵向拼音列覆盖符号。 */
-    FrameLayout fourteenSpellingSidebar() {
-        FrameLayout sidebar = symbolSidebar(false, false);
-        attachSpellings(sidebar, SpellingPlacement.SIDEBAR);
-        return sidebar;
-    }
-
-    /** 十八键没有左侧符号栏；拼音选择挂到读音行、读音右边，与 iOS、鸿蒙相同。18 键组字时拼音和候选同时出现，选择条不能叠在候选行上，否则会盖住候选、抢走候选的点按。 */
-    void attachEighteenSpellingsToReadingRow() {
+    /** 14 键和 18 键都没有左侧符号栏；拼音选择挂到读音行、读音右边，与 iOS、鸿蒙相同（#11040）。组字时拼音和候选同时出现，选择条不能叠在候选行上，否则会盖住候选、抢走候选的点按。 */
+    void attachGridSpellingsToReadingRow() {
         if (s.candidateHeader != null) attachSpellings(s.candidateHeader, SpellingPlacement.READING_ROW);
     }
 
@@ -1094,8 +1140,11 @@ final class ImeLayoutRows {
      * 拼音九键的 1 键：组字时是「分词」，把 ' 送给引擎，在已打的数字末尾定一个音节分界，只定在哪里断、不定是哪个拼音：94 分词 26 仍可以是 xi'an（西安）或 yi'an，但不再是 xian（先）；读音栏显示成 94'26，⌫ 先删分界再删数字。没在组字时是「@#」，把当前模式的常用标点放进候选条（{@link ImeNineKeyQuickPunctuation}），符号面板改从底行最左边的 符 打开。
      */
     private void symbolKey(NineKeyLayout.Key key) {
-        if (NineKeyLayout.separatesSyllables(key, false, s.hasEngineComposition())) {
+        if (NineKeyLayout.separatesSyllables(key, false, s.hasEngineComposition(), s.nineKeyCompositionAction)) {
             s.character('\'', false);
+        } else if (s.hasEngineComposition()
+                && NineKeyCompositionActionPolicy.REWRITE.equals(s.nineKeyCompositionAction)) {
+            s.discardComposition();
         } else {
             s.imeNineKeyQuickPunctuation.show();
         }
@@ -1103,14 +1152,15 @@ final class ImeLayoutRows {
 
     /** 1 键的键面跟着组字状态在「@#」和「分词」之间换，render 时调用。 */
     void updateNineKeySymbolKey() {
+        updateSymbolPanelSeparator();
         if (s.nineKeySymbolKey == null) return;
         boolean digits = s.keyboardLayer == KeyboardLayout.Layer.SYMBOLS;
         NineKeyLayout.Key key = NineKeyLayout.rows().get(0).get(0);
         boolean composing = s.hasEngineComposition();
-        String face = NineKeyLayout.face(key, digits, composing);
+        String face = NineKeyLayout.face(key, digits, composing, s.nineKeyCompositionAction);
         if (face.contentEquals(s.nineKeySymbolKey.getText())) return;
         s.nineKeySymbolKey.setText(face);
-        s.nineKeySymbolKey.setContentDescription("按键 " + NineKeyLayout.description(key, digits, composing)
+        s.nineKeySymbolKey.setContentDescription("按键 " + NineKeyLayout.description(key, digits, composing, s.nineKeyCompositionAction)
             + (digits || s.nineKeyShuangpinDrawn() ? "" : "；长按输入 1"));
     }
 
@@ -1120,101 +1170,13 @@ final class ImeLayoutRows {
             StrokeKeyboardLayout.sends(StrokeKeyboardLayout.WILDCARD, s.hasEngineComposition()));
     }
 
-    /**
-     * 拼音九键网格键的滑动（#5580，规则见 {@link NineKeySwipePolicy}）：沿「九键滑动输入数字」（共享偏好 `touch_nine_key_swipe_digits`，每次判定读当前值）选的方向滑过「九键滑动距离」（本机设置），键面换成数字、松手上屏这个数字；往反方向滑，弹出和长按一样的数字与字母选项，手指不抬起接着滑到某个选项上松手就输入它（#10443，与 26 键下滑弹出的字母选项相同）；没滑进过任何选项就松手，弹窗留着等点选，滑进过又滑出再松手则关闭弹窗。长按弹出的选项同样跟着这次按压拖选。按下时不拦截，没滑过阈值时点按和长按照常由按钮自己处理；滑过阈值的那一刻给按钮补一个 CANCEL，它就不会再点按或长按。长按选项已经弹出时不再判定滑动。
-     */
-    private void bindNineKeySwipe(NineKeyDigitButton keyButton, NineKeyLayout.Key key) {
-        final float[] downY = new float[1];
-        final NineKeySwipePolicy.Gesture[] gesture = {NineKeySwipePolicy.Gesture.NONE};
-        // 1 键的键面随组字状态在「@#」和「分词」之间换（updateNineKeySymbolKey），所以滑动开始时才记下当时的键面，松手后还原成它，而不是建键时的那个。
-        final String[] face = {keyButton.getText().toString()};
-        final String digit = NineKeyLayout.digitInput(key);
-        final boolean hasLetters = TextPolicy.isDigit(key.input()) && key.label().length() > 1;
-        Runnable restoreFace = () -> {
-            keyButton.setText(face[0]);
-            keyButton.setDigitText(digit);
-        };
-        keyButton.setOnTouchListener((view, event) -> {
-            s.imeLetterRows.updateKeyPreview(keyButton, event);
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN -> {
-                    downY[0] = DimensionPolicy.fromPixels(s, event.getY());
-                    gesture[0] = NineKeySwipePolicy.Gesture.NONE;
-                    // 上一次滑出后没选、留着等点选的弹窗不跟这次新按压拖选。
-                    if (tracksLetterOptions(keyButton)) dismissNineKeyHoldOptions();
-                    return false;
-                }
-                case MotionEvent.ACTION_MOVE -> {
-                    // 滑出或长按弹出的选项跟着这次按压拖选。
-                    if (tracksLetterOptions(keyButton)) {
-                        moveLetterOptions(keyButton, event);
-                        return true;
-                    }
-                    if (gesture[0] != NineKeySwipePolicy.Gesture.NONE) return true;
-                    if (s.nineKeyHoldPopup != null) return false;
-                    NineKeySwipePolicy.Gesture next = NineKeySwipePolicy.gesture(
-                        s.nineKeySwipeDigits, downY[0],
-                        DimensionPolicy.fromPixels(s, event.getY()), hasLetters,
-                        s.localSettings.integer(AndroidLocalSettings.NINE_KEY_SWIPE_DISTANCE));
-                    if (next == NineKeySwipePolicy.Gesture.NONE) return false;
-                    gesture[0] = next;
-                    MotionEvent cancel = MotionEvent.obtain(event);
-                    cancel.setAction(MotionEvent.ACTION_CANCEL);
-                    keyButton.onTouchEvent(cancel);
-                    cancel.recycle();
-                    if (next == NineKeySwipePolicy.Gesture.LETTERS) {
-                        // 和长按一样：这一下是这个键的一次按压，之后从弹窗里选的不是另一次按键。
-                        s.countKey(keyButton);
-                        showNineKeyHoldOptions(keyButton, NineKeyLayout.digitInput(key),
-                            key.label().toLowerCase(java.util.Locale.ROOT), true);
-                    } else {
-                        keyButton.setPressed(true);
-                        face[0] = keyButton.getText().toString();
-                        keyButton.setText(digit);
-                        keyButton.setDigitText("");
-                        s.imeLetterRows.updateKeyPreviewLabel(keyButton, digit);
-                    }
-                    return true;
-                }
-                case MotionEvent.ACTION_UP -> {
-                    NineKeySwipePolicy.Gesture done = gesture[0];
-                    gesture[0] = NineKeySwipePolicy.Gesture.NONE;
-                    if (tracksLetterOptions(keyButton) && finishLetterOptions(keyButton, event)) {
-                        if (done == NineKeySwipePolicy.Gesture.NONE) {
-                            // 长按后拖选：按钮自己没见过这次的移动，补一个 CANCEL 让它收起按下态。
-                            MotionEvent cancel = MotionEvent.obtain(event);
-                            cancel.setAction(MotionEvent.ACTION_CANCEL);
-                            keyButton.onTouchEvent(cancel);
-                            cancel.recycle();
-                        }
-                        return true;
-                    }
-                    if (done == NineKeySwipePolicy.Gesture.NONE) return false;
-                    if (done == NineKeySwipePolicy.Gesture.DIGIT) {
-                        keyButton.setPressed(false);
-                        restoreFace.run();
-                        s.imeKeyFeedback.playFeedback(keyButton);
-                        s.countKey(keyButton);
-                        commitNineKeyLiteral(digit);
-                    }
-                    return true;
-                }
-                case MotionEvent.ACTION_CANCEL -> {
-                    if (gesture[0] == NineKeySwipePolicy.Gesture.DIGIT) {
-                        keyButton.setPressed(false);
-                        restoreFace.run();
-                    }
-                    cancelLetterOptions(keyButton);
-                    gesture[0] = NineKeySwipePolicy.Gesture.NONE;
-                    return false;
-                }
-                default -> { return gesture[0] != NineKeySwipePolicy.Gesture.NONE; }
-            }
-        });
+    /** 拼音九键的四向 flick 和长按拖选由独立监听器接管。 */
+    private void bindNineKeyFlick(NineKeyDigitButton keyButton, NineKeyLayout.Key key) {
+        keyButton.setOnTouchListener(new NineKeyFlickTouchListener(s, this, keyButton, key));
     }
 
     /**
-     * 长按弹出这一键上的字面字符，像 Apple 的长按弹窗：九键是印着的数字加小写字母，14 键只有这一组的两个字母（`digit` 为空）。选中后先结束组字再上屏（{@link #commitNineKeyHoldOption}）。
+     * 长按弹出九键上的字面字符，像 Apple 的长按弹窗：印着的数字加小写字母。选中后先结束组字再上屏（{@link #commitNineKeyHoldOption}）。14 键、18 键的选项见 {@link #showGridLetterOptions}。
      */
     void showNineKeyHoldOptions(Button anchor, String digit, String letters) {
         showNineKeyHoldOptions(anchor, digit, letters, false);
@@ -1314,10 +1276,38 @@ final class ImeLayoutRows {
         if (letterOptionsAnchor == anchor) dismissNineKeyHoldOptions();
     }
 
+    /**
+     * 14 键、18 键字母键的选项（#11063）：这一键的小写字母、大写字母和角标符号，例如 QW 键是 `q w Q W ；`，L 键是 `l L “`。只在空闲时弹出（组字中长按和反向滑动都是点按），选字母上屏字面字母，选符号与滑出符号同一条路（{@link #commitGridLetterHint}）。弹窗跟着弹出它的这次按压拖选。
+     *
+     * @param letters 这一键的小写字母
+     * @param hint {@link GridLetterHintTable#hint} 的结果；null 时只列字母
+     * @param face 符号的键面（{@link GridLetterHintTable#face}）
+     */
+    void showGridLetterOptions(Button anchor, String letters, String hint, String face) {
+        java.util.List<String> choices = new java.util.ArrayList<>(2 * letters.length() + 1);
+        for (int index = 0; index < letters.length(); index++) choices.add(String.valueOf(letters.charAt(index)));
+        String upper = letters.toUpperCase(java.util.Locale.ROOT);
+        for (int index = 0; index < upper.length(); index++) choices.add(String.valueOf(upper.charAt(index)));
+        if (hint != null && face != null) choices.add(face);
+        LinearLayout options = showChoiceOptions(anchor, choices, choice -> {
+            if (hint != null && choice.equals(face)) commitGridLetterHint(hint);
+            else commitNineKeyHoldOption(choice);
+        });
+        trackLetterOptions(anchor, options);
+    }
+
+    /** 14 键、18 键滑出的角标符号和选项里的符号：与 26 键同一条 Engine 标点路由（{@link #commitLetterHint}）。 */
+    void commitGridLetterHint(String hint) {
+        commitHint(hint);
+    }
+
     /** 直接滑出角标与选项中的符号共用 Engine 标点路由，保留组字转换、引号和成对补全。 */
     void commitLetterHint(String input) {
+        commitHint(LetterHintTable.hint(input, s.dedicatedEnglish));
+    }
+
+    private void commitHint(String hint) {
         dismissNineKeyHoldOptions();
-        String hint = LetterHintTable.hint(input, s.dedicatedEnglish);
         if (hint == null) return;
         boolean engine = s.sendsChinesePunctuation() && LetterHintTable.routesThroughEngine(hint)
             && s.punctuation(hint.charAt(0));
@@ -1354,6 +1344,7 @@ final class ImeLayoutRows {
         if (s.keyboardRoot == null || choices.isEmpty()) return null;
         s.imeKeyFeedback.playFeedback(anchor);
         LinearLayout options = LayoutPolicy.column(s);
+        options.setContentDescription("字母和符号选项");
         int padding = s.pixels(5);
         int cellWidth = s.pixels(36);
         int gap = s.pixels(2);
@@ -1521,7 +1512,7 @@ final class ImeLayoutRows {
         int next = JapaneseNineKeyLayout.toggleStep(JapaneseNineKeyLayout.toggleCycle(key), toggleDirection, step);
         String stroke = key.strokes().get(toggleDirection);
         if (stroke.isEmpty()) {
-            s.deleteCodePointBeforeCursor();
+            s.deleteBeforeCursorForReplacement();
         } else {
             for (int index = 0; index < stroke.length(); index++) {
                 if (!s.command(0)) break;
@@ -1733,6 +1724,10 @@ final class ImeLayoutRows {
     void addJapaneseSideKey(LinearLayout column, Button button, float weight) {
         // 侧列是功能键（123、符、英、切换、⌫、空白）。角色不显式给时由描述推导，假名键的描述被判成功能面、侧列反倒成了字母面，整块配色主次颠倒。回车的角色由 updateReturnKey 跟着组字状态改。
         if (button instanceof KeyboardPressButton press) press.setKeyboardRole(KeyboardKeyRole.ACCENT);
+        // 侧列只占外框的 3/20，键盘收窄或大字体时固定字号的「空白」「改行」会折成两行：和底行功能键一样只占一行、放不下时缩小。
+        if (!(button instanceof KeyboardIconKey))
+            KeyboardTypographyPolicy.setFittedKeyTextSize(button, KeyboardTypographyPolicy.FUNCTION_KEY_MIN_TEXT_SP,
+                KeyboardTypographyPolicy.DEFAULT_KEY_TEXT_SP);
         column.addView(button, LayoutPolicy.weightedWidthParams(weight));
     }
 
@@ -1758,7 +1753,7 @@ final class ImeLayoutRows {
     }
 
     void rebuildJapaneseNineKeyRows() {
-        LinearLayout container = LayoutPolicy.row(s);
+        LinearLayout container = LayoutPolicy.keyRow(s);
         // 日语九键没有底栏，四行（あ行到わ行加 小゛゜ 那一行）都在这一块里：按三行算高度时每行只剩三十来 dp，假名被裁掉下半截，底栏的位置又空着。
         s.imeStyler.adjustBottomRowBlockHeight(container);
         s.keyRows.addView(container, LayoutPolicy.matchWidthHeightPx(
@@ -1791,13 +1786,13 @@ final class ImeLayoutRows {
             addJapaneseSideKey(modeColumn, globe, 1);
         }
         if (swapLanguageNumber) addJapaneseSideKey(modeColumn, language, 1);
-        container.addView(modeColumn, LayoutPolicy.weightedMatchParentParams(0.17f));
+        container.addView(modeColumn, LayoutPolicy.weightedMatchParentParams(NineKeyLayout.SIDE_COLUMN_WEIGHT));
 
         LinearLayout grid = LayoutPolicy.column(s);
         java.util.List<JapaneseNineKeyLayout.Key> keys = s.keyboardLayer == KeyboardLayout.Layer.SYMBOLS
             ? JapaneseNineKeyLayout.digitKeys() : JapaneseNineKeyLayout.keys();
         for (int rowIndex = 0; rowIndex < 4; rowIndex++) {
-            LinearLayout row = LayoutPolicy.row(s);
+            LinearLayout row = LayoutPolicy.keyRow(s);
             if (rowIndex < 3) {
                 for (int column = 0; column < 3; column++) {
                     int index = rowIndex * 3 + column;
@@ -1811,7 +1806,7 @@ final class ImeLayoutRows {
             }
             grid.addView(row, LayoutPolicy.weightedWidthParams(1));
         }
-        container.addView(grid, LayoutPolicy.weightedMatchParentParams(0.64f));
+        container.addView(grid, LayoutPolicy.weightedMatchParentParams(NineKeyLayout.GRID_WEIGHT));
 
         LinearLayout side = LayoutPolicy.column(s);
         Runnable deleteAction = this::deleteJapaneseKana;
@@ -1824,7 +1819,7 @@ final class ImeLayoutRows {
         addJapaneseSideKey(side, swapLanguageNumber ? s.japaneseSymbolsKey : language, 1);
         s.japaneseReturnKey = s.keyId(s.keyboardKey("改行", "改行", s::enter), "Enter");
         addJapaneseSideKey(side, s.japaneseReturnKey, 2);
-        container.addView(side, LayoutPolicy.weightedMatchParentParams(0.19f));
+        container.addView(side, LayoutPolicy.weightedMatchParentParams(NineKeyLayout.SIDE_COLUMN_WEIGHT));
         s.updateReturnKey();
     }
 
@@ -1860,7 +1855,11 @@ final class ImeLayoutRows {
                 || CandidateGlossPolicy.strictOr(s.view.opt("session"), Long.MIN_VALUE) != session
                 || CandidateGlossPolicy.strictOr(s.view.opt("generation"), Long.MIN_VALUE) != generation)
             return;
-        try { s.apply(s.timedEngineCall(() -> NativeClient.chooseNineKeySpelling(s.session, generation, index))); }
+        try {
+            s.apply(s.timedEngineCall(() -> NativeClient.chooseNineKeySpelling(s.session, generation, index)));
+            // 选读音不是打字：同一帧里先带着延后的模型重解，免得先画出不带模型的顺序、停顿后又换回来。
+            s.settlePauseRerankNow();
+        }
         catch (JSONException | LinkageError error) { s.fail(error); }
     }
 

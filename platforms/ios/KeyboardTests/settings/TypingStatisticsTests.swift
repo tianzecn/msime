@@ -651,9 +651,9 @@ final class TypingStatisticsTests: XCTestCase {
     XCTAssertTrue(letters.allSatisfy { TypingKeyHeatmap.sharedFaces($0, nineKey: false).isEmpty })
     XCTAssertEqual(nine.filter { !TypingKeyHeatmap.sharedFaces($0, nineKey: true).isEmpty }.map(\.face), ["，。？", "！"])
     XCTAssertEqual(TypingKeyHeatmap.sharedFaces(TypingKeyHeatmap.nineKeySidebar, nineKey: true), ["！"])
-    // 两块键盘都没画的键列在其他键里：英文模式的 Shift、九键数字层的 0 和句点。
+    // 键盘没画的键列在其他键里：英文模式的 Shift、九键数字层的 0；句点画在 26 键标准底行的空格左边，九键上没有，只在九键的其他键里。
     let others = TypingKeyHeatmap(counts: [TypingKeyID.shift: 5, "Nine0": 4, "Period": 3, TypingKeyID.pinyinSeparator: 2])
-    XCTAssertEqual(others.others(nineKey: false).map(\.id), [TypingKeyID.shift, "Nine0", "Period"])
+    XCTAssertEqual(others.others(nineKey: false).map(\.id), [TypingKeyID.shift, "Nine0"])
     XCTAssertEqual(others.others(nineKey: true).map(\.id), [TypingKeyID.shift, "Nine0", "Period"])
   }
 
@@ -662,7 +662,7 @@ final class TypingStatisticsTests: XCTestCase {
     "shiftButton": TypingKeyID.pinyinSeparator, "letterDeleteKey": TypingKeyID.backspace,
     "symbolPanelKey": TypingKeyID.symbol, "layoutToggleButton": TypingKeyID.layer, "inputModeSwitchButton": TypingKeyID.globe,
     "spaceKey": TypingKeyID.space, "bottomLanguageKey": TypingKeyID.language, "returnKey": TypingKeyID.enter,
-    "quickPunctuationKey": TypingKeyID.quickPunctuation,
+    "quickPunctuationKey": TypingKeyID.quickPunctuation, "bottomPeriodKey": "Period",
     "nineKeyDelete": TypingKeyID.backspace, "nineKeyMiddleKey": TypingKeyID.pinyinSeparator,
     "nineKeyClosingMark": TypingKeyID.punctuation,
   ]
@@ -681,7 +681,10 @@ final class TypingStatisticsTests: XCTestCase {
   /// 比对一排：显示着的键依次记的 id、印着字的键的键面（空格印的是方案名，不比），以及每个键占本行键宽之和的比例。iPhone 自带地球键时键盘不画自己的，热力图也不画，所以地球键不算在内。
   @MainActor
   private static func assertRow(_ row: UIStackView, draws cells: [TypingKeyHeatmap.Cell], file: StaticString = #filePath, line: UInt = #line) {
-    let keys = row.arrangedSubviews.filter { !$0.isHidden && $0.accessibilityIdentifier != "inputModeSwitchButton" }
+    // 第三排 ⇧、⌫ 旁撑空隙的占位格不是键，热力图里没有对应的格子。
+    let keys = row.arrangedSubviews.filter {
+      !$0.isHidden && $0.accessibilityIdentifier != "inputModeSwitchButton" && !($0 is KeyRoutingSpacer)
+    }
     let ids = keys.map { key -> String in
       if let id = key.accessibilityIdentifier.flatMap({ recordedID[$0] }) { return id }
       return "Key\((key as? UIButton)?.configuration?.title?.uppercased() ?? "?")"

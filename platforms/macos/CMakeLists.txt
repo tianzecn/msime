@@ -7,6 +7,10 @@ if(MSIME_RELEASE_CRASH_SYMBOLS)
   add_compile_options("$<$<CONFIG:Release>:-gline-tables-only>")
 endif()
 enable_testing()
+add_executable(client-keyboard-layout-test tests/input/ClientKeyboardLayoutTest.mm)
+target_compile_options(client-keyboard-layout-test PRIVATE -fobjc-arc -UNDEBUG -Wall -Wextra -Werror)
+target_link_libraries(client-keyboard-layout-test PRIVATE "-framework Foundation" "-framework Carbon" "-framework InputMethodKit")
+add_test(NAME client-keyboard-layout COMMAND client-keyboard-layout-test)
 include_directories("${CMAKE_CURRENT_SOURCE_DIR}/src/backend" "${CMAKE_CURRENT_SOURCE_DIR}/src/voice" "${CMAKE_CURRENT_SOURCE_DIR}/src/candidate" "${CMAKE_CURRENT_SOURCE_DIR}/src/input" "${CMAKE_CURRENT_SOURCE_DIR}/src/cloud" "${CMAKE_CURRENT_SOURCE_DIR}/src/dictionary" "${CMAKE_CURRENT_SOURCE_DIR}/src/settings" "${CMAKE_CURRENT_SOURCE_DIR}/src/core")
 add_executable(desktop-input-session-test tests/input/DesktopInputSessionTest.mm src/core/DesktopInputSession.mm)
 target_compile_options(desktop-input-session-test PRIVATE -fobjc-arc -UNDEBUG -Wall -Wextra -Werror)
@@ -33,6 +37,12 @@ target_compile_options(input-mode-identifiers-test PRIVATE -fobjc-arc -UNDEBUG -
 set_target_properties(input-mode-identifiers-test PROPERTIES OBJCXX_STANDARD 17)
 target_link_libraries(input-mode-identifiers-test PRIVATE "-framework Foundation")
 add_test(NAME input-mode-identifiers COMMAND input-mode-identifiers-test)
+add_executable(input-mode-icons-test tests/input/InputModeIconsTest.mm)
+target_compile_options(input-mode-icons-test PRIVATE -fobjc-arc -UNDEBUG -Wall -Wextra -Werror)
+target_compile_definitions(input-mode-icons-test PRIVATE MSIME_MACOS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+set_target_properties(input-mode-icons-test PROPERTIES OBJCXX_STANDARD 17)
+target_link_libraries(input-mode-icons-test PRIVATE "-framework Foundation")
+add_test(NAME input-mode-icons COMMAND input-mode-icons-test)
 # 菜单栏中/英状态项的图像：切换模式时必须跟着变，又要与系统输入源的模式字形区分开。图像取仓库里的 resources 目录，不往菜单栏放东西。
 add_executable(input-mode-status-item-test tests/input/InputModeStatusItemTest.mm src/input/InputModeStatusItem.mm)
 target_compile_options(input-mode-status-item-test PRIVATE -fobjc-arc -UNDEBUG -Wall -Wextra -Werror)
@@ -146,13 +156,18 @@ add_test(NAME usage-reporting-nil-preferences-input COMMAND usage-reporting-path
 add_test(NAME usage-reporting-nil-preferences-settings COMMAND usage-reporting-path-test --nil-settings)
 set_tests_properties(usage-reporting-path usage-reporting-nil-preferences-input usage-reporting-nil-preferences-settings
   PROPERTIES RESOURCE_LOCK msime-usage-reporting-path-test)
-# 起子进程向它发 SIGTERM，检查会话照样结束、进程仍按 SIGTERM 退出；宿主函数由测试里的桩代替，同上链 apple-client。
-add_executable(usage-reporting-termination-test tests/core/UsageReportingTerminationTest.mm src/core/UsageReporting.mm)
+# 起子进程向它发 SIGTERM，检查会话照样结束、进程仍按 SIGTERM 退出，装了退出守卫的输入法进程则以 SIGKILL 退出；宿主函数由测试里的桩代替，同上链 apple-client。
+add_executable(usage-reporting-termination-test tests/core/UsageReportingTerminationTest.mm src/core/UsageReporting.mm src/core/ProcessExitGuard.mm)
 target_compile_options(usage-reporting-termination-test PRIVATE -fobjc-arc -UNDEBUG -Wall -Wextra -Werror)
 target_compile_definitions(usage-reporting-termination-test PRIVATE MSIME_USAGE_REPORTING_TEST_SUPPORT="/tmp/msime-usage-reporting-termination-test")
 target_link_libraries(usage-reporting-termination-test PRIVATE apple-client)
 add_test(NAME usage-reporting-termination COMMAND usage-reporting-termination-test)
 set_tests_properties(usage-reporting-termination PROPERTIES TIMEOUT 60)
+# 输入法进程的每种结束方式（正常退出、失败退出、abort、内存故障、经崩溃记录器转交）都以 SIGKILL 收尾，imklaunchagent 才不计死亡次数。
+add_executable(process-exit-guard-test tests/core/ProcessExitGuardTest.mm src/core/ProcessExitGuard.mm)
+target_compile_options(process-exit-guard-test PRIVATE -fobjc-arc -UNDEBUG -Wall -Wextra -Werror)
+add_test(NAME process-exit-guard COMMAND process-exit-guard-test)
+set_tests_properties(process-exit-guard PROPERTIES TIMEOUT 60)
 # 真实宿主适配与共用观察线程；ABI 桩控制在途发送和授权换代。
 add_executable(usage-reporting-consent-test tests/core/UsageReportingConsentTest.mm)
 target_compile_options(usage-reporting-consent-test PRIVATE -fobjc-arc -UNDEBUG -Wall -Wextra -Werror)
@@ -176,7 +191,7 @@ add_executable(MSIMEClientInputMethod MACOSX_BUNDLE src/input/input_method_main.
 target_sources(MSIMEClientInputMethod PRIVATE src/core/AISettingsWindow.mm src/core/ScreenKeyboardPanel.mm src/cloud/CloudCandidateRequest.mm src/core/CustomTranslationBatch.mm src/voice/VoicePCMBuffer.mm src/voice/HTTPVoiceRequest.mm)
 target_sources(MSIMEClientInputMethod PRIVATE src/voice/DoubaoVoiceRequest.mm src/voice/LocalVoiceRequest.mm)
 target_sources(MSIMEClientInputMethod PRIVATE src/core/DesktopInputSession.mm)
-target_sources(MSIMEClientInputMethod PRIVATE src/core/UsageReporting.mm)
+target_sources(MSIMEClientInputMethod PRIVATE src/core/UsageReporting.mm src/core/ProcessExitGuard.mm)
 target_sources(MSIMEClientInputMethod PRIVATE src/core/DesktopCloudClipboard.mm)
 target_sources(MSIMEClientInputMethod PRIVATE src/voice/GlobalVoiceCoordinator.mm src/voice/GlobalVoiceBackground.mm src/voice/GlobalVoiceSession.mm)
 target_link_libraries(MSIMEClientInputMethod PRIVATE "-framework ServiceManagement")
@@ -537,6 +552,7 @@ endif()
 include(ClipboardTests.cmake)
 # 云词库和云剪贴板的 IPC provider 经 Rust（#8201 迁移计划 4e）：Rust 是 tests/core/FakeRustTable.swift 的替身函数表，`-I shared/backend/rust` 只为 C 头文件的类型。
 set(MSIME_BACKEND_RUST_ACCOUNT_SOURCES
+  ../../shared/backend/storage/BackendLearningKeystore.swift
   ../../shared/backend/account/BackendAccountClient.swift ../../shared/backend/account/BackendAccountSession.swift
   ../../shared/backend/account/BackendAnonymousAccount.swift ../../shared/backend/account/BackendRustClient.swift
   ../../shared/backend/account/BackendRustAccount.swift ../../shared/backend/account/BackendRustSessionStore.swift
@@ -589,6 +605,7 @@ add_custom_target(backend-account-swift-test-build ALL DEPENDS "${CMAKE_CURRENT_
 add_test(NAME backend-account-swift COMMAND "${CMAKE_CURRENT_BINARY_DIR}/backend-account-swift-test")
 # 注入会话存储对着真的 Rust 宿主库（#8201 迁移计划 4a）：后端的回调读写临时目录里的 `account-session.json` 和 App Group 文件，Rust 经 `msime_rust_client_linked()` 填的同一张函数表调用。不联网、不碰钥匙串。
 set(MSIME_BACKEND_RUST_STORE_SOURCES
+  ../../shared/backend/storage/BackendLearningKeystore.swift
   ../../shared/backend/account/BackendAccountClient.swift ../../shared/backend/account/BackendAccountSession.swift
   ../../shared/backend/account/BackendAnonymousAccount.swift ../../shared/backend/account/BackendRustClient.swift
   ../../shared/backend/account/BackendRustSessionStore.swift ../../shared/backend/storage/BackendLocalStore.swift
@@ -921,6 +938,10 @@ add_executable(key-press-statistics-test tests/core/KeyPressStatisticsTest.cpp)
 target_compile_options(key-press-statistics-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 target_link_libraries(key-press-statistics-test PRIVATE apple-client)
 add_test(NAME key-press-statistics COMMAND key-press-statistics-test)
+add_executable(typing-key-sources-test tests/core/TypingKeySourcesTest.mm)
+target_compile_options(typing-key-sources-test PRIVATE -fobjc-arc -Wall -Wextra -Werror -UNDEBUG)
+target_link_libraries(typing-key-sources-test PRIVATE apple-client "-framework Foundation")
+add_test(NAME typing-key-sources COMMAND typing-key-sources-test)
 add_executable(runtime-options-refresh-test tests/core/RuntimeOptionsRefreshTests.mm)
 target_compile_options(runtime-options-refresh-test PRIVATE -fobjc-arc -Wall -Wextra -Werror -UNDEBUG)
 target_link_libraries(runtime-options-refresh-test PRIVATE apple-client "-framework Foundation")
@@ -943,6 +964,11 @@ add_executable(local-mode-preferences-test tests/settings/LocalModePreferencesTe
 target_compile_options(local-mode-preferences-test PRIVATE -fobjc-arc -Wall -Wextra -Werror -UNDEBUG)
 target_link_libraries(local-mode-preferences-test PRIVATE apple-client "-framework AppKit")
 add_test(NAME local-mode-preferences COMMAND local-mode-preferences-test)
+add_executable(quick-phrase-hotkey-preferences-test tests/settings/QuickPhraseHotkeyPreferencesTest.mm src/settings/AppearancePreferences.mm src/core/BoundedFileReader.mm src/candidate/CandidateSkin.cpp src/candidate/CandidateSkinPreviewView.mm src/candidate/SkinSettingsView.mm src/candidate/CandidateSkinAppearance.mm)
+target_compile_options(quick-phrase-hotkey-preferences-test PRIVATE -fobjc-arc -Wall -Wextra -Werror -UNDEBUG)
+target_link_libraries(quick-phrase-hotkey-preferences-test PRIVATE apple-client "-framework AppKit")
+add_test(NAME quick-phrase-hotkey-preferences COMMAND quick-phrase-hotkey-preferences-test)
+
 # 候选窗外观的出厂回退值（只读 getter，不建窗口）。回退漂移过一次 `Segoe UI`／字号 16。
 add_executable(candidate-appearance-defaults-test tests/settings/CandidateAppearanceDefaultsTest.mm src/settings/AppearancePreferences.mm src/core/BoundedFileReader.mm src/candidate/CandidateSkin.cpp src/candidate/CandidateSkinPreviewView.mm src/candidate/SkinSettingsView.mm src/candidate/CandidateSkinAppearance.mm)
 target_compile_options(candidate-appearance-defaults-test PRIVATE -fobjc-arc -Wall -Wextra -Werror -UNDEBUG)
@@ -1100,6 +1126,9 @@ add_executable(chinese-text-conversion-test tests/core/ChineseTextConversionTest
 target_compile_options(chinese-text-conversion-test PRIVATE -fobjc-arc -Wall -Wextra -Werror -UNDEBUG)
 target_link_libraries(chinese-text-conversion-test PRIVATE apple-client "-framework Foundation")
 add_test(NAME chinese-text-conversion COMMAND chinese-text-conversion-test)
+add_executable(character-set-output-test tests/input/CharacterSetOutputTest.cpp)
+target_compile_options(character-set-output-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME character-set-output COMMAND character-set-output-test)
 add_executable(session-smoke-test ../../shared/apple/tests/session_smoke.mm)
 target_compile_options(session-smoke-test PRIVATE -fobjc-arc -Wall -Wextra -Werror -UNDEBUG)
 target_include_directories(session-smoke-test PRIVATE ../../shared/apple ../../crates/host-api/include)
@@ -1147,6 +1176,7 @@ target_link_libraries(shortcut-test PRIVATE "-framework AudioToolbox")
 target_link_libraries(MSIMEClientInputMethod PRIVATE "-framework AudioToolbox")
 target_link_libraries(shortcut-test PRIVATE "-framework AVFoundation" "-framework Speech" "-framework CoreGraphics" "-framework CoreText" "-framework CoreAudio" "-framework UniformTypeIdentifiers")
 add_test(NAME shortcut COMMAND shortcut-test)
+add_test(NAME quick-phrase-hotkey COMMAND shortcut-test --quick-phrase-hotkey)
 add_test(NAME caps-lock COMMAND shortcut-test --caps-lock)
 add_test(NAME shortcut-expanded-scroll COMMAND shortcut-test --expanded-scroll)
 add_test(NAME shortcut-vim-mode COMMAND shortcut-test --vim-mode)
@@ -1420,15 +1450,17 @@ target_include_directories(skin-preview-test PRIVATE src)
 target_compile_options(skin-preview-test PRIVATE -fobjc-arc -Wall -Wextra -Werror -UNDEBUG)
 target_link_libraries(skin-preview-test PRIVATE "-framework AppKit" "-framework CoreText")
 add_test(NAME skin-preview COMMAND skin-preview-test)
+# 主入口还覆盖字体、几何、持久化与图片像素，独立于按主题拆出的矩阵。
+set_tests_properties(skin-preview PROPERTIES TIMEOUT 60)
 # 252 组主题排版与绘制保留全部组合，各主题独立运行以沿用单项 20 秒预算。
 foreach(skin system shuishan light paper night ink)
   add_test(NAME skin-preview-${skin} COMMAND skin-preview-test --theme-matrix ${skin})
 endforeach()
 add_executable(skin-settings-test tests/candidate/SkinSettingsTest.mm src/settings/AppearancePreferences.mm src/core/BoundedFileReader.mm src/candidate/CandidateSkin.cpp src/candidate/CandidateSkinPreviewView.mm src/candidate/SkinSettingsView.mm src/candidate/CandidateSkinAppearance.mm src/core/ChineseTextConversion.mm)
-foreach(translation_settings_consumer MSIMEClientInputMethod traditional-variant-preferences-test toolbar-visibility-preferences-test scheme-round-trip-preferences-test wubi-auto-commit-preferences-test local-mode-preferences-test candidate-appearance-defaults-test voice-hold-defaults-test skin-package-replace-test preferences-lifecycle-test shortcut-test skin-preview-test skin-settings-test)
+foreach(translation_settings_consumer MSIMEClientInputMethod traditional-variant-preferences-test toolbar-visibility-preferences-test scheme-round-trip-preferences-test wubi-auto-commit-preferences-test local-mode-preferences-test quick-phrase-hotkey-preferences-test candidate-appearance-defaults-test voice-hold-defaults-test skin-package-replace-test preferences-lifecycle-test shortcut-test skin-preview-test skin-settings-test)
   target_sources(${translation_settings_consumer} PRIVATE src/cloud/TranslationSettingsWindow.mm)
 endforeach()
-foreach(ai_settings_consumer traditional-variant-preferences-test toolbar-visibility-preferences-test scheme-round-trip-preferences-test wubi-auto-commit-preferences-test local-mode-preferences-test candidate-appearance-defaults-test voice-hold-defaults-test skin-package-replace-test preferences-lifecycle-test shortcut-test skin-preview-test skin-settings-test)
+foreach(ai_settings_consumer traditional-variant-preferences-test toolbar-visibility-preferences-test scheme-round-trip-preferences-test wubi-auto-commit-preferences-test local-mode-preferences-test quick-phrase-hotkey-preferences-test candidate-appearance-defaults-test voice-hold-defaults-test skin-package-replace-test preferences-lifecycle-test shortcut-test skin-preview-test skin-settings-test)
   target_sources(${ai_settings_consumer} PRIVATE src/core/AISettingsWindow.mm)
 endforeach()
 foreach(translation_settings_consumer toolbar-visibility-preferences-test scheme-round-trip-preferences-test skin-preview-test skin-settings-test)
@@ -1531,7 +1563,7 @@ add_test(
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/settings/entitlements_guard.py"
           "${CMAKE_CURRENT_SOURCE_DIR}/resources/VoiceInput.entitlements"
           "${CMAKE_CURRENT_SOURCE_DIR}/scripts/install.sh")
-add_executable(input-source-registration-test tests/input/InputSourceRegistrationTests.mm src/input/InputSourceRegistration.mm)
+add_executable(input-source-registration-test tests/input/InputSourceRegistrationTests.mm src/input/InputSourceRegistration.mm src/core/DiagnosticLog.cpp)
 target_compile_options(input-source-registration-test PRIVATE -fobjc-arc -Wall -Wextra -Werror -UNDEBUG)
 target_link_libraries(input-source-registration-test PRIVATE "-framework AppKit" "-framework Carbon" "-framework Foundation")
 add_test(NAME input-source-registration COMMAND input-source-registration-test)
@@ -1718,8 +1750,8 @@ foreach(msime_test IN LISTS msime_tests)
   endif()
 endforeach()
 
-# 控制器测试直接包含 InputController.mm，适配器随它们共用的 apple-client 链接。
-target_sources(apple-client PRIVATE src/cloud/EmbeddedTranslationBatch.mm src/translation/LocalTranslationWindow.mm)
+# 控制器测试直接包含 InputController.mm，适配器及分组窗口的有界文件读取随共用的 apple-client 链接。
+target_sources(apple-client PRIVATE src/cloud/EmbeddedTranslationBatch.mm src/translation/LocalTranslationWindow.mm src/dictionary/DictionaryCollectionsWindow.mm src/core/BoundedFileReader.mm)
 
 include(../common/tests/embedded_translation.cmake)
 

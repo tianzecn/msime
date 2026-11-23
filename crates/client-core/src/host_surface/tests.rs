@@ -309,8 +309,9 @@ fn capabilities_describe_each_host() {
     assert!(linux.app_logo);
     assert!(macos.traditional_chinese_variants);
     assert!(linux.traditional_chinese_variants);
+    assert!(HostCapabilities::for_platform(HostPlatform::Android).traditional_chinese_variants);
     assert!(!windows.traditional_chinese_variants);
-    // 只有向会话报告大写锁定的宿主提供「大写锁定时使用英文标点」，目前是 macOS 和 Linux；快捷短语编码进普通候选也是这两个。
+    // 只有向会话报告大写锁定的宿主提供「大写锁定时使用英文标点」，目前是 macOS 和 Linux；快捷短语能力独立按下方矩阵验证。
     for platform in [
         HostPlatform::Windows,
         HostPlatform::Android,
@@ -318,7 +319,7 @@ fn capabilities_describe_each_host() {
         HostPlatform::Harmony,
     ] {
         let host = HostCapabilities::for_platform(platform);
-        assert!(!host.caps_lock_punctuation && !host.quick_phrase_candidates);
+        assert!(!host.caps_lock_punctuation);
     }
     assert!(macos.caps_lock_punctuation && macos.quick_phrase_candidates);
     assert!(linux.caps_lock_punctuation && linux.quick_phrase_candidates);
@@ -399,10 +400,10 @@ fn capabilities_describe_each_host() {
     assert!(!HostCapabilities::for_platform(HostPlatform::Android).app_input_mode_rules);
     assert!(!HostCapabilities::for_platform(HostPlatform::Harmony).app_input_mode_rules);
     assert!(!HostCapabilities::for_platform(HostPlatform::Ios).app_input_mode_rules);
-    // Vim 模式的共享键先只给 macOS：Windows 仍读它自己在 TSF 本地的名单。
+    // Vim 模式只在接了 Esc 判定的 macOS 和 Windows 上提供。
     assert!(macos.vim_mode_apps);
+    assert!(windows.vim_mode_apps);
     for platform in [
-        HostPlatform::Windows,
         HostPlatform::Linux,
         HostPlatform::Android,
         HostPlatform::Ios,
@@ -556,6 +557,24 @@ fn capabilities_round_trip_and_reject_unknown_keys() {
     let mut document: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
     document["unexpected"] = serde_json::Value::Bool(true);
     assert!(serde_json::from_value::<HostCapabilities>(document).is_err());
+}
+
+#[test]
+fn desktop_and_harmony_request_quick_phrase_candidates() {
+    for (platform, expected) in [
+        (HostPlatform::Windows, true),
+        (HostPlatform::Macos, true),
+        (HostPlatform::Linux, true),
+        (HostPlatform::Android, true),
+        (HostPlatform::Ios, false),
+        (HostPlatform::Harmony, true),
+    ] {
+        assert_eq!(
+            HostCapabilities::for_platform(platform).quick_phrase_candidates,
+            expected,
+            "{platform:?}"
+        );
+    }
 }
 
 #[test]

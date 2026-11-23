@@ -36,6 +36,8 @@ public final class NativeClient {
     static { System.loadLibrary("msime_android"); }
     private NativeClient() {}
     public static String create(String options) { return TextPolicy.utf8(createRaw(options.getBytes(StandardCharsets.UTF_8))); }
+    /** 建会话之前先在工作线程上把下载的五笔码表并进词库代次（`msime_client_prepare_session`），建会话时就不必在主线程上并几十秒。要在本进程没有开着的会话时调。 */
+    public static String prepareSession(String options) { return TextPolicy.utf8(prepareSessionRaw(options.getBytes(StandardCharsets.UTF_8))); }
     public static String prepareHost(String options) { return TextPolicy.utf8(prepareHostRaw(options.getBytes(StandardCharsets.UTF_8))); }
     /** Runs the shared `msime_client_refresh_host` on the runtime options file at the absolute `path`. */
     public static String refreshHost(String path) { return TextPolicy.utf8(refreshHostRaw(path.getBytes(StandardCharsets.UTF_8))); }
@@ -446,6 +448,17 @@ public final class NativeClient {
             throw new IllegalStateException("Nine-key shuangpin response is too large");
         return TextPolicy.utf8(result);
     }
+    /** 26 键双拼方案的表、问题和键位提示；设置页编辑时每改一格都可以调用。 */
+    public static String shuangpinCustomLayout(String request) {
+        if (request == null) throw new IllegalArgumentException("Missing shuangpin request");
+        byte[] bytes = request.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length == 0 || bytes.length > NINE_KEY_SHUANGPIN_REQUEST_LIMIT)
+            throw new IllegalArgumentException("Shuangpin request is too large");
+        byte[] result = shuangpinCustomLayoutRaw(bytes);
+        if (result == null || result.length > SHUANGPIN_HINT_RESPONSE_LIMIT)
+            throw new IllegalStateException("Shuangpin response is too large");
+        return TextPolicy.utf8(result);
+    }
     /** May block on the shared file lock. Call on a worker, without a session handle. */
     public static String savePreferences(String directory, long expectedRevision, String snapshot) {
         if (expectedRevision < 0) throw new IllegalArgumentException("Invalid preferences revision");
@@ -496,7 +509,7 @@ public final class NativeClient {
     public static final int KEY_GRID_FOURTEEN_KEY = 2;
     /** 全拼十八键，与共享 C ABI 布局编号一致。 */
     public static final int KEY_GRID_EIGHTEEN_KEY = 4;
-    /** 字母组网格的一键：小写送整组；仅十八键双拼的大写 ASCII 表示精确小写字母。返回与 {@link #character} 相同的输入响应。 */
+    /** 字母组网格的一键：小写送整组；14/18 键全拼和双拼的大写 ASCII 表示精确小写字母（五笔 14 键不收）。返回与 {@link #character} 相同的输入响应。 */
     public static String gridKey(long session, char letter) {
         if ((letter < 'a' || letter > 'z') && (letter < 'A' || letter > 'Z'))
             throw new IllegalArgumentException("Grid key must be an ASCII letter");
@@ -676,6 +689,11 @@ public final class NativeClient {
         int ITEM_ANONYMOUS = 3;
         /** 匿名账号的身份，save 是「不存在才写」。 */
         int ITEM_ANONYMOUS_IDENTITY = 4;
+        /** 独立的学习同步密钥串，不与云剪贴板共用身份。 */
+        int ITEM_LEARNING_KEYSTORE = 5;
+
+        /** 仅实现 LearningKeystoreSupport 的存储会被查询，旧代理保持原四项契约。 */
+        default boolean supportsLearningKeystore() { return false; }
 
         /** 该项最后一次成功写入的字节；不存在时返回 null，空数组也按不存在处理。比 Rust 给的上限（会话和身份 65536 字节，密钥串 4096 字节）长的按失败处理。 */
         byte[] load(int item);
@@ -789,6 +807,11 @@ public final class NativeClient {
     /** 小牛翻译的请求描述器：请求 {@code {config:{enabled,app_id,apikey},text,source_language,target_language,timestamp}}（timestamp 是毫秒数字符串），value 带 {@code body_utf8}，要原样发送。不做 I/O。 */
     public static String niutransTranslationHttpRequest(String requestJson) {
         return TextPolicy.utf8(niutransTranslationHttpRequestRaw(utf8(requestJson)));
+    }
+
+    /** 阿里云机器翻译的共享目录、校验、签名和解析，不记录请求或响应。 */
+    public static String aliyunTranslation(String requestJson) {
+        return TextPolicy.utf8(aliyunTranslationRaw(utf8(requestJson)));
     }
 
     /** 腾讯云机器翻译的签名描述器：请求 {@code {config:{enabled,secret_id,secret_key,region},texts,source_language,target_language,timestamp}}（timestamp 是秒），value 带签过名的 {@code body_utf8}，要逐字节原样发送。不做 I/O。 */
@@ -913,6 +936,13 @@ public final class NativeClient {
     public static String simplifiedToTraditional(String text) {
         if (text == null || text.isEmpty()) return text;
         byte[] converted = simplifiedToTraditionalRaw(text.getBytes(StandardCharsets.UTF_8));
+        return converted == null ? null : TextPolicy.utf8(converted);
+    }
+
+    /** 按共享偏好的 OpenCC 变体转换文本；未知编号由 host-api 拒绝，调用方保留原文。 */
+    public static String convertToTraditional(String text, int variant) {
+        if (text == null || text.isEmpty()) return text;
+        byte[] converted = convertToTraditionalRaw(text.getBytes(StandardCharsets.UTF_8), variant);
         return converted == null ? null : TextPolicy.utf8(converted);
     }
 
@@ -1073,6 +1103,13 @@ public final class NativeClient {
     public static String aiRequestForQuery(long session, String query) {
         return TextPolicy.utf8(aiRequestForQueryRaw(session, boundedQuery(query)));
     }
+    /** 候选消息与回包的共享校验协议，只处理内存，不变更会话。 */
+    public static String aiCandidateProtocol(String request) {
+        if (request == null) throw new IllegalArgumentException("Missing AI candidate request");
+        byte[] bytes = request.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > 8 * 1024 * 1024) throw new IllegalArgumentException("AI candidate request is too large");
+        return TextPolicy.utf8(aiCandidateProtocolRaw(bytes));
+    }
     /** 使用当前 AI 凭据构造一次候选翻译请求。 */
     public static String aiTranslationHttpRequest(String config, String text, String source,
             String target) {
@@ -1135,6 +1172,7 @@ public final class NativeClient {
     public static String updatePreferences(long session, String snapshot) { return TextPolicy.utf8(updatePreferencesRaw(session, snapshot.getBytes(StandardCharsets.UTF_8))); }
     public static String destroy(long session) { return TextPolicy.utf8(destroyRaw(session)); }
     private static native byte[] createRaw(byte[] options);
+    private static native byte[] prepareSessionRaw(byte[] options);
     private static native byte[] prepareHostRaw(byte[] options);
     private static native byte[] refreshHostRaw(byte[] path);
     private static native byte[] snapshotVersionRaw(byte[] options);
@@ -1202,6 +1240,7 @@ public final class NativeClient {
         boolean finalChunk);
     private static native byte[] shuangpinKeyHintsRaw(byte[] profile);
     private static native byte[] nineKeyShuangpinLayoutRaw(byte[] request);
+    private static native byte[] shuangpinCustomLayoutRaw(byte[] request);
     private static native byte[] savePreferencesRaw(byte[] directory, long expectedRevision, byte[] snapshot);
     private static native byte[] personalDictionarySyncRaw(byte[] options);
     private static native byte[] focusRaw(long session, boolean focused);
@@ -1226,6 +1265,7 @@ public final class NativeClient {
     private static native byte[] voiceWebSocketEndpointRaw(byte[] endpoint);
     private static native byte[] voiceProviderUpdateRaw(byte[] request);
     private static native byte[] simplifiedToTraditionalRaw(byte[] text);
+    private static native byte[] convertToTraditionalRaw(byte[] text, int variant);
     private static native byte[] resetCacheRaw(long session);
     private static native byte[] startSettledRerankRaw(long session);
     private static native byte[] pollSettledRerankRaw(long session, long token, boolean accept);
@@ -1261,6 +1301,7 @@ public final class NativeClient {
     private static native byte[] onlineQueryRaw(long session);
     private static native byte[] cloudRequestUrlRaw(byte[] query);
     private static native byte[] aiRequestForQueryRaw(long session, byte[] query);
+    private static native byte[] aiCandidateProtocolRaw(byte[] request);
     private static native byte[] aiTranslationHttpRequestRaw(byte[] request);
     private static native byte[] parseAiTranslationResponseRaw(byte[] body);
     private static native boolean aiTranslationReplyFailedRaw(byte[] body);
@@ -1287,6 +1328,7 @@ public final class NativeClient {
     private static native byte[] testVoiceCredentialRaw(byte[] request);
     private static native byte[] customTranslationHttpRequestRaw(byte[] request);
     private static native byte[] niutransTranslationHttpRequestRaw(byte[] request);
+    private static native byte[] aliyunTranslationRaw(byte[] request);
     private static native byte[] tencentTranslationHttpRequestRaw(byte[] request);
     private static native byte[] parseCustomTranslationResponseRaw(byte[] body);
     private static native byte[] parseNiuTransTranslationResponseRaw(byte[] body);

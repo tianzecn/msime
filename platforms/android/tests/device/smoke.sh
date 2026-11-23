@@ -9,11 +9,21 @@ settings=false
 handwriting=false
 statistics=false
 core=false
+risk=false
 feedback=false
 diagnostics=false
 text_edit_layout=false
+trackpad_layout=false
 oobe=false
 crash_only=false
+pr=false
+release=false
+space_copy=false
+theme=false
+key_faces=false
+spelling_editor=false
+clipboard_selection=false
+voice_empty=false
 # 单次 instrumentation 默认不设上限：完整套件里 NumberPadDeviceSmoke 一项就要跑约 6.5 分钟，整套的总时长由 workflow 的 timeout-minutes 兜底。需要给单次运行加上限时设置 MSIME_DEVICE_INSTRUMENTATION_TIMEOUT_SECONDS（秒）。
 instrumentation_timeout_seconds=${MSIME_DEVICE_INSTRUMENTATION_TIMEOUT_SECONDS:-}
 [[ -z "$instrumentation_timeout_seconds" || "$instrumentation_timeout_seconds" =~ ^[1-9][0-9]*$ ]] || { echo "MSIME_DEVICE_INSTRUMENTATION_TIMEOUT_SECONDS must be a positive integer" >&2; exit 1; }
@@ -21,15 +31,25 @@ for option in "${@:2}"; do
   case "$option" in
     # --core 跑安装、词库准备、打字主路径及剪贴板保存生命周期；其余键盘套件在 API 28 上仍不支持。
     --core) core=true ;;
+    --risk) risk=true ;;
     --settings) settings=true ;;
     --handwriting) handwriting=true ;;
     --statistics) statistics=true ;;
     --feedback) feedback=true ;;
     --diagnostics) diagnostics=true ;;
     --text-edit-layout) text_edit_layout=true ;;
+    --trackpad-layout) trackpad_layout=true ;;
     --oobe) oobe=true ;;
     --crash-only) crash_only=true ;;
-    *) echo "usage: smoke.sh [emulator-5580] [--core] [--settings] [--handwriting] [--statistics] [--feedback] [--diagnostics] [--text-edit-layout] [--oobe] [--crash-only]" >&2; exit 1 ;;
+    --pr) pr=true ;;
+    --release) release=true ;;
+    --space-copy) space_copy=true ;;
+    --theme) theme=true ;;
+    --key-faces) key_faces=true ;;
+    --spelling-editor) spelling_editor=true ;;
+    --clipboard-selection) clipboard_selection=true ;;
+    --voice-empty) voice_empty=true ;;
+    *) echo "usage: smoke.sh [emulator-5580] [--core] [--risk] [--settings] [--handwriting] [--statistics] [--feedback] [--diagnostics] [--text-edit-layout] [--trackpad-layout] [--oobe] [--crash-only] [--pr] [--release] [--space-copy] [--theme] [--key-faces] [--spelling-editor] [--voice-empty] [--clipboard-selection]" >&2; exit 1 ;;
   esac
 done
 [[ "$serial" == emulator-* ]] || { echo "Only the dedicated emulator is supported" >&2; exit 1; }
@@ -88,6 +108,18 @@ stop() {
 }
 device_alive() {
   [[ $("$adb" -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]
+}
+# `am force-stop` returns before the old IME process has disappeared on some API 35 images.
+# Wait for the product process to be gone before the clipboard fixture starts; otherwise
+# the instrumentation can reconnect to a session holding the previous clipboard snapshot.
+wait_product_stopped() {
+  local attempt pids
+  for attempt in $(seq 1 40); do
+    pids=$("$adb" -s "$serial" shell pidof app.msime.android 2>/dev/null | tr -d '\r' || true)
+    [[ -z "$pids" ]] && return 0
+    sleep 0.25
+  done
+  return 1
 }
 # 清除合成锁屏 PIN（DeviceCredentialFixture.PIN）：用到它的套件中途失败或崩溃时来不及清，留下的锁屏会挡住后面的套件。只在确有凭据时清除，理由见 clipboard-export.sh 的 clear_credential。
 clear_credential() {
@@ -222,6 +254,13 @@ for attempt in $(seq 1 60); do
   # 应用刚启动、窗口还在切换时，uiautomator 偶尔报 `ERROR: null root node returned by UiTestAutomationBridge.` 并以非零退出；set -e 下这一次失败会让整个冒烟在第一条用例之前退出（API 35 上出现过）。轮询里把它当作这一拍还没就绪。
   if ! dump; then settled=0; sleep 1; continue; fi
   if [[ $(xmllint --xpath 'boolean(//node[contains(@text,"词库准备失败")])' "$xml") == true ]]; then stop "Device bootstrap failed"; fi
+  # 首次启动在按流量计费的网络上会询问是否下载增强模型；只推迟这个可选下载，不改默认设置，也不代替用户处理其他弹窗。
+  if [[ $(xmllint --xpath 'boolean(//node[@package="app.msime.android" and @text="下载整句增强模型？"])' "$xml") == true ]]; then
+    settled=0
+    tap '//node[@package="app.msime.android" and @resource-id="android:id/button2" and @text="以后再说"]' || true
+    sleep 1
+    continue
+  fi
   if [[ $(xmllint --xpath 'boolean(//node[contains(@resource-id,":id/onboarding_skip")])' "$xml") == true ]]; then
     settled=0
     # 用这一拍刚读到的 dump 去点：tap 原先会另取一份 dump，引导页在两次 dump 之间可能正在打开或关闭，另取的那份偶尔是空的（null root），找不到按钮就让整个冒烟在第一条用例之前退出（API 28 上出现过）。这一拍点不到就当作还没就绪，下一拍再看。
@@ -256,8 +295,15 @@ run_instrumentation() {
   local limit=()
   [[ -z "$instrumentation_timeout_seconds" ]] || limit=(timeout --foreground "${instrumentation_timeout_seconds}s")
   if (( sdk >= 31 )) && [[ "$target" == app.msime.android ]]; then
-    "$adb" -s "$serial" shell am start -W -n app.msime.android/app.msime.android.home.HomeActivity >/dev/null
-    ${limit[@]+"${limit[@]}"} "$adb" -s "$serial" shell am instrument --no-restart "${@:2}" -w "$component"
+    if [[ "${MSIME_DEVICE_SKIP_HOME_START:-false}" != true ]]; then
+      "$adb" -s "$serial" shell am start -W -n app.msime.android/app.msime.android.home.HomeActivity >/dev/null
+      ${limit[@]+"${limit[@]}"} "$adb" -s "$serial" shell am instrument --no-restart "${@:2}" -w "$component"
+    else
+      # 剪贴板专项先由外层 force-stop 并等待产品进程退出；此时不能用
+      # `--no-restart`，API 35 会在目标进程不存在时触发系统空指针。
+      # 普通 instrument 会创建一个全新的产品进程，避免复用旧剪贴板快照。
+      ${limit[@]+"${limit[@]}"} "$adb" -s "$serial" shell am instrument "${@:2}" -w "$component"
+    fi
   else
     ${limit[@]+"${limit[@]}"} "$adb" -s "$serial" shell am instrument "${@:2}" -w "$component"
   fi
@@ -280,9 +326,84 @@ fi
 # ---- 验收：失败记下后继续，只有上面 record_failure 列出的情况才停 ----
 check "System input acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.DeviceSmoke
 [[ ${#failures[@]} -eq 0 ]] || stop "the system input path failed, and every later check types through the same keyboard"
+check "自定义双拼保存与输入验收失败" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.SettingsDeviceSmoke -e shuangpin-custom true
+check "社区皮肤完整照片传输验收失败" MSIME_SKIN_DOWNLOAD_STREAM_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.AccountStorageDeviceSmoke -e skin-download true
+if [[ "$spelling_editor" == true ]]; then
+  check "Spelling editor switch acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.CompositionRestartDeviceSmoke -e spelling-editor-switch true
+  finish "Dedicated Android AVD: spelling editor switch acceptance passed"
+fi
+if [[ "$space_copy" == true ]]; then
+  check "Space copy acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.TextEditRecentClipboardDeviceSmoke -e space-copy-only true
+  finish "Dedicated Android AVD: space copy acceptance passed"
+fi
+if [[ "$theme" == true ]]; then
+  # 主题问题定向复验仍经过安装、资源准备与真实主输入；不改变发布和 nightly 的套件选择。
+  check "Theme mode acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.ThemeModeDeviceSmoke
+  finish "Dedicated Android AVD: theme acceptance passed"
+fi
+if [[ "$key_faces" == true ]]; then
+  check "Shuangpin key face acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.NineKeyShuangpinDeviceSmoke -e faces_only true
+  finish "Dedicated Android AVD: key face acceptance passed"
+fi
+if [[ "$clipboard_selection" == true ]]; then
+  check "Clipboard selection acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.ClipboardSegmentDragDeviceSmoke -e selection-only true
+  finish "Dedicated Android AVD: clipboard selection acceptance passed"
+fi
+if [[ "$voice_empty" == true ]]; then
+  check_script "空语音顶部提示验收失败" platforms/android/tests/device/voice-lifecycle.sh "$serial" empty
+  finish "Dedicated Android AVD: empty voice notice acceptance passed"
+fi
+if [[ "$pr" == true ]]; then
+  # PR 设备门禁只保留启动、真实输入、键盘绘制和设置入口；十八键由 nightly 完整回归覆盖，剪贴板持久化由风险矩阵和发版覆盖。
+  check "Candidate canvas acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.CandidateCanvasDeviceSmoke
+  check "Quick delete preview acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.QuickDeletePreviewDeviceSmoke
+  check "设置搜索定位验收失败" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.SettingsDeviceSmoke -e settings-search-anchor true
+  check_script "Clipboard save lifecycle acceptance failed" platforms/android/tests/device/clipboard-edit-lifecycle.sh "$serial" app.msime.android
+  # 剪贴板右滑详情只跑这一条短路径；完整分词、滚动和剪贴板操作仍留给 develop、nightly 和发版。
+  # 这条 instrumentation 以产品进程为目标，不能在测试代码里强停自己；由 shell 在启动前清掉前一条短测试留下的偏好快照。
+  "$adb" -s "$serial" shell am force-stop app.msime.android
+  wait_product_stopped || stop "app.msime.android did not stop before the clipboard detail fixture"
+  MSIME_DEVICE_SKIP_HOME_START=true check "Clipboard detail swipe acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.ClipboardSegmentDragDeviceSmoke -e preview-actions-only true
+  finish "Dedicated Android AVD: PR smoke acceptance passed"
+fi
+if [[ "$risk" == true || "$release" == true ]]; then
+  # develop 推送只守住会被资源、沙箱权限或共享存储改动破坏的路径：安装和真实主输入已经在上面完成；这里再跑词库导入、会话存储、内置词书和剪贴板导出/保存。其余长 UI 套件与 14/18 键等交互留给 nightly 完整矩阵。
+  check "Helpcode import acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.HelpcodeImportDeviceSmoke
+  check "Dictionary import acceptance failed" MSIME_DICTIONARY_IMPORT_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.DictionaryImportDeviceSmoke
+  check "Bundled wordbook acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.SettingsDeviceSmoke -e vocabulary true
+  "$adb" -s "$serial" shell ime disable "$ime_id" >/dev/null || stop "disabling $ime_id before the session store check failed"
+  result_status=0
+  result=$(run_instrumentation app.msime.android.test/app.msime.android.test.SessionStoreDeviceSmoke 2>&1) || result_status=$?
+  select_ime || stop "$ime_id could not be selected again after the session store check"
+  printf '%s\n' "$result"
+  verdict "Session store JNI acceptance failed" MSIME_DEVICE_SMOKE_PASSED "$result" "$result_status"
+  check_script "Clipboard export acceptance failed" platforms/android/tests/device/clipboard-export.sh "$serial"
+  check_script "Clipboard save lifecycle acceptance failed" platforms/android/tests/device/clipboard-edit-lifecycle.sh "$serial" app.msime.android
+  if [[ "$release" == true ]]; then
+    # 发布保留代表性的真实输入、绘制、偏好和隐私链路；各方案穷举留给 nightly 的完整回归。
+    check "Candidate canvas acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.CandidateCanvasDeviceSmoke
+    check "Deferred batch composition acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.BatchCompositionDeviceSmoke
+    check "Number layer restart acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.NumberLayerRestartDeviceSmoke
+    check "Composition restart acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.CompositionRestartDeviceSmoke
+    check "Device information copy acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.CopyDeviceInfoDeviceSmoke
+    check "Candidate skin package acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.CandidateSkinDeviceSmoke
+    check "设置搜索定位验收失败" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.SettingsDeviceSmoke -e settings-search-anchor true
+    check "Screen capture protection window acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.SettingsDeviceSmoke -e screen-capture true
+    # 主题系统切换沿用原完整矩阵只在 API 35 覆盖的边界，不扩大 API 28 的套件范围。
+    if (( api_level >= 35 )); then
+      check "Theme mode acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.ThemeModeDeviceSmoke
+    fi
+    finish "Dedicated Android AVD: release smoke acceptance passed"
+  fi
+  finish "Dedicated Android AVD: risk-focused install, resource and storage acceptance passed"
+fi
 if [[ "$oobe" == true ]]; then
   check "原生引导保存与系统状态验收失败" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.OnboardingDeviceSmoke
   finish "Dedicated Android AVD: OOBE resource setup, system state and save recovery acceptance passed"
+fi
+if [[ "$trackpad_layout" == true ]]; then
+  check "触控板报告屏幕配置验收失败" MSIME_TRACKPAD_LAYOUT_PASSED bash platforms/android/tests/device/trackpad-layout.sh "$serial"
+  finish
 fi
 if [[ "$text_edit_layout" == true ]]; then
   check "Text edit layout acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.TextEditRecentClipboardDeviceSmoke -e layout-only true
@@ -291,6 +412,7 @@ fi
 # 十八键复用已有入口，API 28 核心验收与 API 35 完整验收都覆盖组码、回落和实际几何。
 check "十八键全拼验收失败" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.FourteenKeyDeviceSmoke -e eighteen_key true
 if [[ "$core" != true ]]; then
+  check "日语罗马字长音键验收失败" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.ChineseLanguageReturnDeviceSmoke -e japanese-romaji true
   check "Japanese toggle input acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.ChineseLanguageReturnDeviceSmoke -e japanese-toggle true
 fi
 if [[ "${MSIME_ANDROID_APP_COMPOSITION:-0}" == 1 ]]; then
@@ -322,6 +444,8 @@ check "Composition batch acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instru
 check "Stale candidate callback acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.StaleCandidateDeviceSmoke
 # 空闲联想由点选、空格（首条，不另插空格）和本页数字键上屏，越过本页的数字照常输入；自己的选区回声保留候选，外部移动和隐私模式清除候选。
 check "Next word prediction acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.StaleCandidateDeviceSmoke -e next-word true
+# 云候选与 AI 候选的来源标记：标签里的图形、读屏说明、两个偏好和行高（CandidateSourceMarkDeviceChecks）。
+check "Candidate source mark acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.StaleCandidateDeviceSmoke -e source-marks true
 # 横向候选条不展开也能越过分页和分批边界，左右返回后按全局身份选词。
 check "Continuous candidate strip acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.CandidatePanelDeviceSmoke -e continuous-strip true
 # 从安装产品绘制候选标签，旧系统缺字形时也必须在深浅主题中可见。
@@ -407,6 +531,7 @@ check "Native common phrase note acceptance failed" MSIME_DEVICE_SMOKE_PASSED ru
 check "Native common phrase category acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.SettingsDeviceSmoke -e phrase-categories true
 # 触控板通过独立编辑器验收真实 DPAD、选区、临时面板和密码回读，最低 API 同样覆盖。
 check "Text trackpad acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.TextEditRecentClipboardDeviceSmoke -e trackpad true
+check "Clipboard selection acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.ClipboardSegmentDragDeviceSmoke -e selection-only true
 
 # 真实恢复和撤销涉及应用私有目录，最低 API 的核心验收也执行合成备份回归。
 check "Layout backup restore acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.PreferencesDeviceSmoke -e backup-layout true
@@ -480,8 +605,14 @@ do
     check "${entry#*|}" MSIME_DEVICE_SMOKE_PASSED run_instrumentation "app.msime.android.test/app.msime.android.test.$suite"
   fi
 done
+# 常驻工具必须在系统复制触发的预览中真正响应点按，默认套件仍按原配置单独运行。
+check "最近复制行的常驻文本编辑验收失败" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.TextEditRecentClipboardDeviceSmoke -e pinned-clipboard true
 # 18 键双拼复用字母组布局入口，避免超过 Android 35 的清单数量限制。
 check "十八键双拼验收失败" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.FourteenKeyDeviceSmoke -e eighteen_shuangpin true
+# 14/18 键角标符号（#11063）同样复用字母组入口：真实触摸覆盖滑出符号、反向选项、组字中点按和三项滑动设置。
+check "14/18 键角标符号验收失败" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.FourteenKeyDeviceSmoke -e grid_symbols true
+# 键盘尺寸一致性复用字母组入口：九键与 26 键不预留读音行、14/18 键预留，打字时都不变高；纠错候选只画 *、不加高，五笔剩余编码出现时候选行加高；14/18 键字母同字号且居中。
+check "14/18 键尺寸验收失败" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.FourteenKeyDeviceSmoke -e grid_metrics true
 # 26 键双拼的按下点（#10018）复用微软双拼入口：注入真实触摸，核对边角与键距命中、纠错整句随落点保留和微软 ; 键；宿主注册给引擎的键位几何经 instrumentation 状态交回，存到 target/android/device-test/key-geometry/，用来替换评测的参考布局。
 result_status=0
 result=$(run_instrumentation app.msime.android.test/app.msime.android.test.MicrosoftShuangpinDeviceSmoke -e shuangpin-touch true 2>&1) || result_status=$?
@@ -505,6 +636,8 @@ check "English letter hold acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_inst
 check "English symbol swipe acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.LetterHintPunctuationDeviceSmoke -e english-swipe true
 # 按键区按下即反馈（#10757）：直接命中、空隙、回车让位、多指、不可用的键、CANCEL 和滑行接管时回调的键和时机；只用合成的按键区，不经输入法服务。复用选项面板的入口，不增加 instrumentation 数量。
 check "Key press area acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.OptionSheetDeviceSmoke -e key-feedback press-area
+# 按键行按格量键宽：真实的 KeyRowLayout 和横向 KeyboardKeyArea 排出的 26 键，每个键在自己的格里，份额之和相同的行同一列的键边落在同一像素上；只用合成的按键行。
+check "Key row edge acceptance failed" MSIME_DEVICE_SMOKE_PASSED run_instrumentation app.msime.android.test/app.msime.android.test.OptionSheetDeviceSmoke -e key-feedback row-edges
 if [[ "$settings" == true ]]; then
   for suite in OptionSheetDeviceSmoke SettingsDeviceSmoke SettingsLifecycleSmoke AccountStorageDeviceSmoke CloudClipboardKeystoreDeviceSmoke CloudClipboardDriverDeviceSmoke CloudClipboardRelayDeviceSmoke; do
     check "Shared settings acceptance failed: $suite" MSIME_DEVICE_SMOKE_PASSED "$adb" -s "$serial" shell am instrument -w "app.msime.android.test/app.msime.android.test.$suite"

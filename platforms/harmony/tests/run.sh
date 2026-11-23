@@ -11,8 +11,9 @@ fi
 # 强制停止后的首次焦点可能在资源暂存或建面板的 await 期间到达；inputStart 必须先订阅，才能由 pending 留住编辑框而不让键盘首帧失去输入客户端。
 ability="$repo_root/platforms/harmony/entry/src/main/ets/inputmethodextability/KeyboardExtensionAbility.ets"
 on_create_body=$(sed -n '/^  async onCreate(want: Want): Promise<void> {$/,/^  onDestroy(): void {$/p' "$ability")
-input_start_line=$(grep -nF "engine.on('inputStart', this.started);" <<< "$on_create_body" | head -n 1 | cut -d: -f1)
-first_await_line=$(grep -nE '\bawait\b' <<< "$on_create_body" | head -n 1 | cut -d: -f1)
+# grep 自己停在首条命中，避免 head 提前退出导致 grep 收到 SIGPIPE。
+input_start_line=$(grep -nFm 1 "engine.on('inputStart', this.started);" <<< "$on_create_body" | cut -d: -f1)
+first_await_line=$(grep -nEm 1 '\bawait\b' <<< "$on_create_body" | cut -d: -f1)
 if [[ -z "$input_start_line" || -z "$first_await_line" || "$input_start_line" -ge "$first_await_line" ]]; then
   echo "KeyboardExtensionAbility must subscribe to inputStart before its first asynchronous cold-start step" >&2
   exit 1
@@ -43,6 +44,16 @@ if ! grep -qF 'KeyboardSession.shared.pressSpace();' \
   || ! grep -qF 'this.command(InputCommand.SELECT_HIGHLIGHTED) || this.inputClient === undefined' \
     "$repo_root/platforms/harmony/entry/src/main/ets/keyboard/KeyboardSession.ets"; then
   echo "Harmony touch Space must select the highlighted candidate and type a space when the runtime declines it" >&2
+  exit 1
+fi
+# 基础访问模式下键盘进程有 seccomp 系统调用白名单，里面没有 sendfile；`@ohos.file.fs` 的拷贝接口底层用它，进程会被 SIGSYS 直接杀掉，键盘弹不出来。键盘进程里的拷贝一律走 FileCopy（只用 read/write）。
+keyboard_copies=$(grep -rnE 'copyFileSync|fs\.copyFile|copyDirSync|fs\.copyDir|moveFileSync|fs\.moveFile' \
+  --exclude=FileCopy.ets \
+  "$repo_root/platforms/harmony/entry/src/main/ets/keyboard" \
+  "$repo_root/platforms/harmony/entry/src/main/ets/inputmethodextability" || true)
+if [ -n "$keyboard_copies" ]; then
+  echo "Keyboard-process code must copy files with FileCopy: the fs copy APIs use sendfile, which basic access mode's seccomp filter kills the process for" >&2
+  echo "$keyboard_copies" >&2
   exit 1
 fi
 # 字母键的 ForEach 按 faceKey() 判定子树是否重建。「双拼键位提示」不在这个键里时，键盘开着切换开关，已经画好的字母键会一直留着旧提示。
@@ -341,45 +352,17 @@ if ! grep -qF 'this.commaSwipe.down(touch.windowX, touch.windowY, Date.now());' 
   echo "KeyboardView must feed the comma touch's down, move and up with their time into CommaSwipeGesture, and the design-row comma's long press must ask commaSwipe.longPress() first" >&2
   exit 1
 fi
-# 九键滑动输入数字（#10229）：判定的方向、阈值、1 键、锁定和长按与点击的先后由 nine-key-swipe.test.ts 覆盖。会话和视图是 ArkTS，这里钉住接线：会话经 `NineKeySwipePolicy.mode` 读共享偏好 `touch_nine_key_swipe_digits`；拼音九键字母层的键（`nineKeyHoldKey`，两处网格都经它）把触摸交给 `nineKeySwipeTouch`，按下时读当前设置，滑出去之后点击和长按都不再做事；数字层和九键双拼不经 `nineKeyHoldKey`，不受影响；抬手按长按选数字的路径上屏（先结束组字再字面上屏），并补上点按的键位统计（振动在按下时由按键区给出，上屏只经 `keyFeedback` 去重，规则由 key-press-feedback.test.ts 覆盖，#10757）；滑出数字时角标藏起来；键被替换时丢掉进行中的判定。
-nine_hold_body=$(sed -n '/^  nineKeyHoldKey(key: NineKey) {$/,/^  }$/p' "$view")
-nine_swipe_body=$(sed -n '/^  private nineKeySwipeTouch(key: NineKey, event: TouchEvent): void {$/,/^  }$/p' "$view")
-nine_digit_body=$(sed -n '/^  private typeNineKeySwipeDigit(key: NineKey): void {$/,/^  }$/p' "$view")
-drop_nine_body=$(sed -n '/^  private dropLetterGestures(): void {$/,/^  }$/p' "$view")
-if ! grep -qF 'nineKeySwipeDigits: NineKeySwipePolicy.mode(preferences.touch_nine_key_swipe_digits)' "$session" \
-  || [[ $(grep -cF 'if (!this.symbols && !this.nineKeyShuangpinFaceActive()' "$view") -ne 2 ]] \
-  || ! grep -qF '.onTouch((event: TouchEvent): void => this.nineKeySwipeTouch(key, event))' <<< "$nine_hold_body" \
-  || ! grep -qF 'if (this.nineKeySwipes.swallows(key.input)) {' <<< "$nine_hold_body" \
-  || ! grep -qF 'if (!this.nineKeySwipes.hold(key.input)) {' <<< "$nine_hold_body" \
-  || ! grep -qF '.visibility(this.nineKeySwipeKey === key.input ? Visibility.Hidden : Visibility.Visible)' <<< "$nine_hold_body" \
-  || ! grep -qF 'this.settings.nineKeySwipeDigits' <<< "$nine_swipe_body" \
-  || ! grep -qF 'this.nineKeySwipes.down(key.input, touch.id, touch.windowY, mode, hasLetters);' <<< "$nine_swipe_body" \
-  || ! grep -qF 'this.nineKeySwipes.move(key.input, touch.id, touch.windowY);' <<< "$nine_swipe_body" \
-  || ! grep -qF 'if (this.nineKeySwipes.up(key.input, touch.id) === NineKeySwipe.DIGIT) {' <<< "$nine_swipe_body" \
-  || ! grep -qF 'this.nineKeySwipes.cancel(key.input);' <<< "$nine_swipe_body" \
-  || ! grep -qF 'this.openKeyHold(NineKeyLayout.holdOptions(key));' <<< "$nine_swipe_body" \
-  || ! grep -qF 'this.typeNineKeySwipeDigit(key);' <<< "$nine_swipe_body" \
-  || ! grep -qF 'KeyboardSession.shared.softKeyPress(KeyIdPolicy.nineKey(key.input));' <<< "$nine_digit_body" \
-  || [[ $(grep -A1 -F 'KeyboardSession.shared.finishComposition();' <<< "$nine_digit_body" | grep -cF 'KeyboardSession.shared.insert(digit);') -ne 1 ]] \
-  || ! grep -qF 'this.nineKeySwipes.clear();' <<< "$drop_nine_body" \
-  || ! grep -qF 'nineKeyInput: this.symbols || shuangpin ? undefined : key.input,' "$view" \
-  || ! grep -qF ': this.nineKeySwipeFace($$.nineKeyInput, this.eighteenSwipeFace($$.swipeLetters, $$.face)))' "$view"; then
-  echo "Harmony must read touch_nine_key_swipe_digits through NineKeySwipePolicy, feed the pinyin nine-key letter keys' touches into NineKeySwipeGesture, swallow the click and the long press once a swipe took the touch, type the digit the way a held key's digit is typed, hide the corner digit while the face shows it, and drop the tracker when keys are replaced" >&2
-  exit 1
-fi
-# 密码框和只收数字的编辑框里三种键面类型都退回标准底行（`TouchLayoutStylePolicy.fieldRowStyle`、`EditorPolicy.keepsStandardRows` 由测试覆盖）：会话从编辑框类型认出只收数字，视图每次接上编辑框都刷新这个状态，九键外框与 26/14/18 键底行都经 fieldRowStyle 取样式。
+# 密码框和只收数字的编辑框里三种键面类型都退回标准底行：会话交给 EditorPatternPolicy 识别类型（具体数字、密码类型到标准底行的行为由 editor-pattern-policy.test.ts 覆盖），视图每次接上编辑框刷新状态，九键外框与 26/14/18 键底行都经 fieldRowStyle 取样式。
 traits_body=$(sed -n '/^  private static traitsFor(pattern: number): EditorTraits {$/,/^  }$/p' "$session")
 editor_face_body=$(sed -n '/^  private applyEditorFace(): void {$/,/^  }$/p' "$view")
 nine_style_body=$(sed -n '/^  private nineKeyFrameStyle(): string {$/,/^  }$/p' "$view")
 design_style_body=$(sed -n '/^  private designRowStyle(styled: StyledFace): string {$/,/^  }$/p' "$view")
-if ! grep -qF 'digits: pattern === inputMethodEngine.PATTERN_NUMBER' <<< "$traits_body" \
-  || ! grep -qF '|| pattern === inputMethodEngine.PATTERN_PHONE' <<< "$traits_body" \
-  || ! grep -qF '|| pattern === inputMethodEngine.PATTERN_NUMBER_DECIMAL' <<< "$traits_body" \
+if ! grep -qF 'return EditorPatternPolicy.traitsFor(pattern, types, inputMethod.TextInputType.MULTILINE);' <<< "$traits_body" \
   || ! grep -qF 'this.standardRowsField = KeyboardSession.shared.editorKeepsStandardRows();' <<< "$editor_face_body" \
   || ! grep -qF 'TouchLayoutStylePolicy.fieldRowStyle(this.nineKeyStyle, this.standardRowsField)' <<< "$nine_style_body" \
   || ! grep -qF 'TouchLayoutStylePolicy.fieldRowStyle(this.twentySixKeyStyle, this.standardRowsField)' <<< "$design_style_body" \
   || ! grep -qF 'TouchLayoutStylePolicy.fieldRowStyle(this.fourteenKeyStyle, this.standardRowsField)' <<< "$design_style_body"; then
-  echo "Password and digit-only fields must fall back to the standard row for every key type: KeyboardSession.traitsFor sets digits from PATTERN_NUMBER/PHONE/NUMBER_DECIMAL, applyEditorFace refreshes standardRowsField, and nineKeyFrameStyle and designRowStyle go through TouchLayoutStylePolicy.fieldRowStyle" >&2
+  echo "Password and digit-only fields must fall back to the standard row for every key type: KeyboardSession.traitsFor delegates to EditorPatternPolicy, applyEditorFace refreshes standardRowsField, and nineKeyFrameStyle and designRowStyle go through TouchLayoutStylePolicy.fieldRowStyle" >&2
   exit 1
 fi
 # 长空格样式把工具条那一行一直留着（符 在上面），看的是这块键盘的中文键面和用户的 26 键样式，不看此刻的中/英：同一块键盘切到英文 26 键时也留着，否则工具栏隐藏时每次切中/英这一行都出没一次，面板高度跟着跳。判定本身在 `TouchLayoutStylePolicy.chineseTwentySixKeyboard`，没有 english 参数，由 touch-layout-styles.test.ts 逐个方案覆盖（中文 26 键停在英文 26 键上仍留着这一行）；视图是 ArkTS，这里钉住接线：工具条、隐藏工具栏时藏工具和冷启动记下的键面都读视图的 `chineseTwentySixKeyboard`，它交给上面那个判定、交过去的键盘状态（`touchKeyboard`）里没有 `this.english`；`chineseTwentySixFace` 是它再加上此刻是中文。
@@ -930,7 +913,7 @@ nwp_view="$repo_root/platforms/harmony/entry/src/main/ets/keyboard/KeyboardView.
 nwp_session="$repo_root/platforms/harmony/entry/src/main/ets/keyboard/KeyboardSession.ets"
 nwp_ability="$repo_root/platforms/harmony/entry/src/main/ets/inputmethodextability/KeyboardExtensionAbility.ets"
 nwp_insert=$(sed -n '/^  insert(text: string): void {$/,/^  }$/p' "$nwp_session")
-if ! grep -qF 'this.strokeFace(), this.prediction);' "$nwp_view" \
+if ! grep -qF 'this.strokeFace(), this.prediction, this.tibetanFace(), this.returnCommitsSpelling());' "$nwp_view" \
   || ! grep -qF 'NextWordPredictionPolicy.composingCandidates(this.candidates.length, this.prediction)' "$nwp_view" \
   || ! grep -qF 'KeyAccessibilityPolicy.space(this.candidates.length > 0)' "$nwp_view" \
   || ! grep -qF '|| !KeyboardSession.shared.candidateManagementAllowed()) {' "$nwp_view" \
@@ -963,13 +946,29 @@ printf 'export declare const KeyboardLog: any;\nexport declare function describe
 printf 'export declare const HarmonyPrivacyConsent: any;\n' > "$telemetry_check/privacy/HarmonyPrivacyConsent.d.ts"
 "$tsc" --ignoreConfig --noEmit --strict --target es2021 --module commonjs --skipLibCheck \
   "$here/telemetry-typecheck.d.ts" "$telemetry_check/telemetry/Telemetry.ts" "$telemetry_check/telemetry/TelemetryPolicy.ts"
+toolbar_out="$repo_root/target/harmony-tests/toolbar-drag-runtime"
+rm -rf "$toolbar_out"
+"$tsc" --ignoreConfig --target es2022 --module commonjs --skipLibCheck --outDir "$toolbar_out" \
+  "$repo_root/platforms/harmony/entry/src/main/ets/keyboard/ToolbarDragGesture.ts" \
+  "$repo_root/platforms/harmony/entry/src/main/ets/inputmethodextability/ToolbarMoveQueue.ts"
+MSIME_HARMONY_TOOLBAR_OUT="$toolbar_out" node "$here/toolbar-drag.test.cjs"
 node "$here/idle-dictionary-lifecycle.test.cjs"
+node "$here/dictionary-learning-reset-adapter.test.cjs"
 # 上面已编译所有 tests/*.test.ts；逐个运行它们的输出。遍历源文件而不是输出目录，可以避免已删除测试遗留的旧 .js 被运行。
 for source in "$here"/*.test.ts; do
   node "$repo_root/target/harmony-tests/tests/$(basename "${source%.ts}").js"
 done
 # 实际 ArkTS 生命周期适配器在替代系统 API 后执行，补上纯策略测试碰不到的请求接线。
 node "$here/telemetry-adapter.test.cjs"
+node "$here/shared-dictionary-resources-adapter.test.cjs"
+node "$here/ai-candidate-response-adapter.test.cjs"
+node "$here/cloud-clipboard-receive-adapter.test.cjs"
+node "$here/nine-key-flick-panel-adapter.test.cjs"
+node "$here/custom-shuangpin-panel-adapter.test.cjs"
+node "$here/shuangpin-separator-adapter.test.cjs"
+node "$here/letter-width-panel-adapter.test.cjs"
+node "$here/letter-width-row-adapter.test.cjs"
+node "$here/touch-shuangpin-panel-adapter.test.cjs"
 bash "$here/check-native-capture.sh"
 # The key-sound renderer is plain C++ over miniaudio with no NAPI in it, so the build machine's compiler checks what it writes and what it refuses.
 out="$repo_root/target/harmony-tests"

@@ -591,12 +591,12 @@ fn disabled_and_daily_checks_do_not_access_the_network_but_manual_checks_do() {
 }
 
 #[test]
-fn rollback_keeps_the_bundle_locator_and_disables_automatic_reinstallation() {
+fn rollback_keeps_the_bundle_locator_and_automatic_update_setting() {
     let fixture = Fixture::new();
     fixture.release("dict-v2.0.10", b"synthetic dictionary", 1);
     check_with(&fixture.context, false, &fixture).unwrap();
     let result = rollback(&fixture.context).unwrap();
-    assert!(!result.enabled);
+    assert!(result.enabled);
     assert_eq!(result.version, "dict-v2.0.9");
     assert!(selected(&fixture.context.state_root, &fixture.context.baseline).is_none());
     assert_eq!(
@@ -616,6 +616,42 @@ fn new_client_baselines_and_missing_required_components_do_not_use_old_selection
     let mut active = selected(&fixture.context.state_root, &fixture.context.baseline).unwrap();
     active.desktop.artifacts.clear();
     assert!(validate_selection(&active, &fixture.context.baseline).is_err());
+}
+
+/// 覆盖安装换了随包词库锁之后，旧记录过不了新基线，按锁查不到随包目录；记录里的位置照样读得出来，词库清单的格式与当前类型对不上也一样。
+#[test]
+fn recorded_bundle_directories_survive_a_new_baseline_and_schema_drift() {
+    let fixture = Fixture::new();
+    let state = &fixture.context.state_root;
+    assert!(recorded_bundled_directories(state).is_empty());
+    fixture.release("dict-v2.0.10", b"synthetic dictionary", 1);
+    check_with(&fixture.context, false, &fixture).unwrap();
+    let mut newer = fixture.context.baseline.clone();
+    newer.source_commit = "c".repeat(40);
+    assert_eq!(bundled_resources(state, &newer), None);
+    assert_eq!(
+        recorded_bundled_directories(state),
+        vec![fixture.context.resources.clone()]
+    );
+
+    let bundle = fixture.context.resources.join("older-bundle");
+    write(
+        &root(state).join("installed.json"),
+        &json!({
+            "active": {"bundled_resources": "relative/resources", "desktop": {"format": 9}},
+            "previous": {"bundled_resources": bundle, "unknown": true},
+        }),
+    )
+    .unwrap();
+    assert!(read::<Installed>(&root(state).join("installed.json")).is_err());
+    assert_eq!(recorded_bundled_directories(state), vec![bundle]);
+
+    write(
+        &root(state).join("installed.json"),
+        &json!({"active": {"bundled_resources": 7}, "previous": null}),
+    )
+    .unwrap();
+    assert!(recorded_bundled_directories(state).is_empty());
 }
 
 #[test]
@@ -1230,3 +1266,5 @@ fn switching_automatic_updates_off_during_a_stall_cancels_without_trying_other_s
     ));
     assert_eq!(std::fs::read(&partial).unwrap(), &data[..5]);
 }
+
+mod withdrawal;

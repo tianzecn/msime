@@ -21,7 +21,7 @@ def describe(result):
 
 
 def read_status(cat, sleep=time.sleep):
-    """读夹具状态，返回（文档，最后一次读取结果）；文件确实不存在时立刻返回空文档，读空、adb 失败或解析失败重试，重试用完仍返回空文档。"""
+    """读夹具状态，返回（文档，最后一次读取结果）；文件暂时不存在、读空、adb 失败或解析失败都重试。"""
     for attempt in range(STATUS_ATTEMPTS):
         result = cat()
         text = result.stdout.decode(errors="replace").strip()
@@ -30,9 +30,6 @@ def read_status(cat, sleep=time.sleep):
                 return json.loads(text), result
             except json.JSONDecodeError:
                 pass
-        elif result.returncode != 0 and b"No such file or directory" in result.stderr + result.stdout:
-            # 夹具还没写出第一份状态：start() 靠空文档继续等待，不算读取失败。
-            return {}, result
         if attempt + 1 < STATUS_ATTEMPTS:
             sleep(STATUS_RETRY_DELAY)
     return {}, result
@@ -178,7 +175,12 @@ def main():
     original = read(preferences)
     document = json.loads(original)
     shell("iptables -I " + rule)
+    # iptables 仅作用于 IPv4。主机具备 IPv6 连接时，应用可经 IPv6 将合成事件实际上报至遥测服务，
+    # 并视为已送达而移出队列，致使后续断言失效。因此对 IPv6 施加相同规则，清理时仅删除已插入的规则。
+    blocked_ipv6 = False
     try:
+        shell("ip6tables -I " + rule)
+        blocked_ipv6 = True
         shell("settings put global hide_error_dialogs 1")
         shell("rm -rf " + telemetry)
         shell("rm -f " + ledger)
@@ -344,7 +346,11 @@ def main():
             shell("rm -f " + ledger)
         finally:
             try:
-                shell("iptables -D " + rule)
+                try:
+                    shell("iptables -D " + rule)
+                finally:
+                    if blocked_ipv6:
+                        shell("ip6tables -D " + rule)
             finally:
                 shell("settings delete global hide_error_dialogs" if dialogs == "null"
                       else "settings put global hide_error_dialogs " + str(int(dialogs)))

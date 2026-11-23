@@ -11,7 +11,7 @@ final class KeyLayoutStyleTests: XCTestCase {
     TouchKeyLayoutStyle.nineKeyDocumentKey, TouchKeyLayoutStyle.numberRowDocumentKey,
     TouchKeyLayoutStyle.symbolFirstDocumentKey, TouchKeyLayoutStyle.numberPadSpaceDocumentKey,
     TouchKeyLayoutStyle.nineKeySidebarDocumentKey, TouchKeyLayoutStyle.digitSidebarDocumentKey,
-    TouchKeyLayoutStyle.languageKeySideDocumentKey,
+    TouchKeyLayoutStyle.languageKeySideDocumentKey, TouchKeyLayoutStyle.letterWidthsDocumentKey,
   ]
 
   override func setUp() {
@@ -64,6 +64,10 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertEqual(TouchTwentySixKeyStyle.allCases.map(\.title), ["标准", "逗号句号", "长空格", "表情键"])
     XCTAssertEqual(TouchFourteenKeyStyle.allCases.map(\.title), ["标准", "长空格", "表情键"])
     XCTAssertEqual(TouchNineKeyStyle.allCases.map(\.title), ["标准", "底栏带标点", "表情键", "右侧大回车"])
+    XCTAssertEqual(TouchFourteenKeyLetterWidths.allCases.map(\.rawValue), ["equal", "varied"])
+    XCTAssertEqual(TouchFourteenKeyLetterWidths.allCases.map(\.title), ["等宽", "宽窄"])
+    XCTAssertEqual(TouchKeyLayoutStyle(in: [TouchKeyLayoutStyle.letterWidthsDocumentKey: "varied"]).letterWidths, .varied)
+    XCTAssertEqual(TouchKeyLayoutStyle(in: [TouchKeyLayoutStyle.letterWidthsDocumentKey: "future"]).letterWidths, .equal)
   }
 
   /// 保存只写刚改的那一项，文档接受了才更新镜像；标准样式和关着的数字行不留在文档里。iOS 以前没有对应的本机设置，没有旧值要迁移：没写过的文档读出来就是现在的键盘。
@@ -85,15 +89,18 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertEqual(TouchKeyLayoutStyle.mirrored,
                    TouchKeyLayoutStyle(twentySixKey: .longSpace, nineKey: .commaPeriod, numberRow: true))
     XCTAssertTrue(TouchKeyLayoutStyle.save(fourteenKey: .emoji, stateRoot: state))
+    XCTAssertTrue(TouchKeyLayoutStyle.save(letterWidths: .varied, stateRoot: state))
     XCTAssertTrue(TouchKeyLayoutStyle.save(twentySixKey: .standard, stateRoot: state))
     XCTAssertTrue(TouchKeyLayoutStyle.save(numberRow: false, stateRoot: state))
     document = try XCTUnwrap(MetasequoiaInputSessionBridge.loadSharedPreferences(stateRoot: state))
     XCTAssertNil(document["touch_twenty_six_key_style"], "the default is not written")
     XCTAssertNil(document["touch_number_row"])
-    XCTAssertEqual(TouchKeyLayoutStyle(in: document), TouchKeyLayoutStyle(fourteenKey: .emoji, nineKey: .commaPeriod))
+    XCTAssertEqual(TouchKeyLayoutStyle(in: document), TouchKeyLayoutStyle(fourteenKey: .emoji, nineKey: .commaPeriod, letterWidths: .varied))
+    XCTAssertEqual(document[TouchKeyLayoutStyle.letterWidthsDocumentKey] as? String, "varied")
     // 镜像只认文档：读不到文档时不动，文档里是什么就抄成什么。
     TouchKeyLayoutStyle.mirror(nil)
-    XCTAssertEqual(TouchKeyLayoutStyle.mirrored, TouchKeyLayoutStyle(fourteenKey: .emoji, nineKey: .commaPeriod))
+    XCTAssertEqual(TouchKeyLayoutStyle.mirrored,
+                   TouchKeyLayoutStyle(fourteenKey: .emoji, nineKey: .commaPeriod, letterWidths: .varied))
     TouchKeyLayoutStyle.mirror(["touch_number_row": true])
     XCTAssertEqual(TouchKeyLayoutStyle.mirrored, TouchKeyLayoutStyle(numberRow: true))
   }
@@ -106,7 +113,7 @@ final class KeyLayoutStyleTests: XCTestCase {
       keys.map { "\($0.slot.rawValue) \(String(format: "%.2f", Double($0.weight)))" }
     }
     XCTAssertEqual(row(TouchBottomRowLayout.twentySixKey(.standard, globe: false)),
-                   ["layer 1.25", "symbols 1.05", "space 4.00", "comma 1.00", "language 1.05", "returnKey 1.90"])
+                   ["layer 1.25", "symbols 1.05", "period 1.00", "space 3.00", "comma 1.00", "language 1.05", "returnKey 1.90"])
     XCTAssertEqual(row(TouchBottomRowLayout.twentySixKey(.commaPeriod, globe: false)),
                    ["layer 1.25", "symbols 1.05", "comma 1.00", "space 3.00", "period 1.00", "language 1.05", "returnKey 1.90"])
     XCTAssertEqual(row(TouchBottomRowLayout.twentySixKey(.longSpace, globe: false)),
@@ -225,17 +232,17 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertEqual(phone.keyRows(numberRow: false, phoneNumberRow: true), 5)
     XCTAssertEqual(phone.keyRows(numberRow: true), 4)
     XCTAssertEqual(KeyboardFormFactor.tablet.keyRows(numberRow: false, phoneNumberRow: true), 4)
-    // 2 + 50 + 4 + 5 × 52 + 4 × 7 + 4。
-    XCTAssertEqual(phone.keyboardHeight(topRow: 50, rowSpacing: 7, landscape: false, handwriting: false, phoneNumberRow: true), 348)
+    // 2 + 50 + 4 + 5 × 44 + 4 × 7 + 4。
+    XCTAssertEqual(phone.keyboardHeight(topRow: 50, rowSpacing: 7, landscape: false, handwriting: false, phoneNumberRow: true), 308)
     XCTAssertEqual(phone.keyboardHeight(topRow: 50, rowSpacing: 11, landscape: false, handwriting: false, letterKeys: true,
-                                        phoneNumberRow: true), 364)
+                                        phoneNumberRow: true), 324)
     XCTAssertEqual(KeyboardHeightPercent.portraitKeyBlockHeight(tablet: false, numberRow: false, rowSpacing: 7, phoneNumberRow: true),
-                   5 * 52 + 4 * 7)
+                   5 * 44 + 4 * 7)
   }
 
   // MARK: - 键盘
 
-  /// 中文 26 键的每种样式：真键盘底行显示的键、顺序和宽度都照表；隐藏中/英时它的份额给空格。英文 26 键不受影响。
+  /// 中文 26 键的每种样式：真键盘底行显示的键、顺序和宽度都照表；隐藏中/英时它的份额给空格。英文 26 键不随样式变，与中文标准样式是同一排。
   func testTwentySixKeyStylesDrawTheTable() throws {
     select(.quanpin)
     for style in TouchTwentySixKeyStyle.allCases {
@@ -251,7 +258,7 @@ final class KeyLayoutStyleTests: XCTestCase {
       }
     }
     KeyboardLayoutPreference.hideLanguageKey = false
-    // 英文 26 键照旧：123 | 符 | . | 空格 | , | 中/英 | 回车。
+    // 英文 26 键不随样式变：123 | 符 | . | 空格 | , | 中/英 | 回车。
     XCTAssertTrue(write(TouchKeyLayoutStyle(twentySixKey: .longSpace)))
     let controller = keyboard()
     try button("bottomLanguageKey", in: controller).sendActions(for: .primaryActionTriggered)
@@ -261,7 +268,125 @@ final class KeyLayoutStyleTests: XCTestCase {
     controller.viewDidDisappear(false)
   }
 
-  /// 26 键各样式里逗号和句号的手势：标准和表情键的逗号长按出句号；逗号句号在空格两侧时逗号长按打开常用标点、句号是独立的键；长空格时逗号上滑、下滑或长按都出句号。
+  /// 手机 26 键底行（中文 26 键标准样式，以及不跟随样式的韩文、日文罗马字）与英文底行逐键同位置、同宽（320pt 与 393pt，显示和隐藏中/英键两种）：123 |（地球）| 符 | 。 | 空格 | ， | 中 | 回车，切中英文时只有键面变，没有键移动或变宽。句号键走标点入口：中文标点下写 。，英文下写 .。附上两种宽度的中文和英文渲染图。
+  func testChineseStandardBottomRowMatchesEnglishKeyForKey() throws {
+    let document = SidebarDocument()
+    try attach(document)
+    // 全拼是中文 26 键标准样式；韩文和日文罗马字是不跟随样式的非中文 26 键，画的是同一排。测试宿主没带某种语言的资源、选不上时跳过它。
+    var drawn: [ChineseInputScheme] = []
+    for scheme in [ChineseInputScheme.quanpin, .korean, .japanese] {
+      select(scheme)
+      guard InputSchemePreference.scheme == scheme else { continue }
+      drawn.append(scheme)
+      for width: CGFloat in [320, 393] {
+        for hidesLanguage in [false, true] {
+          KeyboardLayoutPreference.hideLanguageKey = hidesLanguage
+          let controller = KeyboardViewController()
+          let window = UIWindow(frame: CGRect(x: 0, y: 0, width: width, height: KeyboardViewController.defaultKeyboardHeight))
+          window.overrideUserInterfaceStyle = .light
+          window.rootViewController = controller
+          controller.loadViewIfNeeded()
+          window.frame.size.height = height(of: controller)
+          window.isHidden = false
+          defer { window.isHidden = true }
+          controller.viewWillAppear(false)
+          controller.overrideUserInterfaceStyle = .light
+          window.layoutIfNeeded()
+          let label = "\(scheme.rawValue) \(Int(width))pt hidesLanguage=\(hidesLanguage)"
+          let row = try XCTUnwrap(try button("spaceKey", in: controller).superview as? UIStackView, label)
+          func keys() -> [(id: String, frame: CGRect)] {
+            row.arrangedSubviews.filter { !$0.isHidden && $0.bounds.width > 0.5 }.map { ($0.accessibilityIdentifier ?? "", $0.frame) }
+          }
+          func render(_ name: String) {
+            guard !hidesLanguage else { return }
+            let image = UIGraphicsImageRenderer(bounds: controller.view.bounds).image { context in
+              SystemKeyboardTokens.background.resolvedColor(with: UITraitCollection(userInterfaceStyle: .light)).setFill()
+              context.fill(controller.view.bounds)
+              controller.view.layer.render(in: context.cgContext)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = scheme == .quanpin ? "\(name)-\(Int(width))" : "\(scheme.rawValue)-\(name)-\(Int(width))"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+          }
+          let chinese = keys()
+          let chineseFaces = try ["bottomPeriodKey", "quickPunctuationKey"].map { try button($0, in: controller).configuration?.title }
+          render("zh")
+          document.text = ""
+          if chinese.contains(where: { $0.id == "bottomPeriodKey" }) {
+            try button("bottomPeriodKey", in: controller).sendActions(for: .primaryActionTriggered)
+          }
+          // 句号键走标点入口，出什么字符由现有标点规则定：写出来的就是键面上的那个。
+          XCTAssertEqual(document.text, chineseFaces[0], label)
+          // 隐藏着的中/英键照样能发动作，用它切到英文。
+          try button("bottomLanguageKey", in: controller).sendActions(for: .primaryActionTriggered)
+          window.layoutIfNeeded()
+          let english = keys()
+          render("en")
+          try button("bottomPeriodKey", in: controller).sendActions(for: .primaryActionTriggered)
+          XCTAssertEqual(document.text, (chineseFaces[0] ?? "") + ".", label)
+          let globe = controller.needsInputModeSwitchKey ? ["inputModeSwitchButton"] : []
+          XCTAssertEqual(chinese.map(\.id), ["layoutToggleButton"] + globe + ["symbolPanelKey", "bottomPeriodKey", "spaceKey", "quickPunctuationKey"]
+            + (hidesLanguage ? [] : ["bottomLanguageKey"]) + ["returnKey"], label)
+          XCTAssertEqual(chinese.map(\.id), english.map(\.id), label)
+          for (drawn, expected) in zip(chinese, english) {
+            XCTAssertEqual(drawn.frame.minX, expected.frame.minX, accuracy: 0.01, "\(label) \(drawn.id)")
+            XCTAssertEqual(drawn.frame.width, expected.frame.width, accuracy: 0.01, "\(label) \(drawn.id)")
+          }
+          // 中文标点开着：句号键画 。、逗号键画 ，（日文的逗号画 、，韩文写 ASCII 标点）；切到英文后是 . 和 ,。
+          XCTAssertEqual(chineseFaces, scheme == .korean ? [".", ","] : scheme == .japanese ? ["。", "、"] : ["。", "，"], label)
+          XCTAssertEqual(try button("bottomPeriodKey", in: controller).configuration?.title, ".", label)
+          XCTAssertEqual(try button("quickPunctuationKey", in: controller).configuration?.title, ",", label)
+          try assertBottomRow(controller, matches: TouchBottomRowLayout.twentySixKey(
+            .standard, globe: controller.needsInputModeSwitchKey, language: !hidesLanguage), label)
+          controller.viewDidDisappear(false)
+        }
+      }
+    }
+    XCTAssertTrue(drawn.contains(.quanpin))
+    XCTAssertTrue(drawn.contains { $0 != .quanpin }, "at least one non-Chinese 26-key face is drawn: \(drawn.map(\.rawValue))")
+  }
+
+  /// 中文 26 键标准样式进入本地模式（拆字）后底行不跳：每个键仍在原位、同宽，句号键还在空格左边，退出后也一样。本地模式不跟随样式选择：选了别的样式时它画的也是这一排。
+  func testLocalModeKeepsTheStandardBottomRow() throws {
+    select(.quanpin)
+    func frames(_ controller: KeyboardViewController) throws -> [(id: String, frame: CGRect)] {
+      let row = try XCTUnwrap(try button("spaceKey", in: controller).superview as? UIStackView)
+      return row.arrangedSubviews.filter { !$0.isHidden && $0.bounds.width > 0.5 }.map { ($0.accessibilityIdentifier ?? "", $0.frame) }
+    }
+    var controller = keyboard()
+    let idle = try frames(controller)
+    XCTAssertTrue(idle.contains { $0.id == "bottomPeriodKey" })
+    controller.openLocalInputMode("C")
+    try layoutAtRequestedHeight(controller)
+    XCTAssertFalse(try button("exitLocalModeButton", in: controller).isHidden, "the keyboard is in a local mode")
+    let local = try frames(controller)
+    XCTAssertEqual(local.map(\.id), idle.map(\.id))
+    for (key, expected) in zip(local, idle) {
+      XCTAssertEqual(key.frame.minX, expected.frame.minX, accuracy: 0.01, key.id)
+      XCTAssertEqual(key.frame.width, expected.frame.width, accuracy: 0.01, key.id)
+    }
+    attach(controller, "本地模式 拆字")
+    try button("exitLocalModeButton", in: controller).sendActions(for: .primaryActionTriggered)
+    try layoutAtRequestedHeight(controller)
+    let exited = try frames(controller)
+    XCTAssertEqual(exited.map(\.id), idle.map(\.id))
+    for (key, expected) in zip(exited, idle) {
+      XCTAssertEqual(key.frame.minX, expected.frame.minX, accuracy: 0.01, key.id)
+      XCTAssertEqual(key.frame.width, expected.frame.width, accuracy: 0.01, key.id)
+    }
+    controller.viewDidDisappear(false)
+
+    XCTAssertTrue(write(TouchKeyLayoutStyle(twentySixKey: .longSpace)))
+    controller = keyboard()
+    controller.openLocalInputMode("C")
+    try layoutAtRequestedHeight(controller)
+    XCTAssertEqual(visibleBottomRow(controller).map(\.slot),
+                   TouchBottomRowLayout.twentySixKey(.standard, globe: controller.needsInputModeSwitchKey).map(\.slot))
+    controller.viewDidDisappear(false)
+  }
+
+  /// 26 键各样式里逗号和句号的手势：标准和表情键的逗号长按出句号，标准样式空格左边另有独立的句号键；逗号句号在空格两侧时逗号长按打开常用标点、句号是独立的键；长空格时逗号上滑、下滑或长按都出句号。
   func testTwentySixKeyCommaGesturesFollowTheStyle() throws {
     select(.quanpin)
     for style in TouchTwentySixKeyStyle.allCases {
@@ -282,6 +407,7 @@ final class KeyLayoutStyleTests: XCTestCase {
         XCTAssertEqual(comma.cornerHint, "。", style.rawValue)
         XCTAssertFalse(comma.swipesCornerHint, style.rawValue)
         XCTAssertNil(comma.menu, style.rawValue)
+        XCTAssertEqual(try button("bottomPeriodKey", in: controller).isHidden, style == .emoji, style.rawValue)
       }
       controller.viewDidDisappear(false)
     }
@@ -470,13 +596,12 @@ final class KeyLayoutStyleTests: XCTestCase {
         // 字母键仍是 44pt：多出的留白按五排重算。
         let letter = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityLabel == "字母 Q" })
         XCTAssertEqual(letter.bounds.height, 44, accuracy: 0.5)
-        // 省下的高度不再整块垫在顶栏和数字行之间：数字行离顶栏是顶栏间隔加 4pt，数字行和 Q 之间是加宽后的排间距。
+        // 键区上下不垫留白：数字行紧接顶栏间隔，数字行和 Q 之间是排间距。
         let strip = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "candidateStrip" })
         let digit = try button("numberRowKey1", in: controller)
         func frame(_ view: UIView) -> CGRect { view.convert(view.bounds, to: controller.view) }
         XCTAssertEqual(frame(digit).minY - frame(strip).maxY,
-                       KeyboardFormFactor.phone.topRowGap
-                         + KeyboardFormFactor.phoneLetterVerticalPadding(rows: 5), accuracy: 0.5)
+                       KeyboardFormFactor.phone.topRowGap, accuracy: 0.5)
         XCTAssertEqual(frame(letter).minY - frame(digit).maxY,
                        CGFloat(KeyboardLayoutPreference.rowSpacing), accuracy: 0.5)
         attach(controller, "26 键 数字行")
@@ -577,14 +702,16 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertFalse((preedit ?? "").isEmpty, "typing ni opens a composition")
     XCTAssertTrue(write(TouchKeyLayoutStyle(twentySixKey: .commaPeriod, numberRow: true)))
     controller.viewWillAppear(false)
-    let period = try button("bottomPeriodKey", in: controller)
+    // 标准样式的句号在空格左边，「逗号句号」把它换到空格右边：等底行换成新样式的次序。
+    let restyled = TouchBottomRowLayout.twentySixKey(.commaPeriod, globe: controller.needsInputModeSwitchKey).map(\.slot)
     let deadline = Date().addingTimeInterval(15)
-    while !shown(period) && Date() < deadline {
-      // 让出主线程，后台读回的文档在主队列上应用。
+    while visibleBottomRow(controller).map(\.slot) != restyled && Date() < deadline {
+      // 让出主线程，后台读回的文档在主队列上应用；新显示的键排过版才有宽度。
       try await Task.sleep(for: .milliseconds(50))
+      controller.view.layoutIfNeeded()
     }
     try layoutAtRequestedHeight(controller)
-    XCTAssertTrue(shown(period), "the new style is drawn without reopening the keyboard")
+    XCTAssertEqual(visibleBottomRow(controller).map(\.slot), restyled, "the new style is drawn without reopening the keyboard")
     let numberRow = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "numberRow" })
     XCTAssertTrue(shown(numberRow))
     try assertLetterKeysAre44(controller, "number row switched on live")
@@ -913,7 +1040,7 @@ final class KeyLayoutStyleTests: XCTestCase {
       XCTAssertTrue(TouchKeyLayoutKind.twentySixKey.highlightedSlots(on).isSubset(of: Set(slots)), label)
     }
     XCTAssertEqual(TouchKeyLayoutKind.twentySixKey.bottomRow(TouchKeyLayoutStyle(symbolFirst: true)).map(\.slot),
-                   [.symbols, .layer, .space, .comma, .language, .returnKey])
+                   [.symbols, .layer, .period, .space, .comma, .language, .returnKey])
     let swapped = TouchKeyLayoutStyle(fourteenKey: .emoji, nineKey: .commaPeriod, symbolFirst: true)
     let plain = TouchKeyLayoutStyle(fourteenKey: .emoji, nineKey: .commaPeriod)
     for kind in [TouchKeyLayoutKind.letterGrid, .nineKey] {
@@ -943,7 +1070,7 @@ final class KeyLayoutStyleTests: XCTestCase {
       KeyboardPreviewLetterLayer(nineKey: nineKey, letterGrid: letterGrid, style: style, language: true).bottomRow.map(\.slot)
     }
     let twentySix: [TouchTwentySixKeyStyle: [Slot]] = [
-      .standard: [.layer, .symbols, .space, .comma, .language, .returnKey],
+      .standard: [.layer, .symbols, .period, .space, .comma, .language, .returnKey],
       .commaPeriod: [.layer, .symbols, .comma, .space, .period, .language, .returnKey],
       .longSpace: [.layer, .comma, .space, .language, .returnKey],
       .emoji: [.layer, .emoji, .space, .comma, .language, .returnKey],
@@ -1010,7 +1137,7 @@ final class KeyLayoutStyleTests: XCTestCase {
       XCTAssertEqual(on.bottomRow, TouchBottomRowLayout.symbolFirst(TouchBottomRowLayout.twentySixKey(style, globe: false)), style.rawValue)
     }
     let swapped = KeyboardPreviewLetterLayer(nineKey: false, letterGrid: false, style: TouchKeyLayoutStyle(symbolFirst: true), language: true)
-    XCTAssertEqual(swapped.bottomRow.map(\.slot), [.symbols, .layer, .space, .comma, .language, .returnKey])
+    XCTAssertEqual(swapped.bottomRow.map(\.slot), [.symbols, .layer, .period, .space, .comma, .language, .returnKey])
     let longSpace = KeyboardPreviewLetterLayer(nineKey: false, letterGrid: false,
                                                style: TouchKeyLayoutStyle(twentySixKey: .longSpace, symbolFirst: true), language: true)
     XCTAssertEqual(longSpace.bottomRow.map(\.slot), [.layer, .comma, .space, .language, .returnKey])
@@ -1057,7 +1184,7 @@ final class KeyLayoutStyleTests: XCTestCase {
     }
     let left = TouchKeyLayoutStyle(languageKeySide: .left)
     XCTAssertEqual(KeyboardPreviewLetterLayer(nineKey: false, letterGrid: false, style: left, language: true).bottomRow.map(\.slot),
-                   [.layer, .symbols, .language, .space, .comma, .returnKey])
+                   [.layer, .symbols, .language, .period, .space, .comma, .returnKey])
     let zero = KeyboardPreviewLetterLayer(nineKey: true, letterGrid: false, style: left, language: true, nineKeyZero: true)
     XCTAssertEqual(zero.bottomRow.map(\.slot), [.symbols, .layer, .language, .space, .zero, .returnKey])
     let custom = TouchKeyLayoutStyle(nineKeySidebar: ["@", "#", "~"], languageKeySide: .left)
@@ -1131,7 +1258,7 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertFalse(KeyboardPreviewFace(in: eighteen).nineKey)
   }
 
-  /// 26 键样式只作用于中文方案：日文罗马字、韩文、越南文和藏文的 26 键保留标准底行，长空格也不把 符 挪到工具栏。测试宿主没带某种语言的资源、选不上时跳过它。
+  /// 26 键样式只作用于中文方案：日文罗马字、韩文、越南文和藏文的 26 键不跟随样式选择，固定画标准底行（123 | 符 | 。 | 空格 | ， | 中 | 回车），长空格也不把 符 挪到工具栏。测试宿主没带某种语言的资源、选不上时跳过它。
   func testTwentySixKeyStylesApplyToChineseSchemesOnly() throws {
     XCTAssertTrue(write(TouchKeyLayoutStyle(twentySixKey: .longSpace)))
     for scheme in [ChineseInputScheme.japanese, .korean, .vietnamese, .tibetan] {
@@ -1548,8 +1675,13 @@ final class KeyLayoutStyleTests: XCTestCase {
     try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
     try layoutAtRequestedHeight(controller)
     XCTAssertTrue(shown(try button("numberPadSymbolPanelKey", in: controller)))
+    // 左列五项等高排满：+ - * / 和 符 一屏都看得到。
+    let sidebarHeight = try view("nineKeySidebar", in: controller).bounds.height
     XCTAssertEqual(try button("numberPadSymbolPanelKey", in: controller).bounds.height,
-                   try button("nineKeyDelete", in: controller).bounds.height, accuracy: 0.5)
+                   sidebarHeight * KeyboardViewController.numberPadSidebarItemShare, accuracy: 0.5)
+    let operators = try view("numberPadOperatorScroll", in: controller)
+    XCTAssertGreaterThanOrEqual(operators.bounds.height + 0.5,
+                                4 * sidebarHeight * KeyboardViewController.numberPadSidebarItemShare, "four operators fit")
     XCTAssertFalse(shown(try button("symbolPanelKey", in: controller)))
     controller.viewDidDisappear(false)
     // 全拼借用的数字九宫格。
@@ -1616,7 +1748,8 @@ final class KeyLayoutStyleTests: XCTestCase {
     XCTAssertEqual(TypingKeyHeatmap.letterRows(for: TouchKeyLayoutStyle()), TypingKeyHeatmap.keyboardRows)
     XCTAssertEqual(TypingKeyHeatmap.nineKeyBottomCells(for: .standard), TypingKeyHeatmap.nineKeyBottomRow)
     let counts = TypingKeyHeatmap(counts: ["Period": 4, TypingKeyID.symbol: 3, TypingKeyID.emoji: 2, "Digit1": 1])
-    XCTAssertEqual(counts.others(nineKey: false).map(\.id), ["Period", TypingKeyID.emoji, "Digit1"])
+    // 标准样式的底行画着句号键，「其他键」里不再列 Period。
+    XCTAssertEqual(counts.others(nineKey: false).map(\.id), [TypingKeyID.emoji, "Digit1"])
     XCTAssertEqual(counts.others(nineKey: false, style: TouchKeyLayoutStyle(twentySixKey: .commaPeriod)).map(\.id),
                    [TypingKeyID.emoji, "Digit1"])
     XCTAssertEqual(counts.others(nineKey: false, style: TouchKeyLayoutStyle(twentySixKey: .longSpace)).map(\.id),
@@ -2013,8 +2146,8 @@ final class KeyLayoutStyleTests: XCTestCase {
       func titles() -> [String?] { stack.arrangedSubviews.map { ($0 as? UIButton)?.configuration?.title } }
       XCTAssertEqual(titles(), ["=", "%", "(", ")", "（）", "#+="], label)
       XCTAssertEqual(stack.arrangedSubviews.last?.accessibilityIdentifier, "numberPadMoreSymbols", label)
-      let delete = try button("nineKeyDelete", in: controller)
-      for key in stack.arrangedSubviews { XCTAssertEqual(key.bounds.height, delete.bounds.height, accuracy: 0.5, label) }
+      let itemHeight = try view("nineKeySidebar", in: controller).bounds.height * KeyboardViewController.numberPadSidebarItemShare
+      for key in stack.arrangedSubviews { XCTAssertEqual(key.bounds.height, itemHeight, accuracy: 0.5, label) }
       XCTAssertEqual(try button("numberPadSidebarSymbol0", in: controller).accessibilityLabel, "符号 =", label)
       XCTAssertTrue(shown(try button("numberPadSidebarSymbol0", in: controller)), label)
       try await restyle(controller, TouchKeyLayoutStyle(), label) { titles().first == "+" }
@@ -2038,7 +2171,8 @@ final class KeyLayoutStyleTests: XCTestCase {
     }
     try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
     try layoutAtRequestedHeight(controller)
-    for id in ["nineKey1", "nineKeyMiddleKey", "nineKey5", "nineKeyZero"] {
+    // 小数点在底行的 中/英 键上（数字九宫格上它是句点键，右列中间键改输入 =）。
+    for id in ["nineKey1", "bottomLanguageKey", "nineKey5", "nineKeyZero"] {
       try button(id, in: controller).sendActions(for: .primaryActionTriggered)
     }
     try XCTUnwrap(descendants(controller.view).first { $0.accessibilityLabel == "运算符 +" && shown($0) } as? UIButton)
@@ -2049,6 +2183,8 @@ final class KeyLayoutStyleTests: XCTestCase {
     closing.sendActions(for: .primaryActionTriggered)
     XCTAssertTrue(document.text.hasPrefix("1.50+!"), document.text)
     XCTAssertFalse(document.text.contains("！"), document.text)
+    // 中/英 键在数字九宫格上是句点键，先回字母层再切回中文。
+    try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
     try button("bottomLanguageKey", in: controller).sendActions(for: .primaryActionTriggered)
     controller.viewDidDisappear(false)
 
@@ -2159,23 +2295,23 @@ final class KeyLayoutStyleTests: XCTestCase {
       return controller
     }
 
-    // 英文：运算符之后接上 8 个半角符号，#+= 仍在最后；每一项与右列的 ⌫ 同高。
+    // 英文：运算符之后接上 8 个半角符号，#+= 仍在最后；每一项占左列高度的 `numberPadSidebarItemShare`。
     var controller = try openNumberPad(english: true)
     XCTAssertEqual(try titles(controller), ["+", "-", "*", "/"] + extras + ["#+="])
-    let delete = try button("nineKeyDelete", in: controller)
+    let itemHeight = try view("nineKeySidebar", in: controller).bounds.height * KeyboardViewController.numberPadSidebarItemShare
     for symbol in extras {
       let key = try XCTUnwrap(descendants(controller.view).first { $0.accessibilityLabel == "符号 \(symbol)" } as? UIButton, symbol)
-      XCTAssertEqual(key.bounds.height, delete.bounds.height, accuracy: 0.5, symbol)
+      XCTAssertEqual(key.bounds.height, itemHeight, accuracy: 0.5, symbol)
       key.sendActions(for: .primaryActionTriggered)
     }
     XCTAssertEqual(document.text, extras.joined(), "typed as drawn, half-width")
     XCTAssertEqual(document.caretMoves, [], "the parentheses are typed one by one, the caret stays at the end")
-    // 切回中文，同一块数字九宫格的左列当场换回四个运算符。
+    // 切回中文：数字九宫格上 中/英 键是句点键，先回字母层切语言，再打开数字九宫格，左列换回四个运算符。
+    try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
     try button("bottomLanguageKey", in: controller).sendActions(for: .primaryActionTriggered)
-    if !shown(try button("nineKey1", in: controller)) {
-      try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
-    }
+    try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
     try layoutAtRequestedHeight(controller)
+    XCTAssertTrue(shown(try button("nineKey1", in: controller)))
     XCTAssertEqual(try titles(controller), ["+", "-", "*", "/", "#+="], "Chinese adds nothing")
     controller.viewDidDisappear(false)
 
@@ -2360,17 +2496,18 @@ final class KeyLayoutStyleTests: XCTestCase {
     let move: ([TouchBottomRowLayout.Key]) -> [TouchBottomRowLayout.Key] = TouchBottomRowLayout.languageBeforeSpace
     func slots(_ keys: [TouchBottomRowLayout.Key]) -> [Slot] { move(keys).map(\.slot) }
     // 中文 26 键四种样式，互换前后。
-    XCTAssertEqual(slots(TouchBottomRowLayout.twentySixKey(.standard, globe: false)), [.layer, .symbols, .language, .space, .comma, .returnKey])
+    XCTAssertEqual(slots(TouchBottomRowLayout.twentySixKey(.standard, globe: false)),
+                   [.layer, .symbols, .language, .period, .space, .comma, .returnKey])
     XCTAssertEqual(slots(TouchBottomRowLayout.twentySixKey(.commaPeriod, globe: false)),
                    [.layer, .symbols, .language, .comma, .space, .period, .returnKey])
     XCTAssertEqual(slots(TouchBottomRowLayout.twentySixKey(.longSpace, globe: false)), [.layer, .language, .comma, .space, .returnKey])
     XCTAssertEqual(slots(TouchBottomRowLayout.twentySixKey(.emoji, globe: false)), [.layer, .emoji, .language, .space, .comma, .returnKey])
     XCTAssertEqual(slots(TouchBottomRowLayout.symbolFirst(TouchBottomRowLayout.twentySixKey(.standard, globe: false))),
-                   [.symbols, .layer, .language, .space, .comma, .returnKey])
+                   [.symbols, .layer, .language, .period, .space, .comma, .returnKey])
     XCTAssertEqual(slots(TouchBottomRowLayout.symbolFirst(TouchBottomRowLayout.twentySixKey(.commaPeriod, globe: true))),
                    [.symbols, .layer, .globe, .language, .comma, .space, .period, .returnKey])
     XCTAssertEqual(slots(TouchBottomRowLayout.twentySixKey(.standard, globe: true)),
-                   [.layer, .globe, .symbols, .language, .space, .comma, .returnKey])
+                   [.layer, .globe, .symbols, .language, .period, .space, .comma, .returnKey])
     // 14 / 18 键。
     XCTAssertEqual(slots(TouchBottomRowLayout.letterGrid(.standard, globe: false)), [.layer, .language, .comma, .space, .period, .returnKey])
     XCTAssertEqual(slots(TouchBottomRowLayout.letterGrid(.longSpace, globe: false)), [.layer, .language, .comma, .space, .returnKey])
@@ -2463,7 +2600,7 @@ final class KeyLayoutStyleTests: XCTestCase {
   func testHeatmapFollowsTheLanguageKeySide() {
     let left = TouchKeyLayoutStyle(languageKeySide: .left)
     XCTAssertEqual(TypingKeyHeatmap.letterRows(for: left).last?.map(\.id),
-                   [TypingKeyID.layer, TypingKeyID.symbol, TypingKeyID.language, TypingKeyID.space, TypingKeyID.quickPunctuation, TypingKeyID.enter])
+                   [TypingKeyID.layer, TypingKeyID.symbol, TypingKeyID.language, "Period", TypingKeyID.space, TypingKeyID.quickPunctuation, TypingKeyID.enter])
     XCTAssertEqual(Set(TypingKeyHeatmap.letterRows(for: left).last!.map(\.width)),
                    Set(TypingKeyHeatmap.letterRows(for: TouchKeyLayoutStyle()).last!.map(\.width)))
     XCTAssertEqual(TypingKeyHeatmap.nineKeyBottomCells(for: .standard, languageLeft: true).map(\.id),

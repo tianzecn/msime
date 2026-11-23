@@ -492,6 +492,10 @@ JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_nineKeyShuangpi
     return bounded_request(env, request, kSmallJsonRequestLimit,
         msime_client_nine_key_shuangpin_layout);
 }
+JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_shuangpinCustomLayoutRaw(JNIEnv *env, jclass, jbyteArray request) {
+    return bounded_request(env, request, kSmallJsonRequestLimit,
+        msime_client_shuangpin_custom_layout);
+}
 JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_savePreferencesRaw(JNIEnv *env, jclass, jbyteArray directory, jlong expected_revision, jbyteArray snapshot) {
     if (!directory || !snapshot || expected_revision < 0) {
         return response(env, msime_client_save_preferences(nullptr, 0, 0, nullptr, 0));
@@ -544,6 +548,9 @@ JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_updatePreferenc
 }
 JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_createRaw(JNIEnv *env, jclass, jbyteArray options) {
     return bounded_request(env, options, kCreateOptionsLimit, msime_client_create);
+}
+JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_prepareSessionRaw(JNIEnv *env, jclass, jbyteArray options) {
+    return bounded_request(env, options, kCreateOptionsLimit, msime_client_prepare_session);
 }
 JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_focusRaw(JNIEnv *env, jclass, jlong handle, jboolean focused) {
     return response(env, msime_client_focus(static_cast<uint64_t>(handle), focused == JNI_TRUE));
@@ -604,6 +611,19 @@ JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_simplifiedToTra
     if (!bytes) return nullptr;
     char *result = msime_client_simplified_to_traditional(
         reinterpret_cast<const uint8_t *>(bytes), static_cast<size_t>(length));
+    env->ReleaseByteArrayElements(text, bytes, JNI_ABORT);
+    return response(env, result);
+}
+JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_convertToTraditionalRaw(
+        JNIEnv *env, jclass, jbyteArray text, jint variant) {
+    if (!text || variant < 0 || variant > 2) return nullptr;
+    jsize length = env->GetArrayLength(text);
+    if (length <= 0 || length > kTraditionalConversionLimit) return nullptr;
+    jbyte *bytes = env->GetByteArrayElements(text, nullptr);
+    if (!bytes) return nullptr;
+    char *result = msime_client_convert_to_traditional(
+        reinterpret_cast<const uint8_t *>(bytes), static_cast<size_t>(length),
+        static_cast<uint32_t>(variant));
     env->ReleaseByteArrayElements(text, bytes, JNI_ABORT);
     return response(env, result);
 }
@@ -856,6 +876,9 @@ JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_aiRequestForQue
         reinterpret_cast<const uint8_t *>(bytes), static_cast<size_t>(length));
     env->ReleaseByteArrayElements(query, bytes, JNI_ABORT);
     return response(env, result);
+}
+JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_aiCandidateProtocolRaw(JNIEnv *env, jclass, jbyteArray request) {
+    return bounded_request(env, request, 8 * 1024 * 1024, msime_client_ai_candidate_protocol);
 }
 JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_aiTranslationHttpRequestRaw(JNIEnv *env, jclass, jbyteArray request) {
     return bounded_request(env, request, 65536, msime_client_ai_translation_http_request);
@@ -1276,6 +1299,9 @@ JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_customTranslati
 JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_niutransTranslationHttpRequestRaw(JNIEnv *env, jclass, jbyteArray request) {
     return bounded_request(env, request, kTranslationRequestLimit, msime_client_niutrans_translation_http_request);
 }
+JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_aliyunTranslationRaw(JNIEnv *env, jclass, jbyteArray request) {
+    return bounded_request(env, request, kTranslationResponseLimit, msime_client_aliyun_translation);
+}
 JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_tencentTranslationHttpRequestRaw(JNIEnv *env, jclass, jbyteArray request) {
     return bounded_request(env, request, kTranslationRequestLimit, msime_client_tencent_translation_http_request);
 }
@@ -1319,7 +1345,7 @@ JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_aiEndpointCheck
     return bounded_request(env, endpoint, kAiEndpointCheckLimit, msime_client_ai_endpoint_check);
 }
 // ---- 账号与云端（#8201）：会话由 Rust 持有，Java 只经 NativeClient.SessionStore 提供字节 ----
-// 注册一份会话存储，Value 是 {session_store: id}。只在主进程里注册一次：布局 0（Native SavedAccountSession，Java 现有的 v2 会话就是它），flags 为 0、不给 lock 和 unlock，因为 SharedPreferences 跨进程不满足 SHARED 的要求（头文件），:ime 进程不注册、经 AccountSessionProvider 取令牌。clientAgent 可以为 null；超过 256 字节、为空或含 NUL 时交给 Rust 以空描述符拒绝（invalid_session_store），免得 Rust 读到 NUL 就停、把截断的那一段当成合法的。
+// 注册一份会话存储，Value 是 {session_store: id}。只在主进程里注册一次：布局 0（Native SavedAccountSession，Java 现有的 v2 会话就是它），只按存储能力声明学习密钥位，不给 lock 和 unlock，因为 SharedPreferences 跨进程不满足 SHARED 的要求（头文件），:ime 进程不注册、经 AccountSessionProvider 取令牌。clientAgent 可以为 null；超过 256 字节、为空或含 NUL 时交给 Rust 以空描述符拒绝（invalid_session_store），免得 Rust 读到 NUL 就停、把截断的那一段当成合法的。
 JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_sessionStoreRegisterRaw(JNIEnv *env, jclass, jobject store, jbyteArray clientAgent) {
     if (!store) return response(env, msime_client_session_store_register(nullptr));
     std::string agent;
@@ -1333,12 +1359,14 @@ JNIEXPORT jbyteArray JNICALL Java_app_msime_android_NativeClient_sessionStoreReg
         if (env->ExceptionCheck()) return nullptr;
         if (agent.find('\0') != std::string::npos) return response(env, msime_client_session_store_register(nullptr));
     }
+    const bool supports_learning = msime::android::session_store_supports_learning(env, store);
+    if (env->ExceptionCheck()) return nullptr;
     void *context = msime::android::session_store_create(env, store);
     if (!context) return nullptr;
     msime_client_session_store descriptor{};
     descriptor.version = MSIME_CLIENT_SESSION_STORE_VERSION;
     descriptor.layout = 0;
-    descriptor.flags = 0;
+    descriptor.flags = supports_learning ? MSIME_CLIENT_SESSION_STORE_LEARNING_KEYSTORE : 0;
     descriptor.client_agent = clientAgent ? agent.c_str() : nullptr;
     descriptor.context = context;
     descriptor.load = msime::android::session_store_load;

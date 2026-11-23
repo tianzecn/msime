@@ -34,6 +34,7 @@ jobs:
       ui: ${{ steps.decide.outputs.ui }}
       plugins: ${{ steps.decide.outputs.plugins }}
       android_device: ${{ steps.decide.outputs.android_device }}
+      android_device_matrix: ${{ steps.decide.outputs.android_device_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,12 +48,12 @@ jobs:
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" != push && "$GITHUB_EVENT_NAME" != pull_request ]] ||
              [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "$BASE_SHA" 2>/dev/null || ! git cat-file -e "$HEAD_SHA" 2>/dev/null; then
-            printf 'android=true\nlinux=true\nharmonyos=true\nwindows=true\nweb=true\nengine=true\nengine_capi=true\nui=true\nplugins=true\nandroid_device=true\n' >> "$GITHUB_OUTPUT"
+            printf 'android=true\nlinux=true\nharmonyos=true\nwindows=true\nweb=true\nengine=true\nengine_capi=true\nui=true\nplugins=true\nandroid_device=true\nandroid_device_matrix=[{"api":28,"smoke":"--risk"},{"api":35,"smoke":"--risk"}]\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # PR 合并或关闭后合并引用被删，签出拿不到 head 提交，下面三个点的 diff 会直接报错（2026-10-02 #3118 合并 13 秒后才开跑的 iOS CI 就红在这里）。PR 已经不在了，不必构建。
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && ! git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
-            printf 'android=false\nlinux=false\nharmonyos=false\nwindows=false\nweb=false\nengine=false\nengine_capi=false\nui=false\nplugins=false\nandroid_device=false\n' >> "$GITHUB_OUTPUT"; echo "PR 的 head 提交已取不到（PR 已关闭），跳过。"; exit 0
+            printf 'android=false\nlinux=false\nharmonyos=false\nwindows=false\nweb=false\nengine=false\nengine_capi=false\nui=false\nplugins=false\nandroid_device=false\nandroid_device_matrix=[]\n' >> "$GITHUB_OUTPUT"; echo "PR 的 head 提交已取不到（PR 已关闭），跳过。"; exit 0
           fi
           # PR 要比的是它自己从分叉点起改了什么（三个点）。base.sha 是事件发生时目标分支的最新提交，PR 分支往往从更早的 develop 切出；两个点的 diff 比的是两棵树，会把分叉之后 develop 合进来的改动也算成本 PR 的，于是只改一个 workflow 的 PR 也被判成要编译全部平台（2026-10-02 #2902）。push 的 BASE_SHA 是推送前的提交，两个点正好是这次推送带来的改动。
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
@@ -60,7 +61,7 @@ jobs:
           else
             changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
           fi
-          shared=false; ui=false; plugins=false; android_device=false; engine_capi=false
+          shared=false; ui=false; plugins=false; android_device=false; android_device_api28=false; android_device_api35=false; engine_capi=false
           android=false; linux=false; harmonyos=false; windows=false; web=false
           while IFS= read -r path; do
             [[ -z "$path" ]] && continue
@@ -72,8 +73,11 @@ jobs:
             # 脚本插件合集：插件本身、它们依赖的 SDK（crates/script-sdk）与模板、运行它们的沙箱和 msime-pack、几个脚本，以及插件包逐字节复制的 Unicode 许可证和常用字集生成器读的 Unihan 锁。plugins/ 和 docs/ 不在下面任何一条里，没有这一条时只改插件的 PR 什么都不跑；那两个 resources/ 文件在下面只触发 web 或什么都不触发，改了它们包就过期了。
             # PR 上的设备验收只看键盘与设置界面的 Java、资源、清单、版本资源和设备套件本身：改了界面文字或交互却只在合并后才跑设备验收，nightly 就会在合并后才红（2026-10-27 #9924 改了皮肤卡片读屏文字，验收找不到旧文字）。共享 Rust 的改动太多，不在这里触发，仍由合并后的 push 和 nightly 兜底。
             case "$path" in
-              platforms/android/java/*|platforms/android/res/*|platforms/android/AndroidManifest.xml|platforms/android/editions/*|platforms/android/tests/device/*|.github/workflows/android-device.yml)
-                android_device=true ;;
+              platforms/android/java/*|platforms/android/tests/device/*)
+                # 设备套件与宿主 Java 共用这些类；PR 上即使只改断言，也保留宿主编译门禁。
+                android=true; android_device=true; android_device_api35=true ;;
+              platforms/android/res/*|platforms/android/AndroidManifest.xml|platforms/android/editions/*|platforms/android/gradle-app/*|platforms/android/native/*|platforms/android/assets/*|platforms/android/third_party/*|platforms/android/build-apk.sh|platforms/android/build-native.sh|platforms/android/check-host.sh|platforms/android/install-ndk.sh|platforms/android/install-sdk-packages.sh|platforms/android/verify-native.sh|platforms/android/vcpkg.json|platforms/android/triplets/*|.github/workflows/android-device.yml)
+                android_device=true; android_device_api28=true; android_device_api35=true ;;
             esac
             case "$path" in
               plugins/*|docs/script-plugin-template/*|crates/script-sdk/*|crates/script-runtime/*|crates/pack-tool/*|scripts/build-script-plugins.sh|scripts/test-script-plugins.sh|scripts/test-script-plugin-data.py|scripts/build-official-plugins.sh|resources/licenses/Unicode-License-V3.txt|resources/character-glosses.lock.json)
@@ -85,13 +89,13 @@ jobs:
                 engine_capi=true ;;
             esac
             case "$path" in
-              platforms/android/*) android=true ;;
+              platforms/android/*) android=true; android_device_api28=true; android_device_api35=true ;;
               # 精简 ONNX Runtime 的锁：Android 的 host 库（build-native.sh 开着 onnx-rerank，设备作业和发版构建）和 Linux 的 package-container.sh 都按它下载、静态链接，改了要两边重编。case 只走第一条匹配，所以两个平台写在同一条里。
               resources/onnxruntime-minimal.lock.json) android=true; linux=true ;;
               # package-container.sh 按这两份锁取精简 ONNX Runtime 链进宿主库、取两档逐键重排模型，下面的 Fedora 作业就跑它。
               platforms/linux/*|resources/rerank-model.lock.json) linux=true ;;
               platforms/harmony/*) harmonyos=true ;;
-              platforms/windows/*) windows=true ;;
+              platforms/windows/*|.github/workflows/release-windows.yml|.github/workflows/release-windows7.yml) windows=true ;;
               # Telemetry is compiled by the Linux and Windows hosts and DictionaryQuiesceLease.h by Linux and macOS; Android and HarmonyOS build neither, so this is not a shared path. ci-macos.yml covers the macOS side.
               platforms/common/*) linux=true; windows=true ;;
               # 网页引擎只给浏览器用，四个原生宿主都不链接它，所以这几条路径只触发 web-engine 作业，排在下面的共享路径之前。
@@ -107,13 +111,29 @@ jobs:
               Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.nvmrc)
                 shared=true ;;
             esac
+            # 这些共享层直接持有 Android 的沙箱文件、资源、JNI 会话或输入运行时；最低 API 的设备回归仍要在合并后的 push 上跑。
+            case "$path" in
+              crates/client-base/*|crates/client-core/*|crates/client-providers/*|crates/client-services/*|crates/input-runtime/*|crates/host-api/*|shared/contracts/*|resources/*|.github/workflows/ci-platforms.yml)
+                android=true; android_device_api28=true; android_device_api35=true ;;
+            esac
+            # 其他共享改动保留一台 API 35 设备做端到端冒烟，避免每个共享 crate 都再启动 API 28 模拟器。
+            case "$path" in
+              crates/*|shared/*|scripts/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/*|package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.nvmrc)
+                android_device_api35=true ;;
+            esac
           done <<< "$changed"
           if [[ "$shared" == true ]]; then
             android=true; linux=true; harmonyos=true; windows=true; web=true; plugins=true
           fi
           # 引擎作业跟着共享路径走（crates/、工作区清单、工具链等），只改平台目录时不跑。
-          printf 'android=%s\nlinux=%s\nharmonyos=%s\nwindows=%s\nweb=%s\nengine=%s\nengine_capi=%s\nui=%s\nplugins=%s\nandroid_device=%s\n' \
-            "$android" "$linux" "$harmonyos" "$windows" "$web" "$shared" "$engine_capi" "$ui" "$plugins" "$android_device" >> "$GITHUB_OUTPUT"
+          android_device_matrix='[]'
+          if [[ "$android_device_api28" == true ]]; then
+            android_device_matrix='[{"api":28,"smoke":"--risk"},{"api":35,"smoke":"--risk"}]'
+          elif [[ "$android_device_api35" == true ]]; then
+            android_device_matrix='[{"api":35,"smoke":"--pr"}]'
+          fi
+          printf 'android=%s\nlinux=%s\nharmonyos=%s\nwindows=%s\nweb=%s\nengine=%s\nengine_capi=%s\nui=%s\nplugins=%s\nandroid_device=%s\nandroid_device_matrix=%s\n' \
+            "$android" "$linux" "$harmonyos" "$windows" "$web" "$shared" "$engine_capi" "$ui" "$plugins" "$android_device" "$android_device_matrix" >> "$GITHUB_OUTPUT"
 
   android:
     needs: changes
@@ -182,19 +202,21 @@ jobs:
         if: ${{ needs.changes.outputs.android != 'true' }}
         run: echo 'No Android or shared-platform changes; platform gate skipped.'
   # 上面只证明编译得过；这里在 API 28 和 35 的模拟器上真正运行 client-base、client-core、client-providers、client-services 单测和 APK。0.3.0 的三个设备上才出现的问题（词库准备失败、匿名账号写不进、Android 9 启动崩溃）全过了上面那个 job。
-  # 合进 develop 后的 push 在 API 28 和 35 上跑整套，Release Android 发版前用同一个提交再跑一次（见 .agents/notes/implemented/process/2026-10-09-no-packaging-on-pull-requests.md）。
+  # 合进 develop 后的 push 按变更风险选择设备矩阵：Java 和设备套件只跑 API 35 的 --pr；Android 资源、原生库、宿主存储和输入运行时跑 API 28 与 API 35 的 --risk。完整长套件只在 nightly 和 Release Android 的默认双 API 矩阵中运行。
   android-device:
     needs: changes
-    if: ${{ needs.changes.outputs.android == 'true' && github.event_name != 'pull_request' }}
+    if: ${{ needs.changes.outputs.android_device_matrix != '[]' && github.event_name != 'pull_request' }}
     uses: ./.github/workflows/android-device.yml
+    with:
+      matrix: ${{ needs.changes.outputs.android_device_matrix }}
 
-  # PR 改了键盘、设置界面或崩溃设备套件时，API 28 先跑独立 crash-only，API 35 跑独立崩溃门禁后再跑完整输入验收，让 minSdk 的 Java/JNI 现场链路和高版本的完整交互都能在合并前看到；API 28 的完整输入和全套仍在合并后的 push 与 nightly 上跑（见 .agents/notes/implemented/process/2026-10-28-android-device-on-ui-prs.md）。这两个 PR 设备作业都不是必需检查，失败不挡合并。
+  # PR 改了键盘、设置界面或崩溃设备套件时，只在 API 35 上跑轻量 --pr 验收：启动、真实输入、键盘绘制和设置入口。API 28、十八键、剪贴板持久化、完整输入套件和崩溃专项仍在合并后的 push、nightly 与发版门禁上跑（见 .agents/notes/implemented/process/2026-10-28-android-device-on-ui-prs.md）。这个 PR 设备作业不是必需检查，失败不挡合并。
   android-device-pr:
     needs: changes
     if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.android_device == 'true' }}
     uses: ./.github/workflows/android-device.yml
     with:
-      matrix: '[{"api": 28, "smoke": "--crash-only"}, {"api": 35, "smoke": ""}]'
+      matrix: '[{"api": 35, "smoke": "--pr"}]'
 
   linux:
     needs: changes
@@ -242,7 +264,7 @@ jobs:
         if: ${{ needs.changes.outputs.linux != 'true' }}
         run: echo 'No Linux or shared-platform changes; platform gate skipped.'
 
-  # 上面的门禁只在 Debian bookworm 容器里编 Debug、跑 ctest；发版的 .rpm 在 Fedora 44 容器里以 Release 编、再跑一遍同一套 ctest（release-linux.yml 的 rpm 作业），Fedora 的 Pango、字体和编译器不同，有的测试只在那里失败：2026-10-27 的 nightly 就红在 linux-candidate-native-canvas-chrome，PR 上从来看不到。这里在 PR 上用同一个镜像、同一份 package-container.sh 编 full 版并跑 ctest，MSIME_PACKAGE_TESTS_ONLY=1 让它停在 ctest，不出包、不编桌面二进制，不违反「PR 上不打包」（.agents/notes/implemented/process/2026-10-09-no-packaging-on-pull-requests.md）。
+  # 上面的门禁只在 Debian bookworm 容器里编 Debug、跑 ctest；发版的 .rpm 在 Fedora 45 容器里以 Release 编、再跑一遍同一套 ctest（release-linux.yml 的 rpm 作业），Fedora 的 Pango、字体和编译器不同，有的测试只在那里失败：2026-10-27 的 nightly 就红在 linux-candidate-native-canvas-chrome，PR 上从来看不到。这里在 PR 上用同一个镜像、同一份 package-container.sh 编 full 版并跑 ctest，MSIME_PACKAGE_TESTS_ONLY=1 让它停在 ctest，不出包、不编桌面二进制，不违反「PR 上不打包」（.agents/notes/implemented/process/2026-10-09-no-packaging-on-pull-requests.md）。
   linux-fedora:
     needs: changes
     name: Linux native host (Fedora)
@@ -747,6 +769,14 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           & platforms/windows/tests/tools/settings_snapshot_test.ps1
+      - name: Prepare the settings screenshot desktop
+        if: ${{ needs.changes.outputs.windows == 'true' }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Stop
+          & platforms/windows/tests/tools/settings_capture_test.ps1
+          & platforms/windows/tests/tools/settings_capture_desktop_test.ps1 -OutputDirectory target/windows-settings-capture-test
       # GitHub 的 Windows 镜像导出 VCPKG_INSTALLATION_ROOT；Depot 在同样的 C:\vcpkg 中提供它，但没有这个变量。
       - name: Locate vcpkg
         if: ${{ needs.changes.outputs.windows == 'true' }}
@@ -765,6 +795,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed' }
           cargo build --locked -p msime-host-api -j 2
           if ($LASTEXITCODE -ne 0) { throw 'Settings host library build failed' }
+          # 真实系统编辑器的主线程可能只有 512 KiB 栈；运行完整默认配置的 C ABI 回归。
+          cargo test --locked -p msime-host-api --test host_options_small_stack -j 2
+          if ($LASTEXITCODE -ne 0) { throw 'Small-stack host options regression failed' }
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $msbuild = @(& $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\amd64\MSBuild.exe')
           if ($msbuild.Count -lt 1) { throw 'MSBuild not found' }
@@ -972,7 +1005,7 @@ jobs:
   windows-scripts:
     needs: changes
     name: Windows release script tests
-    # 发版脚本是在 Windows 上跑的 PowerShell，上面的交叉构建容器里没有 pwsh，所以它们的探测测试放在 Windows runner 上。脚本测试本身不编译；末尾的状态目录和候选取色两步是这里仅有的原生构建，共用一棵 pipe-only 构建树，只编几个只依赖头文件的测试目标。
+    # 发版脚本是在 Windows 上跑的 PowerShell，上面的交叉构建容器里没有 pwsh，所以它们的探测测试放在 Windows runner 上。运行库检测用 Inno 6/7 编译并运行合成安装器；状态目录和候选取色测试共用一棵 pipe-only 构建树，只编几个只依赖头文件的测试目标。
     runs-on: depot-windows-2025-8
     timeout-minutes: 15
     steps:
@@ -988,23 +1021,32 @@ jobs:
             & pwsh -NoProfile -File "platforms/windows/tests/tools/$test.ps1"
             if ($LASTEXITCODE -ne 0) { throw "$test failed with exit code $LASTEXITCODE" }
           }
+      - name: Verify native installer runtime checks with Inno 6 and 7
+        if: ${{ needs.changes.outputs.windows == 'true' }}
+        shell: pwsh
+        run: ./platforms/windows/installer/tests/vc-runtime-native.ps1 -InstallCompilers
+      - name: Check Windows desktop resource workflow
+        if: ${{ needs.changes.outputs.windows == 'true' }}
+        shell: pwsh
+        run: python scripts/test-windows-desktop-resources.py
       - name: Verify Server manifest modes and unsigned launch
         if: ${{ needs.changes.outputs.windows == 'true' }}
         shell: pwsh
         run: ./platforms/windows/tests/server-manifest/verify.ps1
-      # The installer script itself cannot be compiled here, so these read msime_setup.iss for its lifecycle contracts. watchdog-task also registers the logon task's exact /TR text with Task Scheduler under a throwaway name and reads back what schtasks stored; the hosted runner is elevated, which that round trip needs.
+      # 完整安装器需要发布载荷；这里的生命周期检查仍读取 msime_setup.iss，运行库判断另由上面的原生探针验收。watchdog-task 用临时任务名注册精确的 /TR 文本，再读回任务计划程序实际保存的内容；此往返依赖 runner 已提权。
       # repo-root 之前不在这张单子上，也不在别的流水线里，所以它从来没跑过：它只解析 Prepare-PackageFiles.ps1 的参数声明，不碰磁盘，和同列的其他几个一样不需要装过的包，漏掉是疏忽而不是前置条件不足。
       - name: Run installer script tests
         if: ${{ needs.changes.outputs.windows == 'true' }}
         shell: pwsh
         run: |
-          foreach ($test in 'lifecycle', 'watchdog-task', 'tauri-layout', 'tsf-registration', 'signpath-payload', 'installer_entry', 'package-files', 'repo-root') {
+          foreach ($test in 'lifecycle', 'watchdog-task', 'tauri-layout', 'tsf-registration', 'signpath-payload', 'sign-exe-ssign', 'ci-simplysign', 'installer_entry', 'package-files', 'repo-root') {
             Write-Host "== $test"
             & pwsh -NoProfile -File "platforms/windows/installer/tests/$test.ps1"
             if ($LASTEXITCODE -ne 0) { throw "$test failed with exit code $LASTEXITCODE" }
           }
       # 状态根和安装登记的注册表读取（common/StateDirectory.h、common/RegistryString.h）只能在真的 Windows 上跑：Windows GNU 交叉编译作业编这个测试但不运行，windows-settings 的 ctest 用的是 Win7 设置、面板和兼容 API 各自的构建树，所以这里单独编 windows-state-directory，x64 和 Win32 各跑一次。Win32 进程在这台 x64 runner 上走 WOW64，覆盖 32 位进程用 KEY_WOW64_64KEY 读 64 位视图，以及多余终止符、缺值、缺键和非字符串值。Win7 上 RRF_SUBKEY_WOW6464KEY 读不到、显式打开视图读得到的差别在现代 Windows 上不出现，这里测不出，只能在 Win7 x64 实机上验收。Server、watchdog 和准备程序共用的崩溃记录器（common/CrashRecorder.cpp）同样只依赖 Windows SDK，windows-crash-recorder 在同一构建树里以 MSVC /W4 /WX 编译，x64 和 Win32 各让子进程真实崩溃一次，核对落盘记录、解除武装后不写和 terminate 摘要优先。pipe-only 配置不链接 Rust 库，但根 CMakeLists 无条件找 nlohmann_json，所以只从 runner 自带的 vcpkg 装这一个头文件库，不按清单装 curl 等全部依赖。
-      - name: Test the state directory, registry view and crash recorder as x64 and x86
+      # 连续复制用例使用专用 runner 的系统剪贴板，交叉编译和宿主源码测试不能代替真实消息派发。
+      - name: Test the state directory, registry view, clipboard, cloud clipboard and crash recorder as x64 and x86
         if: ${{ needs.changes.outputs.windows == 'true' }}
         shell: pwsh
         run: |
@@ -1021,9 +1063,9 @@ jobs:
             $output = "target/windows-state-directory/$($arch.Platform)"
             cmake -S platforms/windows -B $output -A $arch.Platform -DMSIME_WINDOWS_PIPE_ONLY=ON "-DCMAKE_TOOLCHAIN_FILE=$toolchain" -DVCPKG_MANIFEST_MODE=OFF "-DVCPKG_INSTALLED_DIR=$installed" "-DVCPKG_TARGET_TRIPLET=$($arch.Triplet)"
             if ($LASTEXITCODE -ne 0) { throw "State directory configuration failed for $($arch.Platform)" }
-            cmake --build $output --config Release --target windows-state-directory windows-crash-recorder --parallel 2
+            cmake --build $output --config Release --target windows-state-directory windows-crash-recorder windows-clipboard-monitor windows-cloud-clipboard-write --parallel 2
             if ($LASTEXITCODE -ne 0) { throw "State directory build failed for $($arch.Platform)" }
-            ctest --test-dir $output -C Release -R '^(windows-state-directory|windows-crash-recorder)$' --output-on-failure --no-tests=error
+            ctest --test-dir $output -C Release -R '^(windows-state-directory|windows-crash-recorder|windows-clipboard-monitor|windows-cloud-clipboard-write)$' --output-on-failure --no-tests=error
             if ($LASTEXITCODE -ne 0) { throw "State directory tests failed for $($arch.Platform)" }
           }
       # 候选窗的取色（CandidatePalette.h、CandidateSkin.h：默认选中行的对比度、选中行释义色、皮肤槽位）只用头文件和 nlohmann_json，在 Windows GNU 交叉编译作业里只编译不运行。这里复用上一步 x64 的 pipe-only 构建树，用 MSVC 编译并运行 windows-candidate-palette 和 windows-candidate-skin，不另装依赖。

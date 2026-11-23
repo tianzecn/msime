@@ -1,3 +1,4 @@
+import app.msime.android.FourteenKeyLetterWidths;
 import app.msime.android.KeyboardActionRow;
 import app.msime.android.KeyboardActionRow.DesignSlot;
 import app.msime.android.KeyboardLayout;
@@ -33,6 +34,7 @@ public final class KeyboardPreviewLayoutSmoke {
         nineActionColumn();
         nineKeySidebar();
         languageLeft();
+        letterWidths();
         caption();
         System.out.println("keyboard preview layout: passed");
     }
@@ -55,15 +57,15 @@ public final class KeyboardPreviewLayoutSmoke {
         check(faces(eighteen.rows().get(0)).equals(List.of("Q", "WE", "RT", "Y", "U", "IO", "P")), "18-key first row has no sidebar");
         Preview fourteen = KeyLayoutStylesPolicy.preview(ALL, KeyboardScheme.QUANPIN_FOURTEEN_KEY, SIX, SIX,
             TouchKeyStyle.Styles.DEFAULT, false, false, false, List.of());
-        check(!fourteen.eighteen() && faces(fourteen.rows().get(0)).equals(List.of("，", "QW", "ER", "TY", "UI", "OP")),
-            "14-key first row");
+        check(!fourteen.eighteen() && faces(fourteen.rows().get(0)).equals(List.of("QW", "ER", "TY", "UI", "OP")),
+            "14-key first row has no sidebar either");
     }
 
     private static void standard() {
         List<List<Key>> rows = Preview.STANDARD.rows();
         check(rows.equals(KeyLayoutStylesPolicy.keyboard(Kind.TWENTY_SIX, Row.STANDARD, false, false)),
             "without preferences the preview is the standard 26-key keyboard");
-        check(faces(last(rows)).equals(List.of("123", "符", "空格", "，", "中", "↵")), "standard 26-key bottom row");
+        check(faces(last(rows)).equals(List.of("123", "符", "。", "空格", "，", "中", "↵")), "standard 26-key bottom row");
         check(!faces(last(rows)).equals(List.of("123", "，", "空格", "。", "中", "↵")), "the old hard-coded bottom row is gone");
         check(faces(rows.get(1)).size() == 9 && faces(rows.get(1)).get(0).equals("A"), "second letter row, Chinese-mode faces");
     }
@@ -105,16 +107,16 @@ public final class KeyboardPreviewLayoutSmoke {
         check(numbers.with(Kind.FOURTEEN).rows().size() == 5, "14/18 keys draw the number row");
         check(numbers.with(Kind.NINE).rows().size() == 4, "9 keys never draw the number row");
         Preview symbolFirst = new Preview(Kind.TWENTY_SIX, TouchKeyStyle.Styles.DEFAULT, false, false, true, false);
-        check(faces(last(symbolFirst.rows())).equals(List.of("符", "123", "空格", "，", "中", "↵")), "符 goes before 123");
+        check(faces(last(symbolFirst.rows())).equals(List.of("符", "123", "。", "空格", "，", "中", "↵")), "符 goes before 123");
         check(faces(last(symbolFirst.with(Kind.NINE).rows())).equals(faces(last(Preview.STANDARD.with(Kind.NINE).rows()))),
             "the 26-key swap leaves 9 keys alone");
     }
 
     private static void swapLanguageNumber() {
         Preview swapped = new Preview(Kind.TWENTY_SIX, TouchKeyStyle.Styles.DEFAULT, false, false, false, true);
-        check(faces(last(swapped.rows())).equals(List.of("中", "符", "空格", "，", "123", "↵")), "26 keys swap 123 and 中");
+        check(faces(last(swapped.rows())).equals(List.of("中", "符", "。", "空格", "，", "123", "↵")), "26 keys swap 123 and 中");
         check(faces(last(new Preview(Kind.TWENTY_SIX, TouchKeyStyle.Styles.DEFAULT, false, false, true, true).rows()))
-            .equals(List.of("符", "中", "空格", "，", "123", "↵")), "符 moves first, then 123 and 中 swap");
+            .equals(List.of("符", "中", "。", "空格", "，", "123", "↵")), "符 moves first, then 123 and 中 swap");
         check(faces(last(swapped.with(Kind.NINE).rows())).equals(List.of("符", "中", "空格", "123", "↵")), "9 keys swap 123 and 中");
         // 与键盘按同一项设置排的底行逐键相同，宽度跟着键走。
         for (Kind kind : Kind.values()) {
@@ -167,7 +169,7 @@ public final class KeyboardPreviewLayoutSmoke {
     private static void languageLeft() {
         Preview left = KeyLayoutStylesPolicy.preview(ALL, KeyboardScheme.QUANPIN, SIX, SIX, TouchKeyStyle.Styles.DEFAULT,
             false, false, false, List.of(), true);
-        check(left.languageLeft() && faces(last(left.rows())).equals(List.of("123", "符", "中", "空格", "，", "↵")),
+        check(left.languageLeft() && faces(last(left.rows())).equals(List.of("123", "符", "中", "。", "空格", "，", "↵")),
             "26 keys put 中 left of the space");
         check(faces(last(left.with(Kind.NINE).rows())).equals(List.of("符", "123", "中", "空格", "↵")),
             "9 keys put 中 left of the space");
@@ -192,6 +194,23 @@ public final class KeyboardPreviewLayoutSmoke {
         List<List<Key>> rows = custom.rows();
         check(rows.get(0).get(0).stack().equals(List.of("@", "#", "~")), "a custom sidebar still draws with 中 on the left");
         check(faces(last(rows)).equals(List.of("符", "123", "中", "空格", "↵")), "the custom sidebar leaves the bottom row alone");
+    }
+
+    /** 皮肤页的 14/18 键预览也按用户的字母键宽度画（#11051），换键盘类型时保留；没传或传 null 时是等宽。 */
+    private static void letterWidths() {
+        FourteenKeyLetterWidths.Mode varied = FourteenKeyLetterWidths.Mode.VARIED;
+        Preview eighteen = KeyLayoutStylesPolicy.preview(ALL, KeyboardScheme.QUANPIN_EIGHTEEN_KEY, SIX, SIX,
+            TouchKeyStyle.Styles.DEFAULT, false, false, false, List.of(), false, varied);
+        check(eighteen.letterWidths() == varied, "the preview keeps the user's letter widths");
+        check(eighteen.rows().equals(KeyLayoutStylesPolicy.keyboard(Kind.FOURTEEN, Row.STANDARD, false, true, false, false,
+            List.of(), varied)), "18-key 宽窄 preview is the 按键布局 page's drawing");
+        check(faces(eighteen.rows().get(1)).equals(List.of("", "A", "SD", "FG", "H", "JK", "L", "")), "18-key 宽窄 row 2 has blanks");
+        check(eighteen.with(Kind.TWENTY_SIX).letterWidths() == varied, "switching the kind keeps the letter widths");
+        Preview older = KeyLayoutStylesPolicy.preview(ALL, KeyboardScheme.QUANPIN_EIGHTEEN_KEY, SIX, SIX,
+            TouchKeyStyle.Styles.DEFAULT, false, false, false, List.of(), false);
+        check(older.letterWidths() == FourteenKeyLetterWidths.Mode.EQUAL, "the overload without letter widths draws 等宽");
+        check(new Preview(Kind.FOURTEEN, TouchKeyStyle.Styles.DEFAULT, false, true, false, false, List.of(), false, null)
+            .letterWidths() == FourteenKeyLetterWidths.Mode.EQUAL, "null letter widths read as 等宽");
     }
 
     private static void caption() {

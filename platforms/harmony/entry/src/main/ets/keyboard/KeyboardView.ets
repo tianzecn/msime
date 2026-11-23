@@ -76,10 +76,18 @@ import {
   NumberPadPunctuation
 } from './input/NineKeyLayout';
 import { NineKeyShuangpinFace, nineKeyShuangpinFace, nineKeyShuangpinLabel } from './input/NineKeyShuangpinKeypad';
-import { NineKeySwipe, NineKeySwipeGesture, NineKeySwipePolicy } from './input/NineKeySwipePolicy';
+import { NineKeySwipePolicy } from './input/NineKeySwipePolicy';
+import { NineKeyFlick, NineKeyFlickGesture, NineKeyFlickPolicy } from './input/NineKeyFlickPolicy';
 import { FourteenKey, FourteenKeyLayout } from './input/FourteenKeyLayout';
+import { LetterWidthRow } from './faces/LetterWidthRow';
 import { EighteenKeyLayout } from './input/EighteenKeyLayout';
-import { EighteenKeySwipeGesture, EighteenKeyTap } from './input/EighteenKeySwipePolicy';
+import {
+  FourteenKeyLetterWidthCell,
+  fourteenKeyLetterSpacing,
+  fourteenKeyLetterWidthMode,
+  fourteenKeyLetterWidthPlan
+} from './input/FourteenKeyLetterWidths';
+import { EighteenKeySwipePolicy } from './input/EighteenKeySwipePolicy';
 import { LayerCharacterRoute, LayerKey, LayerKeyKind, NumberSymbolLayout } from './input/NumberSymbolLayout';
 import { ChineseSymbolFaces } from './input/ChineseSymbolFaces';
 import {
@@ -97,6 +105,9 @@ import { PendingTouches, TouchKey, TouchPoint, TouchPointPolicy } from './input/
 import { LetterHintTable } from './input/LetterHintTable';
 import { HintKeyRect, LetterHintGesture } from './input/LetterHintGesture';
 import { HelpcodeSwipeGesture } from './input/HelpcodeSwipePolicy';
+import { GridLetterHintTable } from './input/GridLetterHintTable';
+import { GridKeyPoint, GridKeyTouchController } from './input/GridKeyTouchController';
+import { SwipeSymbolsDirection } from './input/SwipeHintPolicy';
 import { KeyPreviewFrame, KeyPreviewLayout } from './KeyPreviewLayout';
 import {
   EmojiCatalogModel, EmojiCategory, EmojiItem, EMOJI_PAGE_SIZE, EMOJI_RECENTS_ICON
@@ -138,6 +149,7 @@ import { ReplyKeyboardPolicy, ReplyStyle } from './ReplyKeyboardPolicy';
 import { CommunityReplyTemplate } from './CommunityReplyLibraryPolicy';
 import { SymbolPanelCategory, SymbolPanelPolicy } from './input/SymbolPanelPolicy';
 import { BackspaceHoldAction, BackspaceHoldPolicy } from './input/BackspaceHoldPolicy';
+import { BackspaceFlickAction, BackspaceFlickGesture } from './input/BackspaceFlickPolicy';
 import { FunctionPanelItem, FunctionPanelPolicy, PickerGrid } from './FunctionPanelPolicy';
 import { PROMOTION_TEXT } from './PromotionText';
 import { KeyboardFormFactorPolicy } from './KeyboardFormFactorPolicy';
@@ -160,7 +172,7 @@ import { VoiceListening } from './faces/VoiceListening';
 import { VOICE_MASCOT_FILE, VoiceListeningPolicy, VoiceListeningSession } from './faces/VoiceListeningPolicy';
 
 import { TextPolicy } from './TextPolicy';
-import { ToolbarTools, TouchToolbarPolicy } from './TouchToolbarPolicy';
+import { ToolbarCluster, ToolbarTools, TouchToolbarPolicy } from './TouchToolbarPolicy';
 import {
   CommaHold,
   CommaSwipeGesture,
@@ -213,7 +225,6 @@ interface KeyOptions {
   letter?: string;
   /** 双拼 18 键上这一键的字母（`FourteenKey.letters`）。设了它，横滑选中这一键的某个字母时键面在绘制时改画那个字母，与 `letter` 同理不进 `ForEach` 的键标识，正按着的键不会被重建。 */
   swipeLetters?: string;
-  /** 拼音九键字母层 1–9 键的输入字符（`NineKey.input`）。设了它，这一键滑动输入数字时键面在绘制时改画那个数字（`nineKeySwipeFace`），与 `swipeLetters` 同理不进 `ForEach` 的键标识。 */
   nineKeyInput?: string;
   size: number;
   /** 用操作色填充：2in1 上按住的 Shift，或有组合串时的回车键（在触屏键盘的设计行上则始终填充）。 */
@@ -230,6 +241,8 @@ interface KeyOptions {
   accentIcon?: boolean;
   /** 键面字重；不设即常规的 400。 */
   fontWeight?: number;
+  /** 双字母键面两个字母之间的字距（fp），按字号从 em 比例换算。 */
+  letterSpacing?: number;
   /** 触摸区；不设即 `keyHitRegion`，向四周空隙各扩出一半。紧挨的中/英键和回车键用它把两者的分界挪进回车键帽，见 `KeyboardGeometry.RETURN_YIELD_VP`。 */
   hitRegion?: Rectangle[];
   /** 分离式键盘右半边内侧重复的 G、V（`SplitKeyboardPolicy.duplicatesInnerKey`）：输入和左边那个键相同，但不记进滑行输入的键位，滑行仍按左边那个键算。 */
@@ -798,6 +811,8 @@ struct KeyboardView {
   @State @Watch('syncStripHeight') twentySixKeyStyle: string = KeyboardSession.shared.preferences().twentySixKeyStyle;
   /** 共享偏好 `touch_fourteen_key_style`：14 键与 18 键的底行样式。 */
   @State fourteenKeyStyle: string = KeyboardSession.shared.preferences().fourteenKeyStyle;
+  /** 共享偏好 `touch_fourteen_key_letter_widths`：14/18 键三排字母格宽度。 */
+  @State fourteenKeyLetterWidths: string = KeyboardSession.shared.preferences().fourteenKeyLetterWidths;
   /** 共享偏好 `touch_nine_key_style`：九键字母层的底行样式（`NineKeyLayout.actionRow`）。 */
   @State nineKeyStyle: string = KeyboardSession.shared.preferences().nineKeyStyle;
   /** 共享偏好 `touch_twenty_six_symbol_first`：26 键底行 符 排在 123 左边（`TouchLayoutStylePolicy.symbolFirst`）。 */
@@ -841,6 +856,8 @@ struct KeyboardView {
   // A held Delete repeats, and letting go has to stop it, so the timer outlives the callback.
   private backspaceTimer: number = -1;
   private backspaceRepeated: boolean = false;
+  /** 删除键四向 flick 的当前手指；判定后停止长按连删，抬手再把动作交给会话。 */
+  private readonly backspaceFlick: BackspaceFlickGesture = new BackspaceFlickGesture();
   private dragged: boolean = false;
   private diagnosticTimer: number = -1;
   /** Clears the combo badge once the combo has ended for want of keys. */
@@ -924,13 +941,41 @@ struct KeyboardView {
   private semicolonKey: GlideKeyRect | null = null;
   /** 每个被跟踪手指的长按计时器。 */
   private hintHoldTimers: Map<number, number> = new Map<number, number>();
-  /** 双拼 18 键两个字母的键上的横滑。 */
-  private eighteenSwipes: EighteenKeySwipeGesture = new EighteenKeySwipeGesture();
-  /** 横滑正选中字母的那个 18 键（`FourteenKey.letters`）和选中的大写字母；没有时都为空串。 */
+  /** 14/18 键字母键的触摸、点击和长按（`GridKeyTouchController`）。 */
+  private readonly gridKeys: GridKeyTouchController = new GridKeyTouchController({
+    composing: (): boolean => KeyboardSession.shared.composing(),
+    swipeDirection: (): SwipeSymbolsDirection | null =>
+      this.feedback.swipeSymbols ? this.feedback.swipeSymbolsDirection : null,
+    exactSwipes: (letters: string): boolean =>
+      this.swipesEighteenKey() && EighteenKeySwipePolicy.swipeable(letters),
+    keyPopup: (): boolean => this.feedback.keyPopup,
+    keyFace: (key: FourteenKey): string => this.compactKeyFace(key),
+    hintFace: (key: FourteenKey, eighteen: boolean): string | null => GridLetterHintTable.face(key.letters,
+      eighteen, !this.english, this.cornerQuotes, this.hollowBrackets),
+    showPreview: (finger: number, label: string, rect: HintKeyRect): void => this.showKeyPreview(finger, label, rect),
+    hidePreview: (finger: number): void => this.hideKeyPreview(finger),
+    showLetter: (letters: string, letter: string): void => this.showEighteenSwipeFace(letters, letter),
+    endLetter: (letters: string): void => this.endEighteenSwipeFace(letters),
+    keyUp: (finger: number): void => KeyboardSession.shared.keyUp(finger),
+    tap: (key: FourteenKey, eighteen: boolean): void => this.tapGridKey(key, eighteen),
+    typeHint: (key: FourteenKey, eighteen: boolean, hint: string): void => {
+      KeyboardSession.shared.softKeyPress(eighteen
+        ? KeyIdPolicy.eighteenKey(key.letters) : KeyIdPolicy.fourteenKey(key.letters));
+      this.typeGridLetterHint(hint);
+    },
+    typeLetter: (key: FourteenKey, eighteen: boolean, letter: string): void => {
+      if (eighteen) {
+        this.typeEighteenKeyLetter(key, letter);
+      } else {
+        this.typeFourteenKeyLetter(key, letter);
+      }
+    }
+  });
+  /** 横滑正选中字母的那个 14/18 键（`FourteenKey.letters`）和选中的大写字母；没有时都为空串。 */
   @State eighteenSwipeKey: string = '';
   @State eighteenSwipeLetter: string = '';
-  /** 拼音九键字母层 1–9 键的上滑或下滑（共享偏好 `touch_nine_key_swipe_digits`，`NineKeySwipePolicy`）。 */
-  private nineKeySwipes: NineKeySwipeGesture = new NineKeySwipeGesture();
+  /** 拼音九键字母层 1–9 键的四向 flick。 */
+  private nineKeyFlicks: NineKeyFlickGesture = new NineKeyFlickGesture();
   /** 正滑动输入数字的那个九键（`NineKey.input`）和它的数字：键面临时画这个数字、角标藏起来；没有时都为空串。 */
   @State nineKeySwipeKey: string = '';
   @State nineKeySwipeDigit: string = '';
@@ -1228,6 +1273,7 @@ struct KeyboardView {
     KeyboardSession.shared.invalidateReplyContext(false);
     this.cancelHoverTip();
     this.cancelBackspace();
+    this.backspaceFlick.cancel();
     this.cancelHandwritingTimer();
     if (this.diagnosticTimer !== -1) {
       clearTimeout(this.diagnosticTimer);
@@ -1346,6 +1392,12 @@ struct KeyboardView {
     }
     if (this.scheme.engineScheme !== 'shuangpin') {
       return '';
+    }
+    // `custom` 没有单独的 SchemeDefinition，当前触屏方案仍沿用小鹤的入口；以共享偏好里的
+    // profile 为准，避免键盘继续画小鹤的提示而 Engine 已经按自定义表解码。
+    if (this.shuangpinProfile === 'custom') {
+      return ShuangpinKeyHintPolicy.hintMap(KeyboardSession.shared.shuangpinCustomKeyHints(),
+        letter, this.english, 1, this.localMode, this.shuangpinKeyHints);
     }
     return ShuangpinKeyHintPolicy.hint(this.scheme.shuangpinProfile ?? this.shuangpinProfile,
       letter, this.english, 1, this.localMode, this.shuangpinKeyHints);
@@ -1815,6 +1867,16 @@ struct KeyboardView {
     KeyboardSession.shared.insert(hint);
   }
 
+  /** 网格角标的 ASCII 标点交给 Engine，其余符号按字面插入。 */
+  private typeGridLetterHint(hint: string): void {
+    KeyboardSession.shared.commitRaw();
+    if (GridLetterHintTable.routesThroughEngine(hint)) {
+      KeyboardSession.shared.punctuation(hint.charCodeAt(0));
+    } else {
+      KeyboardSession.shared.insert(hint);
+    }
+  }
+
   /** 竖向滑动辅助码沿已有的 Shift+字母路径送入 Engine；引擎从大写字母本身读取辅助码。 */
   private typeHelpcodeSwipe(letter: string): void {
     const input: string = ChineseHelpcodePolicy.letterInput(letter, true);
@@ -1957,12 +2019,10 @@ struct KeyboardView {
     this.letterHints.clear();
     this.helpcodeSwipes.clear();
     this.pendingTouches.clear();
-    this.eighteenSwipes.clear();
+    this.gridKeys.clear();
     this.eighteenSwipeKey = '';
     this.eighteenSwipeLetter = '';
-    this.nineKeySwipes.clear();
-    this.nineKeySwipeKey = '';
-    this.nineKeySwipeDigit = '';
+    this.nineKeyFlicks.clear();
     this.keyPreview = null;
     this.keyPreviewFinger = -1;
   }
@@ -2154,7 +2214,7 @@ struct KeyboardView {
           })
         } else {
           Text($$.letter !== undefined ? this.letterFace($$.letter)
-            : this.nineKeySwipeFace($$.nineKeyInput, this.eighteenSwipeFace($$.swipeLetters, $$.face)))
+            : this.eighteenSwipeFace($$.swipeLetters, $$.face))
             .fontSize($$.size)
             .minFontSize(KEY_HINT_FONT_SIZE)
             .maxFontSize($$.size)
@@ -2164,6 +2224,7 @@ struct KeyboardView {
               : TextHeightAdaptivePolicy.MAX_LINES_FIRST)
             .layoutWeight(this.keyFaceHasCornerHint($$) ? 1 : 0)
             .fontWeight($$.fontWeight ?? 400)
+            .letterSpacing($$.letterSpacing ?? 0)
             .maxLines(1)
             .fontColor(this.skin.keyLabelColor($$.emphasized, $$.special === true))
             .fontFamily(this.skin.monospaced ? 'monospace' : undefined)
@@ -2214,7 +2275,7 @@ struct KeyboardView {
       this.keyFace($$)
     }
     .accessibilityText($$.letter === undefined ? ($$.label ?? $$.face) : this.letterLabel($$.letter))
-    .layoutWeight(1)
+    .layoutWeight($$.share ?? 1)
     .height('100%')
     .backgroundColor(this.skin.keySurfaceBackground($$.emphasized, $$.special === true))
     .linearGradient({ angle: 180,
@@ -2657,7 +2718,7 @@ struct KeyboardView {
     }
   }
 
-  /** 长按弹出的字母：九键格子的 `NineKeyLayout.holdOptions`，或 14/18 键的组码键表。选中后都是先结束组字再上屏（`selectNineKeyHoldOption`）。 */
+  /** 长按弹出的字母：九键格子的 `NineKeyLayout.holdOptions`。选中后先结束组字再上屏（`selectNineKeyHoldOption`）。14/18 键长按输入角标，不弹字母。 */
   private openKeyHold(options: string[]): void {
     if (options.length === 0 || this.symbols) {
       return;
@@ -2701,7 +2762,7 @@ struct KeyboardView {
       this.settings = KeyboardSession.shared.preferences();
     }
     KeyboardSession.shared.useScheme(KeyboardScheme.engineSchemeOf(candidate),
-      candidate.shuangpinProfile);
+      changes.get('shuangpin_profile') as string);
     if (this.english) {
       // Picking a Chinese scheme is a request to compose Chinese with it.
       this.english = KeyboardSession.shared.toggleLanguage();
@@ -3489,12 +3550,19 @@ struct KeyboardView {
       : `${key.description}，长按输入 ${options.join('、')}`;
   }
 
+  /** 组字时回车是否原样上屏编码：只有 26 键的字母编码方案是，九键、14/18 键、日语、注音、英文和本地模式都不是（`ReturnKeyAction.commitsSpelling`）。和 `strokeFace` 一样按键盘自己选的方案和此刻画的键面判断。 */
+  private returnCommitsSpelling(): boolean {
+    return ReturnKeyAction.commitsSpelling(
+      SchemeCompositionPolicy.selectedRulesScheme(this.scheme.engineScheme, this.english, this.localMode),
+      KeyboardScheme.usesNineKeyFace(this.nineKey, this.localMode), this.drawsFourteenKey());
+  }
+
   private activateReturn(): void {
     KeyboardSession.shared.softKeyPress(KeyIdPolicy.ENTER);
     const dispatch: ReturnDispatch = ReturnKeyAction.dispatch(
       this.japanese, this.editing.length > 0, this.candidates.length,
       KeyboardSession.shared.japaneseConversionActive(), this.koreanFace(), this.vietnameseFace(),
-      this.strokeFace(), this.prediction);
+      this.strokeFace(), this.prediction, this.tibetanFace(), this.returnCommitsSpelling());
     if (dispatch === ReturnDispatch.COMMIT_RAW) {
       KeyboardSession.shared.commitRaw();
     } else if (dispatch === ReturnDispatch.FINISH_THEN_EDITOR) {
@@ -3565,6 +3633,7 @@ struct KeyboardView {
     this.toolbarTools = this.settings.toolbarTools;
     this.twentySixKeyStyle = this.settings.twentySixKeyStyle;
     this.fourteenKeyStyle = this.settings.fourteenKeyStyle;
+    this.fourteenKeyLetterWidths = this.settings.fourteenKeyLetterWidths;
     this.nineKeyStyle = this.settings.nineKeyStyle;
     this.numberRow = this.settings.numberRow;
     this.twentySixSymbolFirst = this.settings.twentySixSymbolFirst;
@@ -3775,13 +3844,23 @@ struct KeyboardView {
       case 'nine_key_shuangpin':
         return '九键双拼';
       case 'xiaohe':
-        return '双拼 · 小鹤';
+        return KeyboardScheme.shuangpinSpaceLabel(this.shuangpinProfile);
       case 'ziranma':
         return '双拼 · 自然码';
       case 'microsoft':
         return '双拼 · 微软';
       case 'shoudao':
         return '双拼 · 首道';
+      case 'smart_abc':
+        return '双拼 · 智能 ABC';
+      case 'sogou':
+        return '双拼 · 搜狗';
+      case 'jiajia':
+        return '双拼 · 加加';
+      case 'ziguang':
+        return '双拼 · 紫光';
+      case 'guobiao':
+        return '双拼 · 国标';
       case 'wubi':
         return KeyboardScheme.wubiSpaceLabel(this.wubiProfile);
       case 'japanese':
@@ -3814,8 +3893,9 @@ struct KeyboardView {
     // 大小写不在这里：字母键的键面和读屏文字在绘制时按大小写现算（见 `KeyOptions.letter`），自动大写切换时键节点保持不变，正按着的键不会被重建。
     // 底行样式和数字行改变键的排列，与双拼提示开关一样放进键里，设置页改了之后已画好的键跟着重建。
     return `${this.english}:${this.localMode}:${this.shuangpinProfile}:${this.shuangpinKeyHints}:`
+      + `${KeyboardSession.shared.shuangpinCustomHintIdentity()}:`
       + `${this.quanpinShift}:${this.engineScheme}:${this.scheme.preferenceId}:${this.symbols}:${this.moreSymbols}:`
-      + `${this.twentySixKeyStyle}:${this.fourteenKeyStyle}:${this.nineKeyStyle}:${this.numberRow}:`
+      + `${this.twentySixKeyStyle}:${this.fourteenKeyStyle}:${this.fourteenKeyLetterWidths}:${this.nineKeyStyle}:${this.numberRow}:`
       + `${this.twentySixSymbolFirst}:${this.numberPadSpace}:${this.languageKeyLeft}:`
       + `${this.feedback.letterCornerHints}:${this.standardRowsField}:${this.skin.key()}`;
   }
@@ -3952,7 +4032,7 @@ struct KeyboardView {
   /**
    * 第二行字母是否以 ; 键结尾。
    *
-   * 微软双拼用分号拼 ing，粤语双拼用它拼 ing 和 ik，所以这个键要能在字母行里直接按到，而不是藏在符号层后面。触屏上设计稿把这一行画成两端各缩进半个键的九个字母，; 键只在微软双拼和粤语双拼下出现，与 Android 一致（`MicrosoftShuangpinKeyPolicy`）。两笔式在那里没有字母，越南语和威利转写也不用它，所以韩语、越南语和藏文把这一行画成九个键。
+   * 微软双拼用分号拼 ing，粤语双拼用它拼 ing 和 ik，所以这个键要能在字母行里直接按到，而不是藏在符号层后面。触屏上设计稿把这一行画成两端各缩进半个键的九个字母，; 键在微软双拼、粤语双拼及共享自定义表使用分号时出现，与 Android 一致（`MicrosoftShuangpinKeyPolicy`）。两笔式在那里没有字母，越南语和威利转写也不用它，所以韩语、越南语和藏文把这一行画成九个键。
    */
   private secondRowSemicolon(): boolean {
     if (this.symbols || this.koreanFace() || this.vietnameseFace() || this.tibetanFace()) {
@@ -3961,7 +4041,8 @@ struct KeyboardView {
     if (!this.touchDesign()) {
       return true;
     }
-    return !this.english && this.localMode === 'none' && KeyboardScheme.showsSemicolonFinal(this.scheme);
+    return !this.english && this.localMode === 'none' && KeyboardScheme.showsSemicolonFinal(this.scheme,
+      this.shuangpinProfile === 'custom' && KeyboardSession.shared.shuangpinCustomKeyHints().has(';'));
   }
 
   /** 第二行字母是否两端各缩进半个键：即触屏键盘的九字母行。 */
@@ -3969,8 +4050,11 @@ struct KeyboardView {
     return this.touchDesign() && !this.symbols && !this.secondRowSemicolon();
   }
 
-  /** What a screen reader says for a letter key under the current case. */
+  /** 当前键面的读屏标签，自定义分号使用共享键位提示。 */
   private letterLabel(letter: string): string {
+    if (letter === ';' && this.shuangpinProfile === 'custom' && this.secondRowSemicolon()) {
+      return `分号，自定义双拼 ${KeyboardSession.shared.shuangpinCustomKeyHints().get(';') ?? ''}`;
+    }
     // 粤语双拼的 `;` 读出它打的韵母，而不是「字母 ;」。
     const semicolonFinal: string | null = letter === ';' && this.touchDesign()
       ? KeyboardScheme.semicolonFinalLabel(this.scheme) : null;
@@ -4827,98 +4911,116 @@ struct KeyboardView {
   }
 
   /**
-   * 空闲时的工具条，即设计稿中的鸿蒙工具栏：等宽格，依次是标志（功能面板）、「表情」「常用语」「剪贴板」「皮肤」「输入方式」和「收起」。中间五个工具按 `harmony_toolbar` 显示，关掉的不占格；标志和收起固定在两端。
+   * 空闲时的工具条，即设计稿中的鸿蒙工具栏：依次是标志（功能面板）、「表情」「常用语」「剪贴板」「皮肤」「输入方式」和「收起」。标志固定在行首，其余可见工具和收起按固定格宽、固定间距聚到行尾，中间是可伸缩空白，与 iOS、Android 的工具栏相同；格宽和间距由 `TouchToolbarPolicy.cluster` 算，放不下时收窄。中间五个工具按 `harmony_toolbar` 显示，关掉的不占格。
    *
    * 面板已打开的工具显示为切换色底、强调色图标，再点一次收起面板。以前在这里以胶囊显示的语言、方案名、翻译和标点，现在和语音、回复面板、设置一样放在底行和功能面板里。长按这一行的任何按钮（含标志和收起）打开设置应用的「屏幕键盘」页，在那里选显示哪些工具，与 Android 长按工具栏打开「编辑工具栏」相同。
    */
   @Builder
   toolbarRow() {
     Row() {
-      Column() {
-        BrandTile({
-          active: this.brandActive(),
-          toggleBackground: this.skin.toggleBackground,
-          framePath: KeyboardIconPaths.BRAND_FRAME,
-          strokePath: KeyboardIconPaths.BRAND_STROKE,
-          sizeScale: KeyboardMetrics.toolbarScale(this.settings.candidateScalePercent),
-          spokenLabel: KeyAccessibilityPolicy.tools(),
-          onTap: (): void => this.tapBrand(),
-          onHold: (): void => this.openToolbarSettings()
-        })
-      }
-      .layoutWeight(1)
-      .height('100%')
-      .justifyContent(FlexAlign.Center)
-      if (this.longSpaceActive()) {
-        // 中文 26 键的长空格样式：底行没有 符，符号面板入口在标志右边，与 Android 长空格布局的顶部符号键同位。
-        this.toolbarTextButton('符', SURFACE_SYMBOLS, KeyAccessibilityPolicy.symbolPanel(), (): void => {
-          if (this.surface === SURFACE_SYMBOLS) {
-            this.show(SURFACE_NONE);
-            return;
-          }
-          KeyboardSession.shared.softKeyPress(KeyIdPolicy.SOFT_SYMBOL);
-          this.openSymbolSurface();
-        });
-      }
-      if (this.toolbarToolShown(this.toolbarTools.emoji)) {
-        this.toolbarButton(KeyboardIconPaths.TOOLBAR_EMOJI, SURFACE_EMOJI, KeyAccessibilityPolicy.emoji(),
-          (): void => {
-            KeyboardSession.shared.softKeyPress(KeyIdPolicy.SOFT_EMOJI);
-            this.openEmojiSurface();
-          });
-      }
-      if (this.toolbarToolShown(this.toolbarTools.phrase)) {
-        this.toolbarButton(KeyboardIconPaths.TOOLBAR_PHRASE, SURFACE_PHRASES, KeyAccessibilityPolicy.phrase(),
-          (): void => this.togglePhrases());
-      }
-      if (this.toolbarToolShown(this.toolbarTools.clipboard)) {
-        this.toolbarButton(KeyboardIconPaths.TOOLBAR_CLIPBOARD, SURFACE_CLIPBOARD,
-          KeyAccessibilityPolicy.clipboard(), (): void => this.toggleClipboard());
-      }
-      if (this.toolbarToolShown(this.toolbarTools.skin)) {
-        this.toolbarButton(KeyboardIconPaths.TOOLBAR_SKIN, SURFACE_SKIN, KeyAccessibilityPolicy.skin(),
-          (): void => this.toggle(SURFACE_SKIN));
-      }
-      if (this.toolbarToolShown(this.toolbarTools.scheme)) {
-        this.toolbarButton(KeyboardIconPaths.TOOLBAR_SCHEME, SURFACE_SCHEME, KeyAccessibilityPolicy.scheme(),
-          (): void => this.toggle(SURFACE_SCHEME));
-      }
-      Column() {
+      Row({ space: this.toolbarCluster().gapVp }) {
         Column() {
-          KeyboardLineIcon({
-            d: KeyboardIconPaths.COLLAPSE,
-            iconSize: this.toolbarSized(KeyboardIconPaths.COLLAPSE_SIZE_VP),
-            stroke: KeyboardIconPaths.CHEVRON_STROKE,
-            color: this.skin.keyForeground
+          BrandTile({
+            active: this.brandActive(),
+            toggleBackground: this.skin.toggleBackground,
+            framePath: KeyboardIconPaths.BRAND_FRAME,
+            strokePath: KeyboardIconPaths.BRAND_STROKE,
+            sizeScale: KeyboardMetrics.toolbarScale(this.settings.candidateScalePercent),
+            spokenLabel: KeyAccessibilityPolicy.tools(),
+            onTap: (): void => this.tapBrand(),
+            onHold: (): void => this.openToolbarSettings()
           })
         }
-        .width(this.toolbarSized(TOOLBAR_BUTTON_VP))
-        .height(this.toolbarSized(TOOLBAR_BUTTON_VP))
+        .width(this.toolbarCluster().cellVp)
+        .height('100%')
         .justifyContent(FlexAlign.Center)
-        .borderRadius(this.toolbarSized(TOOLBAR_BUTTON_RADIUS_VP))
-        .stateStyles({
-          normal: {
-            .scale({ x: 1, y: 1 })
-          },
-          pressed: {
-            .scale({ x: TOOLBAR_PRESSED_SCALE, y: TOOLBAR_PRESSED_SCALE })
-          }
-        })
-        .animation({ duration: TOOLBAR_PRESS_MS })
-        .accessibilityText(KeyAccessibilityPolicy.collapse())
-        .onClick((): void => {
-          KeyboardSession.shared.dismiss();
-        })
-        .gesture(LongPressGesture().onAction((): void => this.openToolbarSettings()))
+        if (this.longSpaceActive()) {
+          // 中文 26 键的长空格样式：底行没有 符，符号面板入口在标志右边，与 Android 长空格布局的顶部符号键同位。
+          this.toolbarTextButton('符', SURFACE_SYMBOLS, KeyAccessibilityPolicy.symbolPanel(), (): void => {
+            if (this.surface === SURFACE_SYMBOLS) {
+              this.show(SURFACE_NONE);
+              return;
+            }
+            KeyboardSession.shared.softKeyPress(KeyIdPolicy.SOFT_SYMBOL);
+            this.openSymbolSurface();
+          });
+        }
       }
-      .layoutWeight(1)
       .height('100%')
-      .justifyContent(FlexAlign.Center)
+      // 可伸缩空白把后面的工具推到行尾；放不下时它的宽度变成 0，格子和间距由右侧两行自己收窄。
+      Blank().layoutWeight(1)
+      Row({ space: this.toolbarCluster().gapVp }) {
+        if (this.toolbarToolShown(this.toolbarTools.emoji)) {
+          this.toolbarButton(KeyboardIconPaths.TOOLBAR_EMOJI, SURFACE_EMOJI, KeyAccessibilityPolicy.emoji(),
+            (): void => {
+              KeyboardSession.shared.softKeyPress(KeyIdPolicy.SOFT_EMOJI);
+              this.openEmojiSurface();
+            });
+        }
+        if (this.toolbarToolShown(this.toolbarTools.phrase)) {
+          this.toolbarButton(KeyboardIconPaths.TOOLBAR_PHRASE, SURFACE_PHRASES, KeyAccessibilityPolicy.phrase(),
+            (): void => this.togglePhrases());
+        }
+        if (this.toolbarToolShown(this.toolbarTools.clipboard)) {
+          this.toolbarButton(KeyboardIconPaths.TOOLBAR_CLIPBOARD, SURFACE_CLIPBOARD,
+            KeyAccessibilityPolicy.clipboard(), (): void => this.toggleClipboard());
+        }
+        if (this.toolbarToolShown(this.toolbarTools.skin)) {
+          this.toolbarButton(KeyboardIconPaths.TOOLBAR_SKIN, SURFACE_SKIN, KeyAccessibilityPolicy.skin(),
+            (): void => this.toggle(SURFACE_SKIN));
+        }
+        if (this.toolbarToolShown(this.toolbarTools.scheme)) {
+          this.toolbarButton(KeyboardIconPaths.TOOLBAR_SCHEME, SURFACE_SCHEME, KeyAccessibilityPolicy.scheme(),
+            (): void => this.toggle(SURFACE_SCHEME));
+        }
+        Column() {
+          Column() {
+            KeyboardLineIcon({
+              d: KeyboardIconPaths.COLLAPSE,
+              iconSize: this.toolbarSized(KeyboardIconPaths.COLLAPSE_SIZE_VP),
+              stroke: KeyboardIconPaths.CHEVRON_STROKE,
+              color: this.skin.keyForeground
+            })
+          }
+          .width(this.toolbarSized(TOOLBAR_BUTTON_VP))
+          .height(this.toolbarSized(TOOLBAR_BUTTON_VP))
+          .justifyContent(FlexAlign.Center)
+          .borderRadius(this.toolbarSized(TOOLBAR_BUTTON_RADIUS_VP))
+          .stateStyles({
+            normal: {
+              .scale({ x: 1, y: 1 })
+            },
+            pressed: {
+              .scale({ x: TOOLBAR_PRESSED_SCALE, y: TOOLBAR_PRESSED_SCALE })
+            }
+          })
+          .animation({ duration: TOOLBAR_PRESS_MS })
+          .accessibilityText(KeyAccessibilityPolicy.collapse())
+          .onClick((): void => {
+            KeyboardSession.shared.dismiss();
+          })
+          .gesture(LongPressGesture().onAction((): void => this.openToolbarSettings()))
+        }
+        .width(this.toolbarCluster().cellVp)
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+      }
+      .height('100%')
     }
     .width('100%')
     .height('100%')
     .padding({ left: TOOLBAR_SIDE_PADDING_VP, right: TOOLBAR_SIDE_PADDING_VP })
     .alignItems(VerticalAlign.Center)
+  }
+
+  /** 空闲工具栏这一刻的格宽和间距（`TouchToolbarPolicy.cluster`）：格数是标志、收起、画着的「符」和显示的工具。 */
+  private toolbarCluster(): ToolbarCluster {
+    const tools: boolean[] = [this.toolbarTools.emoji, this.toolbarTools.phrase, this.toolbarTools.clipboard,
+      this.toolbarTools.skin, this.toolbarTools.scheme];
+    const cells: number = 2 + (this.longSpaceActive() ? 1 : 0)
+      + tools.filter((enabled: boolean): boolean => this.toolbarToolShown(enabled)).length;
+    return TouchToolbarPolicy.cluster(this.availableWidth - 2 * TOOLBAR_SIDE_PADDING_VP, cells,
+      this.toolbarSized(TOOLBAR_BUTTON_VP));
   }
 
   /** 工具栏上的这个工具画不画：工具栏设成隐藏、又因为长空格样式一直画着这一行时，与 Android 一样只留标志、符号和收起（切到英文 26 键时 符 也不在，只剩标志和收起）。 */
@@ -4955,7 +5057,7 @@ struct KeyboardView {
       .onClick(action)
       .gesture(LongPressGesture().onAction((): void => this.openToolbarSettings()))
     }
-    .layoutWeight(1)
+    .width(this.toolbarCluster().cellVp)
     .height('100%')
     .justifyContent(FlexAlign.Center)
   }
@@ -4992,7 +5094,7 @@ struct KeyboardView {
       // 长按被识别后这次触摸不再算点按，所以不会同时打开这个工具的面板。
       .gesture(LongPressGesture().onAction((): void => this.openToolbarSettings()))
     }
-    .layoutWeight(1)
+    .width(this.toolbarCluster().cellVp)
     .height('100%')
     .justifyContent(FlexAlign.Center)
   }
@@ -6316,7 +6418,6 @@ struct KeyboardView {
           .margin({ top: CORNER_HINT_TOP_VP, right: CORNER_HINT_RIGHT_VP })
           .hitTestBehavior(HitTestMode.Transparent)
           // 滑动输入数字时键面已经画着这个数字，角标暂时藏起来，松手或取消后回来。
-          .visibility(this.nineKeySwipeKey === key.input ? Visibility.Hidden : Visibility.Visible)
       }
     }
     .accessibilityText(this.nineKeyLabel(key))
@@ -6333,10 +6434,10 @@ struct KeyboardView {
     .stateStyles({ normal: this.keyIdleStyle, pressed: this.keyPressedStyle })
     .animation({ duration: KEY_PRESS_MS })
     .responseRegion(this.keyHitRegion())
-    .onTouch((event: TouchEvent): void => this.nineKeySwipeTouch(key, event))
+    .onTouch((event: TouchEvent): void => this.nineKeyFlickTouch(key, event))
     .onClick(() => {
-      if (this.nineKeySwipes.swallows(key.input)) {
-        // 这次触摸已经滑出去，输入了数字或弹出了选项，点击不再输入字母。
+      if (this.nineKeyFlicks.swallows(key.input)) {
+        // 这次触摸已经 flick，点击不再输入键面首字母。
         return;
       }
       KeyboardSession.shared.softKeyPress(KeyIdPolicy.nineKey(key.input));
@@ -6347,8 +6448,8 @@ struct KeyboardView {
       }
     })
     .gesture(LongPressGesture().onAction(() => {
-      if (!this.nineKeySwipes.hold(key.input)) {
-        // 滑动已经接管这次触摸，长按不再弹出选项。
+      if (!this.nineKeyFlicks.hold(key.input)) {
+        // flick 已经接管这次触摸，长按不再弹出选项。
         return;
       }
       // 长按仍算这格的一次按键，选项通过字面输入路径上屏。
@@ -6357,117 +6458,54 @@ struct KeyboardView {
     }))
   }
 
-  /**
-   * 拼音九键字母层 1–9 键上的一次触摸（`NineKeySwipePolicy`，#10229，与 Android `ImeLayoutRows.bindNineKeySwipe` 相同）：按下时读共享偏好 `touch_nine_key_swipe_digits`，沿设定方向滑过 24 vp 的那一刻键面换成这个键的数字、角标藏起来，松手按长按选数字的同一条路径上屏（先结束组字再字面上屏）；反方向滑过 24 vp 的那一刻算这一格按了一次，弹出和长按相同的数字和字母。判定成立后点击和长按都不再做事；系统取消时还原键面，什么也不输入。2in1 没有这项设置，只在触屏键盘上判定。
-   */
-  private nineKeySwipeTouch(key: NineKey, event: TouchEvent): void {
+  /** 拼音九键字母层 1–9 键上的一次四向 flick；数字由长按输入。 */
+  private nineKeyFlickTouch(key: NineKey, event: TouchEvent): void {
     if (event.type === TouchType.Down) {
       if (event.changedTouches.length > 0) {
         const touch: TouchObject = event.changedTouches[0];
-        // 每次按下读当前的设置：键盘开着时在设置页改了，下一次触摸就生效。
-        const mode: string = this.touchDesign() ? this.settings.nineKeySwipeDigits : NineKeySwipePolicy.OFF;
-        // 1 键（@#）长按只有 1，没有字母可弹。
-        const hasLetters: boolean = NineKeyLayout.holdOptions(key).length > 1;
-        this.endNineKeySwipeFace(key.input);
-        this.nineKeySwipes.down(key.input, touch.id, touch.windowY, mode, hasLetters);
+        const letters: string = key.input !== '@' && key.label.length > 1 ? key.label : '';
+        const enabled: boolean = this.touchDesign() && !this.symbols && !this.english && this.scheme.preferenceId === 'nine_key';
+        this.nineKeyFlicks.down(key.input, touch.id, touch.windowX, touch.windowY, enabled ? letters : '',
+          this.settings.nineKeyFlickThreshold, enabled);
       }
     } else if (event.type === TouchType.Move) {
       const moved: TouchObject[] = event.changedTouches.length > 0 ? event.changedTouches : event.touches;
       for (const touch of moved) {
-        const swipe: NineKeySwipe = this.nineKeySwipes.move(key.input, touch.id, touch.windowY);
-        if (swipe === NineKeySwipe.DIGIT) {
-          this.nineKeySwipeDigit = NineKeyLayout.digitHint(key);
-          this.nineKeySwipeKey = key.input;
-        } else if (swipe === NineKeySwipe.LETTERS) {
-          // 与长按相同：这一格算按了一次，之后从弹窗里选的不再计。
-          KeyboardSession.shared.softKeyPress(KeyIdPolicy.nineKey(key.input));
-          this.openKeyHold(NineKeyLayout.holdOptions(key));
-        }
+        this.nineKeyFlicks.move(key.input, touch.id, touch.windowX, touch.windowY);
       }
     } else if (event.type === TouchType.Up) {
       if (event.changedTouches.length > 0) {
         const touch: TouchObject = event.changedTouches[0];
-        if (this.nineKeySwipes.up(key.input, touch.id) === NineKeySwipe.DIGIT) {
-          this.endNineKeySwipeFace(key.input);
+        const flick: NineKeyFlick = this.nineKeyFlicks.up(key.input, touch.id);
+        if (this.nineKeyFlicks.swallows(key.input)) {
           KeyboardSession.shared.keyUp(touch.id);
-          this.typeNineKeySwipeDigit(key);
+          const character: string = NineKeyFlickPolicy.character(key.label, flick);
+          if (character.length > 0) this.typeNineKeyFlickCharacter(character);
         }
       }
     } else if (event.type === TouchType.Cancel) {
-      this.nineKeySwipes.cancel(key.input);
-      this.endNineKeySwipeFace(key.input);
+      this.nineKeyFlicks.cancel(key.input);
     }
   }
 
-  /** 滑出来的数字：按键音、振动和键位统计与点按这一格相同，上屏走长按选数字的同一条路径（`selectNineKeyHoldOption`：先结束组字再字面上屏）。 */
-  private typeNineKeySwipeDigit(key: NineKey): void {
-    const digit: string = NineKeyLayout.digitHint(key);
-    if (digit.length === 0) {
-      return;
-    }
-    KeyboardSession.shared.softKeyPress(KeyIdPolicy.nineKey(key.input));
+  /** flick 输入字母：沿用长按选项的字面上屏路径。 */
+  private typeNineKeyFlickCharacter(character: string): void {
+    KeyboardSession.shared.softKeyPress(KeyIdPolicy.character(character));
     KeyboardSession.shared.keyFeedback();
     KeyboardSession.shared.finishComposition();
-    KeyboardSession.shared.insert(digit);
-  }
-
-  private endNineKeySwipeFace(input: string): void {
-    if (this.nineKeySwipeKey === input) {
-      this.nineKeySwipeKey = '';
-      this.nineKeySwipeDigit = '';
-    }
-  }
-
-  /** 键面文字：这一键正滑动输入数字时画那个数字，否则画原来的键面。 */
-  private nineKeySwipeFace(input: string | undefined, face: string): string {
-    return input !== undefined && input === this.nineKeySwipeKey && this.nineKeySwipeDigit.length > 0
-      ? this.nineKeySwipeDigit : face;
+    KeyboardSession.shared.insert(character);
   }
 
   /**
    * 全拼 14 键的字母层，与 Android（`ImeLetterRows`）和 iOS（`FourteenKeyLayout`）同一张表：`QW ER TY UI OP` / `AS DF GH JK L`（不缩进）/ `[分词] ZX CV BN M [⌫]`，四行等高，总高度与 26 键相同，底行就是 26 键的 `designActionRow`。
    *
-   * 键面写两个大字母，没有角标；不画 Shift，不接滑行、角标滑动和双拼提示。点一下把这一组的首字母交给引擎（`pressGridKey`），长按弹出这一键的两个字母。
+   * 键面写两个大字母，没有角标；不画 Shift。全拼和双拼的两字母键沿 18 键双拼的规则横滑限定一个字母，点一下把这一组的首字母交给引擎（`pressGridKey`），长按弹出这一键的两个字母。
    */
   @Builder
   fourteenKeyFace() {
-    Row({ space: this.keySpacing() }) {
-      ForEach(FourteenKeyLayout.rows()[0], (key: FourteenKey) => {
-        this.fourteenKeyButton(key)
-      }, (key: FourteenKey) => key.letters + this.faceKey())
-    }
-    .width('100%')
-    .height(this.rowHeight(0))
-
-    Row({ space: this.keySpacing() }) {
-      ForEach(FourteenKeyLayout.rows()[1], (key: FourteenKey) => {
-        this.fourteenKeyButton(key)
-      }, (key: FourteenKey) => key.letters + this.faceKey())
-    }
-    .width('100%')
-    .height(this.rowHeight(1))
-
-    Row({ space: this.keySpacing() }) {
-      // 左端键拼音组字中是「分词」，送 ' 在已打的键末尾定一个音节分界；没在组字时、以及五笔 14 键一直是「符」，打开符号面板。宽度同 26 键的 Shift。
-      this.fixedKey({
-        face: this.fourteenKeySeparates() ? '分词' : '符',
-        label: this.fourteenKeySeparates() ? NineKeyLayout.separator().description
-          : KeyAccessibilityPolicy.symbolPanel(),
-        size: KeyboardMetrics.SMALL_KEY_FONT_SIZE,
-        fontWeight: FUNCTION_LABEL_WEIGHT,
-        emphasized: false,
-        special: true,
-        width: 0,
-        share: LETTER_EDGE_SHARE,
-        action: () => this.tapFourteenKeySeparator()
-      });
-      ForEach(FourteenKeyLayout.rows()[2], (key: FourteenKey) => {
-        this.fourteenKeyButton(key)
-      }, (key: FourteenKey) => key.letters + this.faceKey())
-      this.deleteKey(KeyboardMetrics.MODIFIER_WIDTH_VP, true, LETTER_EDGE_SHARE);
-    }
-    .width('100%')
-    .height(this.rowHeight(2))
+    this.fourteenKeyLetterRow(0)
+    this.fourteenKeyLetterRow(1)
+    this.fourteenKeyLetterRow(2)
 
     this.actionRow()
   }
@@ -6475,72 +6513,155 @@ struct KeyboardView {
   /** 全拼 18 键的三排组码键面；三排从同一左右边界铺开，第二排六个键平分整行（A 与 Q 左对齐、L 与 P 右对齐，与 Android、iOS 相同），第三排两端留给分词和删除。 */
   @Builder
   eighteenKeyFace() {
-    Row({ space: this.keySpacing() }) {
-      ForEach(EighteenKeyLayout.rows()[0], (key: FourteenKey) => {
-        this.eighteenKeyButton(key)
-      }, (key: FourteenKey) => key.letters + this.faceKey())
-    }
-    .width('100%').height(this.rowHeight(0))
-
-    Row({ space: this.keySpacing() }) {
-      ForEach(EighteenKeyLayout.rows()[1], (key: FourteenKey) => {
-        this.eighteenKeyButton(key)
-      }, (key: FourteenKey) => key.letters + this.faceKey())
-    }
-    .width('100%').height(this.rowHeight(1))
-
-    Row({ space: this.keySpacing() }) {
-      this.fixedKey({
-        face: this.editing.length > 0 ? '分词' : '符',
-        label: this.editing.length > 0 ? NineKeyLayout.separator().description
-          : KeyAccessibilityPolicy.symbolPanel(),
-        size: KeyboardMetrics.SMALL_KEY_FONT_SIZE,
-        fontWeight: FUNCTION_LABEL_WEIGHT,
-        emphasized: false,
-        special: true,
-        width: 0,
-        share: LETTER_EDGE_SHARE,
-        action: () => this.tapEighteenKeySeparator()
-      });
-      ForEach(EighteenKeyLayout.rows()[2], (key: FourteenKey) => {
-        this.eighteenKeyButton(key)
-      }, (key: FourteenKey) => key.letters + this.faceKey())
-      this.deleteKey(KeyboardMetrics.MODIFIER_WIDTH_VP, true, LETTER_EDGE_SHARE);
-    }
-    .width('100%').height(this.rowHeight(2))
+    this.eighteenKeyLetterRow(0)
+    this.eighteenKeyLetterRow(1)
+    this.eighteenKeyLetterRow(2)
 
     this.actionRow()
   }
 
-  /** 14 键的一个字母键：两个字母的键可以长按，L、M 只有点按。 */
+  /** 14 键每个字母键都可长按输入角标，包括单字母键。 */
+  private fourteenKeyLetterPlan(): FourteenKeyLetterWidthCell[][] {
+    return fourteenKeyLetterWidthPlan(FourteenKeyLayout.rows(),
+      fourteenKeyLetterWidthMode(this.fourteenKeyLetterWidths), LETTER_EDGE_SHARE)
+  }
+
+  private eighteenKeyLetterPlan(): FourteenKeyLetterWidthCell[][] {
+    return fourteenKeyLetterWidthPlan(EighteenKeyLayout.rows(),
+      fourteenKeyLetterWidthMode(this.fourteenKeyLetterWidths), LETTER_EDGE_SHARE)
+  }
+
   @Builder
-  fourteenKeyButton(key: FourteenKey) {
-    if (FourteenKeyLayout.holdOptions(key).length > 0) {
-      this.fourteenKeyHoldKey(key)
-    } else {
-      this.flexibleKey(this.fourteenKeyOptions(key))
+  private fourteenKeyLetterRow(rowIndex: number) {
+    LetterWidthRow({
+      cells: this.fourteenKeyLetterPlan()[rowIndex],
+      varied: this.fourteenKeyLetterWidths === 'varied',
+      spacing: this.keySpacing(),
+      rowHeight: this.rowHeight(rowIndex),
+      identity: this.faceKey(),
+      content: (cell: FourteenKeyLetterWidthCell, cellIndex: number, share: number): void => {
+        this.fourteenKeyLetterCell(cell, cellIndex, share)
+      }
+    })
+  }
+
+  @Builder
+  private fourteenKeyLetterCell(cell: FourteenKeyLetterWidthCell, cellIndex: number, share: number) {
+    if (cell.kind === 'pad' && cell.owner !== null) {
+      this.fourteenKeySpacer(share, cell.owner)
+    } else if (cell.kind === 'edge') {
+      if (share > 0) {
+        if (cellIndex === 0) {
+          this.fixedKey({
+            face: this.fourteenKeySeparates() ? '分词' : '符',
+            label: this.fourteenKeySeparates() ? NineKeyLayout.separator().description
+              : KeyAccessibilityPolicy.symbolPanel(),
+            size: KeyboardMetrics.SMALL_KEY_FONT_SIZE,
+            fontWeight: FUNCTION_LABEL_WEIGHT,
+            emphasized: false,
+            special: true,
+            width: 0,
+            share: share,
+            action: () => this.tapFourteenKeySeparator()
+          })
+        } else {
+          this.deleteKey(KeyboardMetrics.MODIFIER_WIDTH_VP, true, share)
+        }
+      }
+    } else if (cell.key !== null) {
+      this.fourteenKeyButton(cell.key, share)
     }
   }
 
   @Builder
-  eighteenKeyButton(key: FourteenKey) {
-    if (EighteenKeyLayout.holdOptions(key).length > 0) {
-      this.eighteenKeyHoldKey(key)
-    } else {
-      this.flexibleKey(this.eighteenKeyOptions(key))
+  private eighteenKeyLetterRow(rowIndex: number) {
+    LetterWidthRow({
+      cells: this.eighteenKeyLetterPlan()[rowIndex],
+      varied: this.fourteenKeyLetterWidths === 'varied',
+      spacing: this.keySpacing(),
+      rowHeight: this.rowHeight(rowIndex),
+      identity: this.faceKey(),
+      content: (cell: FourteenKeyLetterWidthCell, cellIndex: number, share: number): void => {
+        this.eighteenKeyLetterCell(cell, cellIndex, share)
+      }
+    })
+  }
+
+  @Builder
+  private eighteenKeyLetterCell(cell: FourteenKeyLetterWidthCell, cellIndex: number, share: number) {
+    if (cell.kind === 'pad' && cell.owner !== null) {
+      this.eighteenKeySpacer(share, cell.owner)
+    } else if (cell.kind === 'edge') {
+      if (cellIndex === 0) {
+        this.fixedKey({
+          face: this.editing.length > 0 ? '分词' : '符',
+          label: this.editing.length > 0 ? NineKeyLayout.separator().description
+            : KeyAccessibilityPolicy.symbolPanel(),
+          size: KeyboardMetrics.SMALL_KEY_FONT_SIZE,
+          fontWeight: FUNCTION_LABEL_WEIGHT,
+          emphasized: false,
+          special: true,
+          width: 0,
+          share: share,
+          action: () => this.tapEighteenKeySeparator()
+        })
+      } else {
+        this.deleteKey(KeyboardMetrics.MODIFIER_WIDTH_VP, true, share)
+      }
+    } else if (cell.key !== null) {
+      this.eighteenKeyButton(cell.key, share)
     }
   }
 
-  private eighteenKeyOptions(key: FourteenKey): KeyOptions {
+  @Builder
+  fourteenKeyButton(key: FourteenKey, share: number = 1) {
+    this.gridKeyHoldKey(key, false, share)
+  }
+
+  @Builder
+  eighteenKeyButton(key: FourteenKey, share: number = 1) {
+    this.gridKeyHoldKey(key, true, share)
+  }
+
+  private gridKeyFace(key: FourteenKey, eighteen: boolean): KeyOptions {
+    const hint: string | null = GridLetterHintTable.face(key.letters, eighteen, !this.english,
+      this.cornerQuotes, this.hollowBrackets);
     return {
       face: this.compactKeyFace(key),
       label: this.compactKeyDescription(key),
       swipeLetters: key.letters,
+      letterSpacing: fourteenKeyLetterSpacing(this.compactKeyFace(key)) * TOUCH_LETTER_FONT_SIZE,
+      cornerHint: hint ?? undefined,
+      showCornerHint: this.feedback.letterCornerHints,
       size: TOUCH_LETTER_FONT_SIZE,
       emphasized: false,
       width: 0,
-      action: () => this.tapEighteenKey(key)
+      action: () => this.tapGridKey(key, eighteen)
     };
+  }
+
+  @Builder
+  private gridKeyHoldKey(key: FourteenKey, eighteen: boolean, share: number = 1) {
+    Column() {
+      this.keyFace(this.gridKeyFace(key, eighteen))
+    }
+    .accessibilityText(this.compactKeyDescription(key))
+    .layoutWeight(share)
+    .height('100%')
+    .backgroundColor(this.skin.keySurfaceBackground(false))
+    .linearGradient({ angle: 180,
+      colors: [[this.skin.materialTop(), 0], [this.skin.materialBottom(), 1]] })
+    .borderRadius(this.skin.keyCornerRadius())
+    .borderWidth(this.skin.borderWidth)
+    .borderColor(this.skin.borderColor)
+    .shadow({ radius: this.skin.shadowRadius, color: this.skin.shadowColor(),
+      offsetX: 0, offsetY: this.skin.shadowOffset })
+    .stateStyles({ normal: this.keyIdleStyle, pressed: this.keyPressedStyle })
+    .animation({ duration: KEY_PRESS_MS })
+    .responseRegion(this.keyHitRegion())
+    .onTouch((event: TouchEvent): void => this.gridKeyTouch(key, eighteen, event))
+    .onClick((event: ClickEvent): void => this.gridKeys.click(key, eighteen, event.windowX, event.windowY))
+    .gesture(LongPressGesture({ duration: 500 }).onAction((): void => this.gridKeys.hold(key, eighteen)))
   }
 
   private tapEighteenKey(key: FourteenKey): void {
@@ -6558,90 +6679,27 @@ struct KeyboardView {
   }
 
   @Builder
-  eighteenKeyHoldKey(key: FourteenKey) {
-    Column() {
-      this.keyFace(this.eighteenKeyOptions(key))
-    }
-    .accessibilityText(this.compactKeyDescription(key))
-    .layoutWeight(1)
-    .height('100%')
-    .backgroundColor(this.skin.keySurfaceBackground(false))
-    .linearGradient({ angle: 180,
-      colors: [[this.skin.materialTop(), 0], [this.skin.materialBottom(), 1]] })
-    .borderRadius(this.skin.keyCornerRadius())
-    .borderWidth(this.skin.borderWidth)
-    .borderColor(this.skin.borderColor)
-    .shadow({ radius: this.skin.shadowRadius, color: this.skin.shadowColor(),
-      offsetX: 0, offsetY: this.skin.shadowOffset })
-    .stateStyles({ normal: this.keyIdleStyle, pressed: this.keyPressedStyle })
-    .animation({ duration: KEY_PRESS_MS })
-    .responseRegion(this.keyHitRegion())
-    .onTouch((event: TouchEvent): void => this.eighteenKeySwipeTouch(key, event))
-    .onClick((event: ClickEvent): void => this.clickEighteenKey(key, event))
-    .gesture(LongPressGesture().onAction(() => {
-      if (this.swipesEighteenKey() && !this.eighteenSwipes.hold(key.letters)) {
-        // 横滑已经接管这次按压，长按不再弹出字母。
-        return;
-      }
-      this.endEighteenSwipeFace(key.letters);
-      KeyboardSession.shared.softKeyPress(KeyIdPolicy.eighteenKey(key.letters));
-      this.openKeyHold(EighteenKeyLayout.holdOptions(key));
-    }))
+  private fourteenKeySpacer(share: number, owner: FourteenKey) {
+    Column()
+      .layoutWeight(share)
+      .height('100%')
+      .responseRegion(this.keyHitRegion())
+      .onClick(() => this.tapFourteenKey(owner))
   }
 
-  /** 两个字母的 18 键是否接横滑：只有双拼 18 键，全拼 18 键只点按。 */
+  @Builder
+  private eighteenKeySpacer(share: number, owner: FourteenKey) {
+    Column()
+      .layoutWeight(share)
+      .height('100%')
+      .responseRegion(this.keyHitRegion())
+      .onClick(() => this.tapEighteenKey(owner))
+  }
+
+  /** 两个字母的 14/18 键是否接横滑：全拼和双拼都接，五笔 14 键仍只点按。 */
   private swipesEighteenKey(): boolean {
-    return this.scheme.engineScheme === 'shuangpin' && this.drawsEighteenKey();
-  }
-
-  /**
-   * 双拼 18 键两个字母的键上的一次触摸（`EighteenKeySwipePolicy`）：拖动时键面画选中的字母，抬手把它以大写精确标记交给引擎；回到起点、同一键上的第二根手指和系统取消都不输入。没越过阈值的触摸交给这个键的点击。
-   */
-  private eighteenKeySwipeTouch(key: FourteenKey, event: TouchEvent): void {
-    if (!this.swipesEighteenKey()) {
-      return;
-    }
-    if (event.type === TouchType.Down) {
-      if (event.changedTouches.length > 0) {
-        const touch: TouchObject = event.changedTouches[0];
-        this.eighteenSwipes.down(key.letters, touch.id, touch.windowX, touch.windowY);
-        this.showEighteenSwipeFace(key.letters, '');
-      }
-    } else if (event.type === TouchType.Move) {
-      const moved: TouchObject[] = event.changedTouches.length > 0 ? event.changedTouches : event.touches;
-      for (const touch of moved) {
-        const selected: string | null = this.eighteenSwipes.move(key.letters, touch.id, touch.windowX, touch.windowY);
-        if (selected !== null) {
-          this.showEighteenSwipeFace(key.letters, selected);
-        }
-      }
-    } else if (event.type === TouchType.Up) {
-      if (event.changedTouches.length > 0) {
-        const touch: TouchObject = event.changedTouches[0];
-        const letter: string = this.eighteenSwipes.up(key.letters, touch.id, touch.windowX, touch.windowY);
-        this.endEighteenSwipeFace(key.letters);
-        KeyboardSession.shared.keyUp(touch.id);
-        this.typeEighteenKeyLetter(key, letter);
-      }
-    } else if (event.type === TouchType.Cancel) {
-      this.eighteenSwipes.cancel(key.letters);
-      this.endEighteenSwipeFace(key.letters);
-    }
-  }
-
-  /** 18 键的点击：全拼送整组；双拼由横滑判定这次按压是整组、精确字母还是已被横滑接管。 */
-  private clickEighteenKey(key: FourteenKey, event: ClickEvent): void {
-    if (!this.swipesEighteenKey()) {
-      this.tapEighteenKey(key);
-      return;
-    }
-    const tap: EighteenKeyTap = this.eighteenSwipes.click(key.letters, event.windowX, event.windowY);
-    if (tap.group) {
-      this.tapEighteenKey(key);
-    } else {
-      this.endEighteenSwipeFace(key.letters);
-      this.typeEighteenKeyLetter(key, tap.letter);
-    }
+    return (this.drawsFourteenKey() || this.drawsEighteenKey())
+      && (this.scheme.engineScheme === 'quanpin' || this.scheme.engineScheme === 'shuangpin');
   }
 
   /** 横滑选中的字母以大写精确标记送入当前网格；键位与点按、长按同记在这一键上。 */
@@ -6650,6 +6708,15 @@ struct KeyboardView {
       return;
     }
     KeyboardSession.shared.softKeyPress(KeyIdPolicy.eighteenKey(key.letters));
+    KeyboardSession.shared.pressGridKey(letter.charCodeAt(0));
+  }
+
+  /** 14 键横滑选中的字母以大写精确标记送入当前网格。 */
+  private typeFourteenKeyLetter(key: FourteenKey, letter: string): void {
+    if (letter.length === 0) {
+      return;
+    }
+    KeyboardSession.shared.softKeyPress(KeyIdPolicy.fourteenKey(key.letters));
     KeyboardSession.shared.pressGridKey(letter.charCodeAt(0));
   }
 
@@ -6678,17 +6745,6 @@ struct KeyboardView {
       ? this.eighteenSwipeLetter : face;
   }
 
-  private fourteenKeyOptions(key: FourteenKey): KeyOptions {
-    return {
-      face: this.compactKeyFace(key),
-      label: this.compactKeyDescription(key),
-      size: TOUCH_LETTER_FONT_SIZE,
-      emphasized: false,
-      width: 0,
-      action: () => this.tapFourteenKey(key)
-    };
-  }
-
   /** 双拼 14/18 键把微软双拼所需的分号并入 L 键；其他方案沿用共享键表的键面和读屏。 */
   private compactKeyFace(key: FourteenKey): string {
     return this.scheme.engineScheme === 'shuangpin' && key.letters === 'l' ? 'L;' : key.label;
@@ -6705,9 +6761,36 @@ struct KeyboardView {
     KeyboardSession.shared.pressGridKey(key.input.charCodeAt(0));
   }
 
+  private tapGridKey(key: FourteenKey, eighteen: boolean): void {
+    KeyboardSession.shared.softKeyPress(eighteen
+      ? KeyIdPolicy.eighteenKey(key.letters) : KeyIdPolicy.fourteenKey(key.letters));
+    KeyboardSession.shared.pressGridKey(key.input.charCodeAt(0));
+  }
+
+  /** 把 ArkUI 的触摸换成手指坐标交给 `gridKeys`。 */
+  private gridKeyTouch(key: FourteenKey, eighteen: boolean, event: TouchEvent): void {
+    const rect: HintKeyRect = {
+      left: Number(event.target.area.globalPosition.x ?? 0),
+      top: Number(event.target.area.globalPosition.y ?? 0),
+      width: Number(event.target.area.width), height: Number(event.target.area.height)
+    };
+    const changed: TouchObject[] = event.changedTouches;
+    if (event.type === TouchType.Down && changed.length > 0) {
+      this.gridKeys.down(key, eighteen, { id: changed[0].id, x: changed[0].windowX, y: changed[0].windowY }, rect);
+    } else if (event.type === TouchType.Move) {
+      const moved: TouchObject[] = changed.length > 0 ? changed : event.touches;
+      this.gridKeys.move(key, eighteen,
+        moved.map((touch: TouchObject): GridKeyPoint => ({ id: touch.id, x: touch.windowX, y: touch.windowY })), rect);
+    } else if (event.type === TouchType.Up && changed.length > 0) {
+      this.gridKeys.up(key, eighteen, { id: changed[0].id, x: changed[0].windowX, y: changed[0].windowY });
+    } else if (event.type === TouchType.Cancel) {
+      this.gridKeys.cancel(key, changed.map((touch: TouchObject): number => touch.id));
+    }
+  }
+
   private usesQuanpinSeparator(): boolean {
-    return !this.quanpinShift && KeyboardScheme.usesQuanpinSeparator(this.scheme, this.touchDesign(),
-      this.english, this.symbols, this.localMode);
+    return KeyboardScheme.usesQuanpinSeparator(this.scheme, this.touchDesign(),
+      this.english, this.symbols, this.localMode, this.quanpinShift);
   }
 
   private tapLetterShift(): void {
@@ -6737,34 +6820,6 @@ struct KeyboardView {
       return;
     }
     this.openSymbolSurface();
-  }
-
-  /** 两个字母的 14 键：点按同 `fourteenKeyOptions`，长按弹出这两个字母。 */
-  @Builder
-  fourteenKeyHoldKey(key: FourteenKey) {
-    Column() {
-      this.keyFace(this.fourteenKeyOptions(key))
-    }
-    .accessibilityText(this.compactKeyDescription(key))
-    .layoutWeight(1)
-    .height('100%')
-    .backgroundColor(this.skin.keySurfaceBackground(false))
-    .linearGradient({ angle: 180,
-      colors: [[this.skin.materialTop(), 0], [this.skin.materialBottom(), 1]] })
-    .borderRadius(this.skin.keyCornerRadius())
-    .borderWidth(this.skin.borderWidth)
-    .borderColor(this.skin.borderColor)
-    .shadow({ radius: this.skin.shadowRadius, color: this.skin.shadowColor(),
-      offsetX: 0, offsetY: this.skin.shadowOffset })
-    .stateStyles({ normal: this.keyIdleStyle, pressed: this.keyPressedStyle })
-    .animation({ duration: KEY_PRESS_MS })
-    .responseRegion(this.keyHitRegion())
-    .onClick(() => this.tapFourteenKey(key))
-    .gesture(LongPressGesture().onAction(() => {
-      // 长按也是按了这一键一次，不管最后选哪个字母。
-      KeyboardSession.shared.softKeyPress(KeyIdPolicy.fourteenKey(key.letters));
-      this.openKeyHold(FourteenKeyLayout.holdOptions(key));
-    }))
   }
 
   /**
@@ -6841,7 +6896,7 @@ struct KeyboardView {
     }
   }
 
-  /** 英文 26 键字母层在空格左边另放独立句点，空格右边仍是逗号。 */
+  /** 此刻画的是英文 26 键字母层的底行。26 键一族的标准底行不分中英文都在空格左边放句号或句点（`TouchLayoutStylePolicy.designRow`），排法不再随它变。 */
   private designEnglishPeriod(): boolean {
     return KeyboardScheme.designRowHasEnglishPeriod(this.english, this.designCommaSecondaryPeriod());
   }
@@ -7012,7 +7067,7 @@ struct KeyboardView {
   }
 
   /**
-   * 设计稿的底行，按宽度份额分配：123 1.25 | ， 1 | space 4 | 。 1 | 中 1.05 | return 1.9，即 Android 的 `KeyboardActionRow.designEntries`。中/英键放在回车左边，与经典底行的位置一致。26 键一族的字母层改为 123 1.25 | 符 1.05 | space 4 | ， 1 | 中 1.05 | return 1.9（`designCommaSecondaryPeriod`）；英文时空格左边再加句点 1，空格让到 3；14 键、大千注音保留逗号句号。中文 26 键和 14/18 键按各自的底行样式排（`designRowStyledFace`），键序与份额都在 `TouchLayoutStylePolicy.designRow`。
+   * 设计稿的底行，按宽度份额分配：123 1.25 | ， 1 | space 4 | 。 1 | 中 1.05 | return 1.9，即 Android 的 `KeyboardActionRow.designEntries`。中/英键放在回车左边，与经典底行的位置一致。26 键一族的字母层改为 123 1.25 | 符 1.05 | space 4 | ， 1 | 中 1.05 | return 1.9（`designCommaSecondaryPeriod`）；其中标准底行（英文、中文 26 键的标准样式、韩文、越南语、藏文、日语罗马字）在空格左边再加句点或句号 1，空格让到 3，各语言逐键同位置、同份额，切中/英时不跳；14 键、大千注音保留逗号句号。中文 26 键和 14/18 键按各自的底行样式排（`designRowStyledFace`），键序与份额都在 `TouchLayoutStylePolicy.designRow`。
    *
    * 键序由 `TouchLayoutStylePolicy.designRow` 给出，这里用 ForEach 按它逐个画键（`designRowItems`、`designRowKey`），每种样式都是 123，符 或 😀，空格左边的标点，空格，空格右边的标点，中/英，回车这一模板的子集。
    *
@@ -7101,7 +7156,7 @@ struct KeyboardView {
     } else if (item.slot === DesignRowSlot.COMMA) {
       this.designCommaKey(item.share)
     } else if (item.slot === DesignRowSlot.PERIOD) {
-      // 英文 26 键的句点紧挨空格左边，逗号在空格右边；其余底行的句号在空格右边。
+      // 26 键一族标准底行的句号或句点紧挨空格左边，逗号在空格右边；其余底行的句号在空格右边。
       this.designPeriodKey(item.share)
     } else if (item.slot === DesignRowSlot.SPACE) {
       this.spaceKey(true, item.share, 0);
@@ -7166,7 +7221,7 @@ struct KeyboardView {
     }))
   }
 
-  /** 设计底行的句点或句号键，点按输入，没有长按。 */
+  /** 设计底行的句点或句号键，点按走 `typePeriod`（交给 Engine 的标点路由，按键统计记 `Period`），键面随中文标点开关画 。 或 .，没有长按。 */
   @Builder
   designPeriodKey(share: number) {
     this.fixedKey({
@@ -7485,14 +7540,36 @@ struct KeyboardView {
     .responseRegion(intoGaps ? this.keyHitRegion() : this.hitRegion(0, 0, 0, 0))
     .onTouch((event: TouchEvent): void => {
       if (event.type === TouchType.Down) {
+        if (event.changedTouches.length === 0) return;
+        const touch: TouchObject = event.changedTouches[0];
+        this.backspaceFlick.down(touch.id, touch.windowX, touch.windowY);
         this.startBackspace();
+      } else if (event.type === TouchType.Move) {
+        const moved: TouchObject[] = event.changedTouches.length > 0 ? event.changedTouches : event.touches;
+        for (const touch of moved) {
+          const action: BackspaceFlickAction = this.backspaceFlick.move(
+            touch.id, touch.windowX, touch.windowY);
+          if (action !== BackspaceFlickAction.NONE) {
+            // 一次触摸只做 flick；不能让已经开始的长按连删和 flick 叠加。
+            this.cancelBackspace();
+          }
+        }
       } else if (event.type === TouchType.Up) {
         for (const touch of event.changedTouches) {
+          const tracked: boolean = this.backspaceFlick.tracking(touch.id);
+          const action: BackspaceFlickAction = this.backspaceFlick.up(touch.id);
+          if (!tracked) continue;
           KeyboardSession.shared.keyUp(touch.id);
+          if (action !== BackspaceFlickAction.NONE) {
+            this.cancelBackspace();
+            KeyboardSession.shared.flickBackspace(action);
+          } else {
+            this.finishBackspace();
+          }
         }
-        this.finishBackspace();
       } else if (event.type === TouchType.Cancel) {
         this.cancelBackspace();
+        this.backspaceFlick.cancel();
       }
     })
   }
@@ -7966,10 +8043,7 @@ struct KeyboardView {
   }
 
   /**
-   * Saves whatever the system clipboard holds now.
-   *
-   * Nothing is captured in the background. An input method that quietly recorded every copy would be
-   * collecting the user's text without being asked, so this happens only when the button is pressed.
+   * 显式保存当前正文；开启历史且已获系统权限时，键盘可见期间另由系统变化监听采集。
    */
   private captureClipboard(): void {
     if (!this.clipboardEnabled) {
@@ -12093,7 +12167,7 @@ struct KeyboardView {
     .width('100%')
     .height('100%')
     .padding({ left: this.adjustFrame().left, right: this.adjustFrame().right, bottom: this.adjustFrame().lift })
-    .hitTestBehavior(HitTestMode.Block)
+    .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY)
   }
 
   /** 四角的直角括号，标出键盘外框；不接触摸，读屏跳过。 */

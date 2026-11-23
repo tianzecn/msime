@@ -19,6 +19,8 @@ import app.msime.android.KeyboardSkin;
 import app.msime.android.ViewPolicy;
 import app.msime.android.AndroidLocalSettings;
 import app.msime.android.AppEdition;
+import app.msime.android.FourteenKeyLayout;
+import app.msime.android.FourteenKeyLetterWidths;
 import app.msime.android.JsonPolicy;
 import app.msime.android.NineKeySidebarPolicy;
 import app.msime.android.SchemePreferences;
@@ -111,7 +113,8 @@ public final class KeyboardPreview extends View {
             preferences.optBoolean(TouchKeyStyle.SYMBOL_FIRST_PREFERENCE, false),
             swap,
             NineKeySidebarPolicy.fromPreference(preferences.opt(NineKeySidebarPolicy.LETTER_PREFERENCE)),
-            TouchKeyStyle.languageLeft(preferences.opt(TouchKeyStyle.LANGUAGE_KEY_SIDE_PREFERENCE)));
+            TouchKeyStyle.languageLeft(preferences.opt(TouchKeyStyle.LANGUAGE_KEY_SIDE_PREFERENCE)),
+            FourteenKeyLetterWidths.Mode.parse(JsonPolicy.strictString(preferences.opt(FourteenKeyLetterWidths.PREFERENCE))));
     }
 
     /** 圆角半径（dp）；默认 16，社区皮肤卡上的小预览用 6，与外面那圈描边对齐。 */
@@ -275,11 +278,13 @@ public final class KeyboardPreview extends View {
             float y = top + r * (rowHeight + gap);
             float total = 0;
             for (KeyLayoutStylesPolicy.Key cell : row) total += cell.weight();
-            // 和键盘的 LinearLayout 一样按份额铺满整行；跨两行的回车画成一整块，被它盖住的格和 18 键的缩进只占宽度。
-            float unit = (w - pad * 2 - gap * (row.size() - 1)) / total;
-            float x = pad;
+            // 和键盘一样先按份额切格（KeyCellEdges），键宽是格宽减一个键距，各行同一列的边对齐；跨两行的回车画成一整块，被它盖住的格和 18 键的缩进只占宽度。
+            float span = w - pad * 2 + gap;
+            float prefix = 0;
             for (KeyLayoutStylesPolicy.Key cell : row) {
-                float width = unit * cell.weight();
+                float x = pad + span * prefix / total;
+                prefix += cell.weight();
+                float width = pad + span * prefix / total - gap - x;
                 if (cell.rows() > 0) {
                     float height = cell.rows() * rowHeight + (cell.rows() - 1) * gap;
                     boolean space = KeyLayoutStylesPolicy.SPACE.equals(cell.id());
@@ -293,7 +298,6 @@ public final class KeyboardPreview extends View {
                             drawKey(canvas, cell, stack.get(index), x, y + index * (item + gap), width, item, radius, s);
                     }
                 }
-                x += width + gap;
             }
         }
         canvas.restoreToCount(saved);
@@ -310,8 +314,11 @@ public final class KeyboardPreview extends View {
         if (label.isEmpty()) return;
         boolean space = KeyLayoutStylesPolicy.SPACE.equals(cell.id());
         paint.setColor(action ? returnLabel() : space ? secondary() : ink());
+        // 14/18 键双字母键面与键盘同样的字距（#11051）；画完复原，同一支画笔还画候选条的文字。
+        paint.setLetterSpacing(FourteenKeyLayout.faceLetterSpacing(label));
         fitText(label, DimensionPolicy.floatPixels(getContext(), label.length() > 2 ? 10 : 13) * s, key);
         Paint.FontMetrics metrics = paint.getFontMetrics();
         canvas.drawText(label, key.centerX(), key.centerY() - (metrics.ascent + metrics.descent) / 2f, paint);
+        paint.setLetterSpacing(0f);
     }
 }

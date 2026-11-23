@@ -91,6 +91,36 @@ fn exported(preferences: &Preferences) -> BTreeMap<String, AccountPreferenceValu
     export_harmony_settings(preferences, Some(&feedback())).unwrap()
 }
 
+/// 跨平台键和本平台旧键同时在云端时以跨平台键为准，与 Android、iOS 相同；文档里没有跨平台键时才退回本平台键。
+#[test]
+fn nine_key_flick_threshold_prefers_the_shared_key_over_the_harmony_key() {
+    let schema = full_schema();
+    let applied = apply(
+        &Preferences::default(),
+        &[
+            (
+                "input.nine_key_flick_threshold",
+                AccountPreferenceValue::Integer(20),
+            ),
+            (
+                "platform.harmony.nine_key_flick_threshold",
+                AccountPreferenceValue::Integer(30),
+            ),
+        ],
+        &schema,
+    );
+    assert_eq!(applied.preferences.touch_nine_key_flick_threshold, 20);
+    let applied = apply(
+        &Preferences::default(),
+        &[(
+            "platform.harmony.nine_key_flick_threshold",
+            AccountPreferenceValue::Integer(30),
+        )],
+        &schema,
+    );
+    assert_eq!(applied.preferences.touch_nine_key_flick_threshold, 30);
+}
+
 #[test]
 fn export_maps_this_hosts_preferences_under_its_own_namespace() {
     let mut local = Preferences {
@@ -102,6 +132,7 @@ fn export_maps_this_hosts_preferences_under_its_own_namespace() {
         touch_keyboard_layout: TouchKeyboardLayout::NineKey,
         global_theme: GlobalTheme::Night,
         touch_key_spacing_tenths: 40,
+        touch_fourteen_key_letter_widths: crate::preferences::TouchFourteenKeyLetterWidths::Varied,
         ..Preferences::default()
     };
     local.frequency.mode = FrequencyMode::Linear;
@@ -137,6 +168,10 @@ fn export_maps_this_hosts_preferences_under_its_own_namespace() {
         string("dusk")
     );
     assert_eq!(values[HARMONY_KEYBOARD_LAYOUT], string("nine_key"));
+    assert_eq!(
+        values["platform.harmony.fourteen_key_letter_widths"],
+        string("varied")
+    );
     assert_eq!(
         values["platform.harmony.touch_key_spacing_tenths"],
         AccountPreferenceValue::Integer(40)
@@ -176,6 +211,7 @@ fn export_maps_this_hosts_preferences_under_its_own_namespace() {
             "custom_candidate_skin_dark",
             "custom_keyboard_skin",
             "custom_theme_base",
+            "fourteen_key_letter_widths",
             "fourteen_key_style",
             "global_theme",
             "haptic_strength",
@@ -184,6 +220,7 @@ fn export_maps_this_hosts_preferences_under_its_own_namespace() {
             "keyboard_layout",
             "language_key_side",
             "nine_key_digit_symbols",
+            "nine_key_flick_threshold",
             "nine_key_style",
             "nine_key_swipe",
             "nine_key_symbols",
@@ -608,6 +645,10 @@ fn a_value_this_host_has_no_meaning_for_skips_only_its_key() {
         (
             "platform.harmony.fourteen_key_style",
             string("comma_period"),
+        ),
+        (
+            "platform.harmony.fourteen_key_letter_widths",
+            string("split"),
         ),
         ("platform.harmony.nine_key_style", string("long_space")),
         ("platform.harmony.number_pad_space", string("space_in_grid")),
@@ -1106,6 +1147,7 @@ fn every_exported_key_round_trips() {
         touch_shuangpin_key_hints: !Preferences::default().touch_shuangpin_key_hints,
         touch_twenty_six_key_style: TouchTwentySixKeyStyle::Emoji,
         touch_fourteen_key_style: TouchFourteenKeyStyle::LongSpace,
+        touch_fourteen_key_letter_widths: crate::preferences::TouchFourteenKeyLetterWidths::Varied,
         touch_nine_key_style: TouchNineKeyStyle::Emoji,
         touch_number_row: !Preferences::default().touch_number_row,
         touch_twenty_six_symbol_first: !Preferences::default().touch_twenty_six_symbol_first,
@@ -1167,9 +1209,11 @@ fn split_keyboard_switch_syncs_under_the_harmony_key_and_its_bounds_stay_local()
         AccountPreferenceValue::Boolean(false)
     );
     assert!(!settings.contains_key("platform.android.split_keyboard"));
-    assert!(settings.keys().all(|key| !key.contains("threshold")
+    assert!(settings.keys().all(|key| (!key.contains("threshold")
         && !key.contains("gap")
-        && !key.contains("portrait")));
+        && !key.contains("portrait"))
+        || key == "platform.harmony.nine_key_flick_threshold"
+        || key == "input.nine_key_flick_threshold"));
 
     let local = Preferences::default();
     let applied = apply(

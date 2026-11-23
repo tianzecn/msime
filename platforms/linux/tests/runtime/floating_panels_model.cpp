@@ -1,6 +1,7 @@
 #include "../src/overlay/FloatingPanelColors.h"
 #include "../src/overlay/FloatingToolbar.h"
 #include "../src/overlay/FloatingToolbarModel.h"
+#include "../src/overlay/FloatingToolbarPlatform.h"
 #include "../src/overlay/ShuangpinKeymapModel.h"
 
 #include <unistd.h>
@@ -124,6 +125,15 @@ void toolbar_config() {
   assert(!host::floating_toolbar_config(Json{{"floating_toolbar", {{"enabled", false}}}}, true, true).enabled);
 }
 
+void toolbar_platform() {
+  // Xwayland 不是纯 X11：override-redirect 窗口仍可能被合成器当成新顶层窗口。
+  assert(host::floating_toolbar_should_use_x11(nullptr, ":0"));
+  assert(host::floating_toolbar_should_use_x11("", ":0"));
+  assert(!host::floating_toolbar_should_use_x11("wayland-0", ":0"));
+  assert(!host::floating_toolbar_should_use_x11("wayland-0", nullptr));
+  assert(!host::floating_toolbar_should_use_x11(nullptr, nullptr));
+}
+
 void toolbar_faces() {
   host::FloatingToolbarState state;
   state.scheme_title = "全拼";
@@ -225,6 +235,8 @@ void toolbar_geometry() {
          "/state/msime-client/floating-toolbar-position.json");
   assert(host::floating_toolbar_position_path("relative", "/home/user", "msime-client") ==
          "/home/user/.local/state/msime-client/floating-toolbar-position.json");
+  assert(host::floating_toolbar_position_path("/state", "/home/user", "msime-client", true) ==
+         "/state/msime-client/floating-toolbar-wayland-position.json");
   assert(!host::floating_toolbar_position_path(nullptr, nullptr, "msime-client"));
   const auto parsed = host::parse_floating_toolbar_position(host::serialize_floating_toolbar_position({-30, 640}));
   assert(parsed && parsed->x == -30 && parsed->y == 640);
@@ -450,6 +462,7 @@ void controller() {
 int main() {
   keymap_rules();
   toolbar_config();
+  toolbar_platform();
   toolbar_faces();
   toolbar_geometry();
   colors();

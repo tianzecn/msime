@@ -55,6 +55,8 @@ extern BOOL (*MSIMEInputModeEnabledProbe)(NSString *identifier);
 @property(nonatomic) BOOL inputModeHUD;
 /// 在菜单栏放一个状态项常驻显示当前输入模式（共享偏好 `input_mode_status_item`），没有共享值也没有本机值时不显示。
 @property(nonatomic) BOOL inputModeStatusItem;
+/// 在系统输入源菜单和切换条中使用模式字形（共享偏好 `input_mode_glyph_icons`），默认保留水杉品牌图标。
+@property(nonatomic) BOOL inputModeGlyphIcons;
 /// 候选窗和悬浮工具栏左端是否画水杉 logo（共享偏好 `show_app_logo`）。没有共享值也没有本机值时按新装处理，不画。
 @property(nonatomic) BOOL showsAppLogo;
 /// 候选窗首行是否显示「全拼 · 中 · 简」状态和右侧水杉枝叶装饰（共享偏好 `show_candidate_status`）。
@@ -160,9 +162,13 @@ extern BOOL (*MSIMEInputModeEnabledProbe)(NSString *identifier);
 @property(nonatomic, readonly) msime::mac::ToggleChord punctuationToggleChord;
 /// 自定义语音开始／结束热键；缺省不绑定，固定语音键由原有偏好独立控制。
 @property(nonatomic, readonly) msime::mac::ToggleChord voiceInputToggleChord;
+@property(nonatomic, copy) NSString *quickPhraseHotkey;
+@property(nonatomic, readonly) msime::mac::ToggleChord quickPhraseToggleChord;
 @property(nonatomic) BOOL traditionalOutput;
 /// OpenCC 繁体变体编号：0 `s2t`、1 `s2tw`、2 `s2twp`，来自共享偏好 `traditional_chinese_variant`。缺省 0。菜单、工具栏和 Ctrl+Shift+F 只翻转 `traditionalOutput`，不改这一项。
 @property(nonatomic, readonly) uint32_t traditionalChineseVariant;
+/// 粤拼和粤语双拼的简体输出（共享偏好 `cantonese_simplified_output`），缺省为关；只有当前方案是粤拼时由菜单和工具栏切换。
+@property(nonatomic) BOOL cantoneseSimplifiedOutput;
 @property(nonatomic) BOOL fullWidthInput;
 @property(nonatomic) BOOL chinesePunctuation;
 /// The punctuation and width the active application is typing with. They start from the saved `chinesePunctuation` / `fullWidthInput` and the toggles (toolbar, Ctrl+., Ctrl+Shift+Space, Option+Shift+H) change only the active app, in memory: setting them never writes defaults or posts MSIMEAppearanceDidChangeNotification.

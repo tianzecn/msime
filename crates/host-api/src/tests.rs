@@ -4,6 +4,7 @@
 
 use super::*;
 
+mod ai_pinyin_alignment;
 mod bilingual_glide_selection;
 mod deferred_candidate_identity;
 mod local_translation;
@@ -1029,6 +1030,36 @@ fn traditional_conversion_boundary_returns_text_or_null() {
 }
 
 #[test]
+fn traditional_to_simplified_conversion_boundary_returns_text_or_null() {
+    let convert = |bytes: &[u8]| {
+        // 安全性：切片的生命周期覆盖调用过程。
+        let raw = unsafe { msime_client_traditional_to_simplified(bytes.as_ptr(), bytes.len()) };
+        if raw.is_null() {
+            return None;
+        }
+        // 安全性：非空结果是本库拥有的 NUL 结尾字符串。
+        let text = unsafe { std::ffi::CStr::from_ptr(raw) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        // 安全性：结果只释放一次。
+        unsafe { msime_client_string_free(raw) };
+        Some(text)
+    };
+    assert_eq!(convert("頭髮".as_bytes()).as_deref(), Some("头发"));
+    assert_eq!(convert(b"").as_deref(), Some(""));
+    assert_eq!(convert(b"\xff\xfe"), None);
+    assert_eq!(convert(b"a\0b"), None);
+    // 安全性：空指针属于接口契约覆盖的输入。
+    assert!(unsafe { msime_client_traditional_to_simplified(std::ptr::null(), 4) }.is_null());
+    let fixture = b"fixture";
+    assert!(
+        unsafe { msime_client_traditional_to_simplified(fixture.as_ptr(), (1 << 20) + 1) }
+            .is_null()
+    );
+}
+
+#[test]
 fn traditional_variant_conversion_boundary_selects_the_configuration() {
     let convert = |bytes: &[u8], variant: u32| {
         // SAFETY: the slice outlives the call.
@@ -1046,6 +1077,9 @@ fn traditional_variant_conversion_boundary_selects_the_configuration() {
         unsafe { msime_client_string_free(raw) };
         Some(text)
     };
+    assert_eq!(convert("吃".as_bytes(), 0).as_deref(), Some("喫"));
+    assert_eq!(convert("吃".as_bytes(), 1).as_deref(), Some("吃"));
+    assert_eq!(convert("吃".as_bytes(), 2).as_deref(), Some("吃"));
     assert_eq!(
         convert("软件里面".as_bytes(), 0).as_deref(),
         Some("軟件裏面")
@@ -2632,6 +2666,65 @@ fn nine_key_shuangpin_layout(request: Value) -> Value {
     read(unsafe { msime_client_nine_key_shuangpin_layout(request.as_ptr(), request.len()) })
 }
 
+fn shuangpin_custom_layout(request: Value) -> Value {
+    let request = request.to_string();
+    read(unsafe { msime_client_shuangpin_custom_layout(request.as_ptr(), request.len()) })
+}
+
+#[test]
+fn shuangpin_custom_layouts_share_tables_problems_and_key_hints() {
+    let xiaohe = shuangpin_custom_layout(json!({ "profile": "xiaohe" }));
+    assert_eq!(xiaohe["ok"], true, "{xiaohe}");
+    let value = &xiaohe["value"];
+    assert_eq!(value["effective"], "xiaohe");
+    assert_eq!(value["table"]["finals"]["ing"], "k");
+    assert_eq!(value["keys"][0]["key"], "Q");
+    assert_eq!(value["keys"].as_array().unwrap().len(), 26);
+
+    let mut table = custom_shuangpin_table();
+    table.finals.remove("iong");
+    let broken = shuangpin_custom_layout(json!({ "profile": "custom", "table": table }));
+    assert_eq!(broken["value"]["effective"], "xiaohe", "{broken}");
+    assert_eq!(broken["value"]["problem"]["kind"], "missing_unit");
+
+    let valid = shuangpin_custom_layout(json!({
+        "profile": "custom",
+        "table": custom_shuangpin_table()
+    }));
+    assert_eq!(valid["value"]["effective"], "custom", "{valid}");
+    assert_eq!(valid["value"]["problem"], Value::Null);
+    assert_eq!(valid["value"]["keys"][0]["key"], "Q");
+
+    // 只有零声母用到 `;` 的表：`;` 键也要有提示，键盘才会显示这个键。
+    let mut zero_semicolon = builtin_shuangpin_custom_profile(ShuangpinProfile::Xiaohe).unwrap();
+    zero_semicolon
+        .zero_initials
+        .insert("eng".into(), "e;".into());
+    assert!(!zero_semicolon.finals.values().any(|key| key == ";"));
+    let zero_semicolon =
+        shuangpin_custom_layout(json!({ "profile": "custom", "table": zero_semicolon }));
+    assert_eq!(
+        zero_semicolon["value"]["effective"], "custom",
+        "{zero_semicolon}"
+    );
+    let semicolon = zero_semicolon["value"]["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|face| face["key"] == ";")
+        .unwrap_or_else(|| panic!("no ; key face: {zero_semicolon}"));
+    assert_eq!(semicolon["hint"], "eng");
+
+    assert_eq!(
+        shuangpin_custom_layout(json!({ "profile": "unknown" }))["ok"],
+        false
+    );
+    assert_eq!(
+        shuangpin_custom_layout(json!({ "profile": "xiaohe", "extra": 1 }))["ok"],
+        false
+    );
+}
+
 /// 键面和编辑器从同一个接口取表：内置方案给出它的表和键面；自定义表给出问题的位置，不能用时键面是回退到的米旮旯 3；不认识的方案名报错。
 #[test]
 fn nine_key_shuangpin_layouts_give_tables_problems_and_key_faces() {
@@ -3512,12 +3605,12 @@ fn korean_hanja_conversion_crosses_the_host_boundary() {
     assert!(refused["value"]["commit"].is_null());
     assert_eq!(refused["value"]["view"]["preedit"], "ㄱ");
 
-    // 17 和 18 是整句改字的光标键，韩文里进不了改字，与字母光标键一样写出音节；19 是宿主自己上屏后的取消（MSIME_CANCEL_AFTER_HOST_COMMIT），20 是宿主替失焦结束组字（MSIME_FINISH_ON_FOCUS_LOSS），是导航命令前的最后一个，下一个编号仍未定义。
+    // 17 和 18 是整句改字的光标键，韩文里进不了改字，与字母光标键一样写出音节；19 是宿主自己上屏后的取消（MSIME_CANCEL_AFTER_HOST_COMMIT），20 是宿主替失焦结束组字（MSIME_FINISH_ON_FOCUS_LOSS），21 是快捷短语入口；导航命令前的 99 仍未定义。
     let left = read(msime_client_command(handle, 17));
     assert_eq!(left["value"]["handled"], false);
     assert_eq!(left["value"]["commit"], "ㄱ");
     assert_eq!(
-        read(msime_client_command(handle, 21))["error"],
+        read(msime_client_command(handle, 99))["error"],
         "unknown input command"
     );
     read(msime_client_destroy(handle));
@@ -3882,6 +3975,46 @@ fn a_malformed_glide_request_fails_without_touching_the_session() {
         false
     );
     assert_eq!(read(msime_client_view(handle))["value"]["editing_text"], "");
+    read(msime_client_destroy(handle));
+}
+
+/// 全拼九键打错键、整串切不成音节时，`View.nine_key_reading` 仍然非空、没有数字，去掉 `'` 后一位对一个已按的键、字母印在那个键上。三端宿主对非空读音原样显示并逐位对上按键，读音为空或带数字时只能退回去画整串数字。
+#[test]
+fn a_mistyped_nine_key_run_still_reads_as_letters_across_the_host_boundary() {
+    const KEY_LETTERS: [&str; 10] = [
+        "", "", "abc", "def", "ghi", "jkl", "mno", "pqrs", "tuv", "wxyz",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let preferences = Preferences {
+        touch_keyboard_layout: TouchKeyboardLayout::NineKey,
+        ..chinese_preferences()
+    };
+    let handle = test_host_with_pinyin_fixture(dir.path(), preferences);
+    read(msime_client_focus(handle, true));
+    assert_eq!(read(msime_client_view(handle))["value"]["nine_key"], true);
+    // 64426 是夹具里的 ni'hao；末尾多按两个 7、中间多按一个 7、第一键按错，三种都切不成音节。
+    for keys in ["6442677", "64742664426", "7764426644267"] {
+        let mut typed = Value::Null;
+        for (count, &key) in keys.as_bytes().iter().enumerate() {
+            typed = read(msime_client_character(handle, key, false));
+            assert_eq!(typed["value"]["handled"], true, "{typed}");
+            // 每按一键都成立，不只是打完之后。
+            let view = &typed["value"]["view"];
+            let reading = view["nine_key_reading"].as_str().unwrap();
+            let letters: Vec<u8> = reading.bytes().filter(|&byte| byte != b'\'').collect();
+            assert_eq!(letters.len(), count + 1, "{keys}: {reading}");
+            for (&letter, &pressed) in letters.iter().zip(keys.as_bytes()) {
+                assert!(
+                    KEY_LETTERS[usize::from(pressed - b'0')]
+                        .as_bytes()
+                        .contains(&letter),
+                    "{keys}: {reading}"
+                );
+            }
+        }
+        assert_eq!(typed["value"]["view"]["editing_text"], keys, "{typed}");
+        read(msime_client_command(handle, 3));
+    }
     read(msime_client_destroy(handle));
 }
 
@@ -7217,6 +7350,42 @@ fn try_preferences_reader_reports_contention_without_defaults() {
 
 #[test]
 #[cfg(not(target_os = "android"))]
+fn load_preferences_reports_unknown_keys_without_values_and_only_once() {
+    let _sink = capture_diagnostics();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_str().unwrap();
+    let document = directory.path().join("preferences.json");
+    let mut value =
+        serde_json::to_value(msime_client_core::preferences::PreferencesSnapshot::default())
+            .unwrap();
+    value["preferences"]["synthetic_unknown_preferences_path"] = "synthetic-secret".into();
+    std::fs::write(&document, serde_json::to_vec(&value).unwrap()).unwrap();
+
+    let first = read(unsafe { msime_client_load_preferences(path.as_ptr(), path.len()) });
+    assert_eq!(first["ok"], true, "{first}");
+    let reports = captured_diagnostics("synthetic_unknown_preferences_path");
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(!reports[0].contains("synthetic-secret"), "{reports:?}");
+
+    let second = read(unsafe { msime_client_load_preferences(path.as_ptr(), path.len()) });
+    assert_eq!(second["ok"], true, "{second}");
+    assert_eq!(
+        captured_diagnostics("synthetic_unknown_preferences_path").len(),
+        1
+    );
+
+    value["preferences"]["synthetic_second_unknown_path"] = true.into();
+    std::fs::write(&document, serde_json::to_vec(&value).unwrap()).unwrap();
+    let third = read(unsafe { msime_client_load_preferences(path.as_ptr(), path.len()) });
+    assert_eq!(third["ok"], true, "{third}");
+    assert_eq!(
+        captured_diagnostics("synthetic_unknown_preferences_path").len(),
+        2
+    );
+}
+
+#[test]
+#[cfg(not(target_os = "android"))]
 fn recover_preferences_backs_up_malformed_documents_only() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().to_str().unwrap();
@@ -8975,6 +9144,8 @@ fn start_settled_rerank_without_a_model_finishes_on_the_caller() {
     assert_eq!(result["value"]["moved"], false);
     assert_eq!(result["value"]["current"], true);
     assert!(result["value"].get("view").is_none());
+    // 没挂延后到停顿的模型：宿主照落定重排的节奏等 150 ms 再起跑。
+    assert_eq!(result["value"]["deferred"], false);
 
     let missing = read(msime_client_poll_settled_rerank(handle, 0, true));
     assert_eq!(missing["value"]["status"], "done");
@@ -9110,7 +9281,7 @@ fn the_session_scorer_primes_the_context_off_the_keystroke() {
     }
 }
 
-/// 跑不进逐键预算的 ONNX 模型只在停顿时重解的宿主（鸿蒙，HostOptions 的 `pause_rerank`）上延后到停顿；只挂按键的宿主照旧，超过逐键上限就不挂。
+/// ONNX 模型只在停顿时重解的宿主（鸿蒙、安卓的键盘和 macOS 输入法，HostOptions 的 `pause_rerank`）上延后到停顿：手机上是跑不进逐键预算的，桌面上一律延后；只挂按键的宿主照旧，超过逐键上限就不挂。
 #[cfg(feature = "onnx-rerank")]
 #[test]
 fn only_a_pausing_host_defers_a_model_too_slow_for_keys() {
@@ -9118,8 +9289,22 @@ fn only_a_pausing_host_defers_a_model_too_slow_for_keys() {
     let slow = ffi::PAUSE_HOST_KEYSTROKE_PAGE_MS + 1.0;
     let fast = ffi::PAUSE_HOST_KEYSTROKE_PAGE_MS;
     assert!(defers_to_pause(RerankerMount::KeystrokeOrPause, slow));
-    assert!(!defers_to_pause(RerankerMount::KeystrokeOrPause, fast));
+    // 桌面上停顿时重解的宿主不看一页的自测，总是延后：一页自测在桌面上预测不了真实的逐键开销。手机上一页够快就挂在按键上。
+    let desktop = cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ));
+    assert_eq!(
+        defers_to_pause(RerankerMount::KeystrokeOrPause, fast),
+        desktop
+    );
+    assert_eq!(
+        defers_to_pause(RerankerMount::KeystrokeOrPause, 0.0),
+        desktop
+    );
     assert!(!defers_to_pause(RerankerMount::Keystroke, slow));
+    assert!(!defers_to_pause(RerankerMount::Keystroke, 0.0));
     assert!(!defers_to_pause(RerankerMount::Off, slow));
     // 停顿时重解的宿主对加载放得更宽：设备刚装完应用、忙的那一刻自测会超过逐键上限。
     const { assert!(ffi::PAUSE_RERANK_LIMIT_MS > ffi::KEYSTROKE_RERANK_LIMIT_MS) };
@@ -9702,95 +9887,109 @@ fn settle_keyboard_reranker(handle: u64) {
     });
 }
 
-/// The keyboard model runs inside every keystroke, so it is attached only while `neural_keyboard` (整句联想「增强」) is on: attached on the default 增强, dropped when the user picks 标准, attached again when the switch turns back on. It is attached to the runtime alone; the Engine's own keyboard-model rerank stays off throughout. It takes the real model from `MSIME_EVAL_RESOURCES` or `MSIME_NEURAL_MODEL_DIR` as the Engine's model tests do, and without one a tiny context-free model (`write_context_free_sentence_model`), so CI, which has no model, still checks that session creation and every preference update use `keyboard_reranker_enabled`.
+/// 默认「增强」与重新打开开关时都遵守逐键预算；「标准」和镜像会话始终不挂载，引擎层的键盘模型始终关闭。最小有效模型覆盖可挂载的开关路径；提供真实模型时保留相同的出厂设置，并核对会话挂载与设备校准结论一致。
 #[test]
 fn keyboard_reranker_follows_the_keyboard_model_switch() {
     let synthetic = tempfile::tempdir().unwrap();
-    let model = ["MSIME_EVAL_RESOURCES", "MSIME_NEURAL_MODEL_DIR"]
+    let model = synthetic.path().join(ffi::SENTENCE_MODEL_FILE);
+    write_context_free_sentence_model(&model);
+    let mut models = vec![(model, true)];
+    if let Some(model) = ["MSIME_EVAL_RESOURCES", "MSIME_NEURAL_MODEL_DIR"]
         .into_iter()
         .filter_map(std::env::var_os)
         .map(|directory| std::path::PathBuf::from(directory).join(ffi::SENTENCE_MODEL_FILE))
         .find(|path| path.is_file())
-        .unwrap_or_else(|| {
-            let path = synthetic.path().join(ffi::SENTENCE_MODEL_FILE);
-            write_context_free_sentence_model(&path);
-            path
-        });
-    let create_with = |root: &std::path::Path, preferences: &Preferences, extra: Value| {
-        let path = |name| {
-            let path = root.join(name);
-            std::fs::create_dir_all(&path).unwrap();
-            path
+    {
+        assert!(
+            ffi::sentence_model("", model.to_str()).is_some(),
+            "真实模型必须能够加载：{}",
+            model.display()
+        );
+        // 同一路径的校准结果会缓存，会话必须遵守它；超过预算时默认增强也不能强行挂载。
+        let expected_attached =
+            ffi::bundled_keyboard_reranker("", model.to_str(), ffi::KEYSTROKE_RERANK_LIMIT_MS)
+                .is_some();
+        models.push((model, expected_attached));
+    }
+    for (model, expected_attached) in models {
+        let create_with = |root: &std::path::Path, preferences: &Preferences, extra: Value| {
+            let path = |name| {
+                let path = root.join(name);
+                std::fs::create_dir_all(&path).unwrap();
+                path
+            };
+            let mut options = json!({ "api_version": 1, "resources": path("resources"), "user_data": path("user"), "cache": path("cache"), "dictionaries": path("dictionaries"), "sentence_model": model, "preferences": preferences });
+            for (key, value) in extra.as_object().unwrap() {
+                options[key] = value.clone();
+            }
+            let options = options.to_string();
+            let created = read(unsafe { msime_client_create(options.as_ptr(), options.len()) });
+            assert_eq!(created["ok"], true, "{created}");
+            created["value"]["session"].as_u64().unwrap()
         };
-        let mut options = json!({ "api_version": 1, "resources": path("resources"), "user_data": path("user"), "cache": path("cache"), "dictionaries": path("dictionaries"), "sentence_model": model, "preferences": preferences });
-        for (key, value) in extra.as_object().unwrap() {
-            options[key] = value.clone();
-        }
-        let options = options.to_string();
-        let created = read(unsafe { msime_client_create(options.as_ptr(), options.len()) });
-        assert_eq!(created["ok"], true, "{created}");
-        created["value"]["session"].as_u64().unwrap()
-    };
-    let create = |root: &std::path::Path, preferences: &Preferences| {
-        create_with(root, preferences, json!({}))
-    };
-    // 挂没挂 runtime 的逐键重排器；引擎那层键盘模型在任何时候都不打开。
-    let attached = |handle: u64| {
-        settle_keyboard_reranker(handle);
+        let create = |root: &std::path::Path, preferences: &Preferences| {
+            create_with(root, preferences, json!({}))
+        };
+        // 挂没挂 runtime 的逐键重排器；引擎那层键盘模型在任何时候都不打开。
+        let attached = |handle: u64| {
+            settle_keyboard_reranker(handle);
+            SESSIONS.with(|sessions| {
+                let session = &sessions.borrow()[&handle];
+                assert!(!session.options.sentence_association.neural_keyboard);
+                session.runtime.has_reranker()
+            })
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut preferences = chinese_preferences();
+        assert!(preferences.sentence_association.neural_keyboard);
+        let handle = create(directory.path(), &preferences);
+        // 会话建立时不等模型加载：逐键重排器在后台挂，挂好之前 runtime 上什么都没挂（#10743）。
         SESSIONS.with(|sessions| {
             let session = &sessions.borrow()[&handle];
-            assert!(!session.options.sentence_association.neural_keyboard);
-            session.runtime.has_reranker()
-        })
-    };
+            assert!(session.keyboard_reranker_loading.is_some());
+            assert!(!session.runtime.has_reranker());
+        });
+        assert_eq!(
+            attached(handle),
+            expected_attached,
+            "默认增强的挂载结果必须符合逐键预算：{}",
+            model.display()
+        );
 
-    let directory = tempfile::tempdir().unwrap();
-    let mut preferences = chinese_preferences();
-    assert!(preferences.sentence_association.neural_keyboard);
-    let handle = create(directory.path(), &preferences);
-    // 会话建立时不等模型加载：逐键重排器在后台挂，挂好之前 runtime 上什么都没挂（#10743）。
-    SESSIONS.with(|sessions| {
-        let session = &sessions.borrow()[&handle];
-        assert!(session.keyboard_reranker_loading.is_some());
-        assert!(!session.runtime.has_reranker());
-    });
-    assert!(
-        attached(handle),
-        "the default 增强 attaches the keyboard model when the session opens"
-    );
+        preferences.sentence_association.neural_keyboard = false;
+        assert_eq!(update(handle, 1, &preferences)["value"]["deferred"], false);
+        assert!(!attached(handle));
 
-    preferences.sentence_association.neural_keyboard = false;
-    assert_eq!(update(handle, 1, &preferences)["value"]["deferred"], false);
-    assert!(!attached(handle));
+        preferences.sentence_association.neural_keyboard = true;
+        assert_eq!(update(handle, 2, &preferences)["value"]["deferred"], false);
+        assert_eq!(attached(handle), expected_attached);
+        assert_eq!(read(msime_client_destroy(handle))["ok"], true);
 
-    preferences.sentence_association.neural_keyboard = true;
-    assert_eq!(update(handle, 2, &preferences)["value"]["deferred"], false);
-    assert!(attached(handle));
-    assert_eq!(read(msime_client_destroy(handle))["ok"], true);
+        // 镜像会话（Windows TIP 在应用进程里的宿主会话，`keyboard_reranker: false`）建立时和开关再打开时都不挂：候选窗的顺序是它跟着的那个会话排的。
+        let directory = tempfile::tempdir().unwrap();
+        let mirror = create_with(
+            directory.path(),
+            &preferences,
+            json!({ "keyboard_reranker": false }),
+        );
+        assert!(
+            !attached(mirror),
+            "a mirror session never loads the keyboard model"
+        );
+        preferences.sentence_association.neural_keyboard = false;
+        assert_eq!(update(mirror, 1, &preferences)["value"]["deferred"], false);
+        preferences.sentence_association.neural_keyboard = true;
+        assert_eq!(update(mirror, 2, &preferences)["value"]["deferred"], false);
+        assert!(!attached(mirror));
+        assert_eq!(read(msime_client_destroy(mirror))["ok"], true);
 
-    // 镜像会话（Windows TIP 在应用进程里的宿主会话，`keyboard_reranker: false`）建立时和开关再打开时都不挂：候选窗的顺序是它跟着的那个会话排的。
-    let directory = tempfile::tempdir().unwrap();
-    let mirror = create_with(
-        directory.path(),
-        &preferences,
-        json!({ "keyboard_reranker": false }),
-    );
-    assert!(
-        !attached(mirror),
-        "a mirror session never loads the keyboard model"
-    );
-    preferences.sentence_association.neural_keyboard = false;
-    assert_eq!(update(mirror, 1, &preferences)["value"]["deferred"], false);
-    preferences.sentence_association.neural_keyboard = true;
-    assert_eq!(update(mirror, 2, &preferences)["value"]["deferred"], false);
-    assert!(!attached(mirror));
-    assert_eq!(read(msime_client_destroy(mirror))["ok"], true);
-
-    let directory = tempfile::tempdir().unwrap();
-    preferences.sentence_association.neural_keyboard = false;
-    let handle = create(directory.path(), &preferences);
-    assert!(!attached(handle), "标准 must not run the keyboard model");
-    assert_eq!(read(msime_client_destroy(handle))["ok"], true);
+        let directory = tempfile::tempdir().unwrap();
+        preferences.sentence_association.neural_keyboard = false;
+        let handle = create(directory.path(), &preferences);
+        assert!(!attached(handle), "标准 must not run the keyboard model");
+        assert_eq!(read(msime_client_destroy(handle))["ok"], true);
+    }
 }
 
 /// 随包句子模型（没有 ONNX 模型的构建）挂上之前先量一页重负载：在上限之内才挂，超过就不挂；每个模型路径在进程里只量一次，之后按结论定，不再量。
@@ -17036,6 +17235,40 @@ fn quick_phrase_desktop_lock(resources: &Path) -> ResourceSet {
     set
 }
 
+/// Linux 覆盖升级后，旧的在线代次即使被显式传给首次准备，也应回到当前安装包资源，
+/// 让用户删除状态目录后仍能重新建立输入法。
+#[test]
+fn fresh_host_preparation_falls_back_to_installed_bundle_for_stale_resources() {
+    let directory = tempfile::tempdir().unwrap();
+    let bundled = directory.path().join("installed/resources");
+    let stale = directory.path().join("dictionary-updates/generations/old");
+    let state = directory.path().join("state");
+    std::fs::create_dir_all(&stale).unwrap();
+    let specification = synthetic_desktop_lock(&bundled);
+
+    let document = super::prepare_host_with_fallback(
+        &stale,
+        &state,
+        Edition::full(),
+        &specification,
+        Some(&bundled),
+    )
+    .unwrap();
+    let document: Value = serde_json::from_str(&document).unwrap();
+    assert_eq!(
+        Path::new(document["resources"].as_str().unwrap()),
+        std::fs::canonicalize(&bundled).unwrap()
+    );
+    assert_eq!(
+        document["dictionaries"].as_str().unwrap(),
+        state
+            .join("user/dictionaries")
+            .join(specification.generation().unwrap())
+            .to_str()
+            .unwrap()
+    );
+}
+
 /// Windows 的安装布局：Server 的资源目录是 Program Files 下的 `server\resources`，那里只有锁文件列出的词库；辅助码表由安装器放在 DataDir 的 `helpcodes`（installer/Prepare-PackageFiles.ps1），DataDir 就是 Server 和 TIP 的状态根。会话按 Windows 宿主传给 `msime_client_create` 的选项建：准备出的文档，加上 Server（server_main.cpp）和 TIP（tsf/HostConfiguration.cpp）写进内存的 `helpcode_fallback_resources`（src/system/HelpcodeRoot.h）。合成词库里「阳」词频高于「杨」，码表只给「杨」辅助码 mu：`yh` 下「杨」带着注释，`yhm` 把它提到首位。
 #[test]
 fn windows_sessions_read_the_builtin_helpcode_tables_from_the_data_directory() {
@@ -18515,7 +18748,7 @@ fn phrase_tables_reach_the_quick_phrase_mode_from_the_plugins_directory() {
     assert_eq!(read(msime_client_destroy(handle))["ok"], true);
 }
 
-/// 宿主选项里的 `quick_phrase_candidates`（macOS 和 Linux 的宿主会请求）让普通组字也带出快捷短语，不必先按 K；没请求的宿主保持原样。偏好变更重建 Engine 后仍然生效。
+/// 宿主选项里的 `quick_phrase_candidates`（Windows、macOS、Linux 和 HarmonyOS 的宿主会请求）让普通组字也带出快捷短语，不必先按 K；没请求的宿主保持原样。偏好变更重建 Engine 后仍然生效。
 #[test]
 fn requested_quick_phrase_candidates_join_regular_composition() {
     let dir = tempfile::tempdir().unwrap();
@@ -21288,7 +21521,7 @@ fn publish_resource_pack(state_root: &Path, pack: ResourcePack, files: &[&str]) 
     directory
 }
 
-/// 五笔码表的位置和五笔能否运行：资源目录带着 `msime-wubi.db` 时用它（不另给路径）；不带时用已下载的 `wubi` 资源包；两处都没有时，只在本平台的发布包可以不带它（macOS 和 Android）时算缺，五笔像缺词库的粤拼一样回退。
+/// 五笔码表的位置和五笔能否运行：资源目录带着 `msime-wubi.db` 时用它（不另给路径）；不带时用已下载的 `wubi` 资源包；两处都没有时，只在本平台的发布包可以不带它时算缺，五笔像缺词库的粤拼一样回退。
 #[test]
 fn wubi_reads_the_bundled_table_then_the_downloaded_pack_and_falls_back_without_either() {
     let root = tempfile::tempdir().unwrap();
@@ -21303,7 +21536,10 @@ fn wubi_reads_the_bundled_table_then_the_downloaded_pack_and_falls_back_without_
         on_demand,
         cfg!(any(
             target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
             target_os = "android",
+            target_os = "ios",
             target_env = "ohos"
         ))
     );
@@ -21996,7 +22232,7 @@ fn runtime_resources_status_is_read_only_and_rejects_damaged_resources() {
     ));
 }
 
-/// 各目标的按需清单：macOS、Android 和 iOS 接受不含日文词典的发布包，Linux 和 Windows 仍要求完整的锁文件；本平台用的 `ON_DEMAND_ARTIFACTS` 就是本平台那一份。
+/// 各目标的按需清单：桌面、Android、鸿蒙和 iOS 接受不含可选日文词典组及五笔码表的发布包；本平台用的 `ON_DEMAND_ARTIFACTS` 就是本平台那一份。
 #[test]
 fn the_platform_shipping_rule_decides_whether_a_slim_bundle_prepares() {
     use msime_client_core::resources::{on_demand_artifacts, ON_DEMAND_JAPANESE_ARTIFACTS};
@@ -22008,8 +22244,9 @@ fn the_platform_shipping_rule_decides_whether_a_slim_bundle_prepares() {
         ("macos", true),
         ("android", true),
         ("ios", true),
-        ("linux", false),
-        ("windows", false),
+        ("linux", true),
+        ("windows", true),
+        ("ohos", true),
     ] {
         let on_demand = on_demand_artifacts(target);
         if slim_prepares {
@@ -22410,6 +22647,176 @@ fn a_resource_pack_installed_after_the_session_opened_is_picked_up_on_focus() {
         session.refresh_resource_packs();
         assert!(!session.resources_pending);
     });
+    assert_eq!(read(msime_client_destroy(handle))["ok"], true);
+}
+
+/// 下载的五笔码表还没并进工作主词库的安装：资源目录不带 `msime-wubi.db`，状态目录里有 `wubi` 资源包（真的 SQLite 码表），代次里的主词库没有五笔表。返回（根目录、状态目录、代次目录、HostOptions 文档、资源包里的码表）。
+fn unmerged_wubi_install(
+    publish_pack: bool,
+) -> (tempfile::TempDir, PathBuf, PathBuf, String, PathBuf) {
+    let root = tempfile::tempdir().unwrap();
+    let path = |name| {
+        let path = root.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    };
+    let state = path("state");
+    let resources = path("resources");
+    rusqlite::Connection::open(resources.join("msime-pinyin.db"))
+        .unwrap()
+        .execute_batch("CREATE TABLE tbl_2_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);")
+        .unwrap();
+    let dictionaries = path("dictionaries");
+    std::fs::copy(
+        resources.join("msime-pinyin.db"),
+        dictionaries.join("msime-pinyin.db"),
+    )
+    .unwrap();
+    let preferences = Preferences {
+        scheme: InputScheme::Wubi,
+        last_chinese_scheme: None,
+        ..chinese_preferences()
+    };
+    let options = json!({ "api_version": 1, "resources": resources, "user_data": path("user"), "cache": path("cache"), "dictionaries": dictionaries, "preferences": preferences, "preferences_directory": state }).to_string();
+    let table = if publish_pack {
+        publish_wubi_pack(&state)
+    } else {
+        PathBuf::new()
+    };
+    (root, state, dictionaries, options, table)
+}
+
+/// 在 `state` 下发布 `wubi` 资源包，码表是一个带 `wubi86` 表的真 SQLite 库，返回码表路径。
+fn publish_wubi_pack(state: &Path) -> PathBuf {
+    let table =
+        publish_resource_pack(state, ResourcePack::Wubi, &["msime-wubi.db"]).join("msime-wubi.db");
+    std::fs::remove_file(&table).unwrap();
+    rusqlite::Connection::open(&table)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE wubi86(\"key\" TEXT NOT NULL,\"value\" TEXT NOT NULL,\"weight\" INTEGER NOT NULL DEFAULT 0,UNIQUE(\"key\",\"value\"));
+             INSERT INTO wubi86 VALUES('ggll','一',90),('gggg','王',80);",
+        )
+        .unwrap();
+    table
+}
+
+fn has_wubi86(dictionaries: &Path) -> bool {
+    rusqlite::Connection::open(dictionaries.join("msime-pinyin.db"))
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='wubi86')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// `msime_client_prepare_session` 在建会话之前把下载的五笔码表并进代次的工作主词库（安卓在工作线程上调它：并表放在主线程上的建会话里要 18–25 秒，就是 ANR）；再调一次什么也不做，之后建的会话直接用上五笔。词库正在维护时不并，回答 busy。
+#[test]
+fn prepare_session_merges_the_downloaded_wubi_table_before_the_session_is_created() {
+    let (_root, state, dictionaries, options, table) = unmerged_wubi_install(true);
+    let prepare = |options: &str| {
+        read(unsafe { msime_client_prepare_session(options.as_ptr(), options.len()) })
+    };
+    assert!(!has_wubi86(&dictionaries));
+
+    // 维护租约在别人手里时不等也不并。
+    let maintenance = msime_client_services::dictionary::access::DictionaryAccess::try_maintenance(
+        &state.parent().unwrap().join("user"),
+        &dictionaries,
+    )
+    .unwrap()
+    .unwrap();
+    let busy = prepare(&options);
+    assert_eq!(busy["ok"], true, "{busy}");
+    assert_eq!(busy["value"], json!({ "wubi_merged": false, "busy": true }));
+    assert!(!has_wubi86(&dictionaries));
+    drop(maintenance);
+
+    let merged = prepare(&options);
+    assert_eq!(merged["ok"], true, "{merged}");
+    assert_eq!(
+        merged["value"],
+        json!({ "wubi_merged": true, "busy": false })
+    );
+    assert!(has_wubi86(&dictionaries));
+    let again = prepare(&options);
+    assert_eq!(
+        again["value"],
+        json!({ "wubi_merged": false, "busy": false })
+    );
+
+    // 解析与建会话相同：坏文档和不认识的版本照样拒绝。
+    assert_eq!(prepare("{}")["ok"], false);
+    let mut unsupported: Value = serde_json::from_str(&options).unwrap();
+    unsupported["api_version"] = json!(2);
+    assert_eq!(prepare(&unsupported.to_string())["ok"], false);
+    assert_eq!(
+        read(unsafe { msime_client_prepare_session(std::ptr::null(), 0) })["ok"],
+        false
+    );
+
+    let created = read(unsafe { msime_client_create(options.as_ptr(), options.len()) });
+    assert_eq!(created["ok"], true, "{created}");
+    let handle = created["value"]["session"].as_u64().unwrap();
+    SESSIONS.with(|sessions| {
+        let sessions = sessions.borrow();
+        let session = &sessions[&handle];
+        assert_eq!(session.options.wubi_dictionary, table.to_str().unwrap());
+        assert!(!LanguageDictionaries::of_options(&session.options).wubi_missing);
+    });
+    assert_eq!(read(msime_client_destroy(handle))["ok"], true);
+}
+
+/// 会话打开后才装好的五笔资源包：码表还没并进工作主词库时聚焦不接它（接了就要在输入线程上重建 Engine 时并表，安卓上是 ANR），五笔照旧按没有码表处理，主词库也不在这个会话里被写；别处（下一次建会话之前的 `msime_client_prepare_session`）并好之后，下一次聚焦照常接上。
+#[test]
+fn a_wubi_pack_installed_mid_session_is_taken_only_once_merged_elsewhere() {
+    let (_root, state, dictionaries, options, _) = unmerged_wubi_install(false);
+    let created = read(unsafe { msime_client_create(options.as_ptr(), options.len()) });
+    assert_eq!(created["ok"], true, "{created}");
+    let handle = created["value"]["session"].as_u64().unwrap();
+    let observed = || {
+        SESSIONS.with(|sessions| {
+            let sessions = sessions.borrow();
+            let session = &sessions[&handle];
+            (
+                session.options.wubi_dictionary.clone(),
+                session.resources_pending,
+            )
+        })
+    };
+    assert_eq!(read(msime_client_focus(handle, true))["ok"], true);
+    assert_eq!(observed(), (String::new(), false));
+
+    let table = publish_wubi_pack(&state);
+    assert_eq!(read(msime_client_focus(handle, true))["ok"], true);
+    assert_eq!(observed(), (String::new(), false));
+    SESSIONS.with(|sessions| {
+        let mut sessions = sessions.borrow_mut();
+        let session = sessions.get_mut(&handle).unwrap();
+        session.refresh_resource_packs();
+        assert!(!session.resources_pending);
+    });
+    assert!(
+        !has_wubi86(&dictionaries),
+        "the input thread must not merge"
+    );
+
+    let merged = read(unsafe { msime_client_prepare_session(options.as_ptr(), options.len()) });
+    assert_eq!(merged["value"]["wubi_merged"], true, "{merged}");
+    assert_eq!(read(msime_client_focus(handle, true))["ok"], true);
+    let (wubi, pending) = observed();
+    assert_eq!(wubi, table.to_str().unwrap());
+    assert!(!pending, "an idle session rebuilds at once");
+    SESSIONS.with(|sessions| {
+        assert!(!LanguageDictionaries::of_options(&sessions.borrow()[&handle].options).wubi_missing)
+    });
+
+    // 资源包被移除时照旧当场跟上，不必并表。
+    std::fs::remove_dir_all(table.parent().unwrap()).unwrap();
+    assert_eq!(read(msime_client_focus(handle, true))["ok"], true);
+    assert_eq!(observed(), (String::new(), false));
     assert_eq!(read(msime_client_destroy(handle))["ok"], true);
 }
 
@@ -22882,7 +23289,7 @@ fn a_busy_dictionary_sync_preserves_pending_collection_words_for_retry() {
     );
 }
 
-/// Android 和鸿蒙手机经命名词库送细胞词库的字节：一个 8 MiB 的文件经 base64 后连同宿主选项仍在 17 MiB 的请求上限之内，导入成一个集合，达到集合容量后停下并说明。
+/// Android 和鸿蒙手机经命名词库送细胞词库的字节：一个 8 MiB 的文件经 base64 后连同宿主选项仍在 17 MiB 的请求上限之内，导入成一个集合，按字节边界完整保存。
 #[test]
 fn a_cell_dictionary_at_its_size_limit_fits_one_collections_request() {
     use msime_client_services::dictionary::scel::MAX_SCEL_BYTES;
@@ -22922,11 +23329,8 @@ fn a_cell_dictionary_at_its_size_limit_fits_one_collections_request() {
         read(unsafe { msime_client_dictionary_collections(request.as_ptr(), request.len()) });
     assert_eq!(imported["ok"], true, "{}", imported["error"]);
     let report = &imported["value"]["import"];
-    assert_eq!(
-        report["imported"],
-        msime_client_services::dictionary::collections::MAX_COLLECTION_ENTRIES
-    );
-    assert_eq!(report["truncated"], true);
+    assert!(report["imported"].as_u64().unwrap() > 50_000);
+    assert_eq!(report["truncated"], false);
     assert_eq!(report["failed"], 0);
     assert_eq!(
         imported["value"]["collections"][0]["source"],

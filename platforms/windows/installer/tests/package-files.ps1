@@ -91,6 +91,8 @@ try {
     )) { Write-Fixture $file }
     Write-Fixture 'windows/build32-release/Release/msime_host_api.dll' 'synthetic x86 host'
     Write-Fixture 'windows/build64-release/Release/msime_host_api.dll' 'synthetic x64 host'
+    Write-Fixture 'windows/build32-release/Release/msime_host_api_tip.dll' 'synthetic x86 TSF host'
+    Write-Fixture 'windows/build64-release/Release/msime_host_api_tip.dll' 'synthetic x64 TSF host'
     Write-Fixture 'windows/build32-release/Release/synthetic-runtime.dll' 'synthetic x86 dependency'
     Write-Fixture 'windows/build64-release/Release/synthetic-runtime.dll' 'synthetic x64 dependency'
     # Build-Client.ps1 的 Arm64X TIP、它的 PDB 和 ARM64 宿主 DLL；宿主 DLL 的 PDB 也留在这里，从不暂存。
@@ -110,7 +112,7 @@ try {
     python -c "import sqlite3,sys; sqlite3.connect(sys.argv[1]).execute('CREATE TABLE english_words(word TEXT,display TEXT,weight INTEGER,PRIMARY KEY(word,display))')" $english
     if ($LASTEXITCODE -ne 0) { throw 'Failed to create packaging fixture' }
     $artifacts = @(
-        foreach ($name in @('msime-pinyin.db', 'msime-english.db', 'msime-scowl_Copyright.txt', 'msime-others.db',
+        foreach ($name in @('msime-pinyin.db', 'msime-wubi.db', 'msime-english.db', 'msime-scowl_Copyright.txt', 'msime-others.db',
                             'msime-japanese.dat', 'msime-mozc_dictionary_oss_README.txt', 'msime-mozc_LICENSE.txt',
                             'msime-dictionary-manifest.json')) {
             if ($name -ne 'msime-english.db') { Write-Fixture "target/desktop-resources/$name" "synthetic pinned $name" }
@@ -186,9 +188,15 @@ try {
             Move-Item -LiteralPath "$path.moved" -Destination $path
         }
     }
-    foreach ($artifact in $artifacts) {
+    $omittedFull = @('msime-japanese.dat', 'msime-mozc_dictionary_oss_README.txt', 'msime-mozc_LICENSE.txt', 'msime-wubi.db')
+    foreach ($artifact in $artifacts | Where-Object { $_.name -notin $omittedFull }) {
         $path = Join-Path $installer "server_exe/resources/$($artifact.name)"
         if ((Get-FileHash $path).Hash -ne $artifact.sha256) { throw 'Packaged resource hash mismatch' }
+    }
+    foreach ($name in $omittedFull) {
+        if (Test-Path (Join-Path $installer "server_exe/resources/$name")) {
+            throw "Full package unexpectedly included optional resource: $name"
+        }
     }
     if (Test-Path (Join-Path $installer 'server_exe/resources/unlisted-private-file.txt')) {
         throw 'Packaged an unlisted resource'
@@ -211,6 +219,7 @@ try {
     foreach ($file in @('tsf_dll/32/MetasequoiaImeTsf.dll', 'tsf_dll/32/MetasequoiaImeTsf.pdb',
                          'tsf_dll/64/MetasequoiaImeTsf.dll', 'tsf_dll/64/MetasequoiaImeTsf.pdb',
                          'tsf_dll/32/MetasequoiaImeCrashWer.dll', 'tsf_dll/64/MetasequoiaImeCrashWer.dll',
+                         'tsf_dll/32/msime_host_api_tip.dll', 'tsf_dll/64/msime_host_api_tip.dll',
                          'tsf_dll/arm64/MetasequoiaImeCrashWer.dll',
                          'server_exe/MetasequoiaImeServer.pdb',
                          'server_exe/MetasequoiaImeWatchdog.exe',
@@ -262,18 +271,36 @@ try {
     # 读音和英文释义表只随授权声明一起装：夹具里 word-glosses 没有声明，就不装。
     if (Test-Path (Join-Path $installer 'server_exe/word-glosses')) { throw 'Packaged word glosses without their notice' }
     if (Test-Path (Join-Path $installer 'app_data/helpcodes/NOTICE.md')) { throw 'Staged a helpcode notice as a table' }
-    # The Zhuyin and Stroke dictionaries travel beside resources with their licences; the absent Cantonese one leaves that scheme unavailable, and a dictionary without its licence is refused.
-    # LICENSE.txt is the repository's GPL text even when language dictionaries with their own licences are staged.
+    # 现代 Windows 包把语言词库放进按需资源包；完整词库构建通过环境变量明确要求暂存。即使暂存了词库自带的授权文本，LICENSE.txt 仍是仓库的 GPL 文本。
     if ([IO.File]::ReadAllText((Join-Path $installer 'LICENSE.txt')) -ne 'GNU GENERAL PUBLIC LICENSE fixture') { throw 'LICENSE.txt is not the repository LICENSE' }
-    foreach ($name in @('msime-zhuyin.db', 'msime-libchewing_data_LICENSE.txt', 'msime-stroke.db', 'msime-rime_stroke_LICENSE.txt')) {
-        if (-not (Test-Path (Join-Path $installer "server_exe/language-dictionaries/$name"))) { throw "Missing language dictionary file: $name" }
-    }
-    if (Test-Path (Join-Path $installer 'server_exe/language-dictionaries/msime-cantonese.db')) { throw 'Packaged a Cantonese dictionary that was not provided' }
+    if (Test-Path (Join-Path $installer 'server_exe/language-dictionaries')) { throw 'Modern package staged language dictionaries without an explicit requirement' }
+    $languageDictionaryNames = @('msime-zhuyin.db', 'msime-libchewing_data_LICENSE.txt', 'msime-stroke.db', 'msime-rime_stroke_LICENSE.txt')
     Write-Fixture 'target/language-dictionaries/msime-cantonese.db'
+    Write-Fixture 'target/language-dictionaries/msime-rime_cantonese_LICENSE.txt'
+    $languageArtifacts = @(foreach ($name in @('msime-cantonese.db', 'msime-zhuyin.db', 'msime-stroke.db')) {
+        $path = Join-Path $fixture "target/language-dictionaries/$name"
+        @{ name = $name; size = (Get-Item $path).Length; sha256 = (Get-FileHash $path).Hash.ToLowerInvariant() }
+    })
+    Write-Fixture 'resources/language-dictionaries.lock.json' (@{ artifacts = $languageArtifacts } | ConvertTo-Json -Depth 5)
+    $languageDictionaryRequirement = $false
+    try {
+        $env:MSIME_REQUIRE_LANGUAGE_DICTIONARIES = '1'
+        & (Join-Path $installer 'Prepare-PackageFiles.ps1') -RepoRoot $fixture
+        $languageDictionaryRequirement = $true
+        foreach ($name in $languageDictionaryNames) {
+            if (-not (Test-Path (Join-Path $installer "server_exe/language-dictionaries/$name"))) { throw "Missing language dictionary file: $name" }
+        }
+        if (-not (Test-Path (Join-Path $installer 'server_exe/language-dictionaries/msime-cantonese.db'))) { throw 'Explicit language dictionary staging omitted Cantonese' }
+    Remove-Item (Join-Path $fixture 'target/language-dictionaries/msime-rime_cantonese_LICENSE.txt') -Force
     $rejected = $false
     try { & (Join-Path $installer 'Prepare-PackageFiles.ps1') -RepoRoot $fixture } catch { $rejected = $_.Exception.Message -match 'rime_cantonese_LICENSE' }
     if (-not $rejected) { throw 'A language dictionary without its licence was accepted' }
+    Write-Fixture 'target/language-dictionaries/msime-rime_cantonese_LICENSE.txt'
     Remove-Item (Join-Path $fixture 'target/language-dictionaries/msime-cantonese.db') -Force
+    } finally {
+        Remove-Item Env:MSIME_REQUIRE_LANGUAGE_DICTIONARIES -ErrorAction SilentlyContinue
+    }
+    if (-not $languageDictionaryRequirement) { throw 'The explicit language dictionary requirement was not exercised' }
     & (Join-Path $installer 'Prepare-PackageFiles.ps1') -RepoRoot $fixture
     foreach ($testFile in @(
         'server_exe/MetasequoiaImeServerTests.exe',
@@ -294,7 +321,7 @@ try {
     [IO.File]::WriteAllText($serverPdbFixture, 'fixture')
     # 发布时 Server 输出目录同时作为 x64 TIP 目录传入，所以自包含的 Windows App SDK 和语音运行时就在 64 位 TIP 旁边。tsf_dll\64 只取 TIP、它的宿主 DLL 和 32 位 TIP 也有的那些依赖；Server 暂存目录去掉 TIP 以及 msime_setup.iss 从 tsf_dll\64 装进 Server 目录的那些文件。
     $sharedOutput = 'server/build-release/bin/Release'
-    $sharedTipFiles = @('MetasequoiaImeTsf.dll', 'MetasequoiaImeTsf.pdb', 'MetasequoiaImeCrashWer.dll', 'msime_host_api.dll', 'synthetic-runtime.dll')
+    $sharedTipFiles = @('MetasequoiaImeTsf.dll', 'MetasequoiaImeTsf.pdb', 'MetasequoiaImeCrashWer.dll', 'msime_host_api.dll', 'msime_host_api_tip.dll', 'synthetic-runtime.dll')
     foreach ($name in $sharedTipFiles) {
         Copy-Item (Join-Path $fixture "windows/build64-release/Release/$name") (Join-Path $fixture $sharedOutput)
     }
@@ -302,6 +329,7 @@ try {
     foreach ($name in $serverOnlyFiles) { Write-Fixture "$sharedOutput/$name" "server-only $name" }
     # Build-Client.ps1 把宿主 DLL 的 PDB 留在这个目录里供发布的符号包使用；它从不暂存。
     Write-Fixture "$sharedOutput/msime_host_api.pdb" 'synthetic x64 host symbols'
+    Write-Fixture "$sharedOutput/msime_host_api_tip.pdb" 'synthetic x64 TSF host symbols'
     Write-Fixture "$sharedOutput/MetasequoiaImeCrashWer.pdb" 'synthetic x64 WER symbols'
     $rootNotices = Join-Path $fixture 'THIRD_PARTY_NOTICES.txt'
     [IO.File]::WriteAllText($rootNotices, 'fixture sherpa-onnx ONNX Runtime')
@@ -342,13 +370,16 @@ try {
     $database = Join-Path $installer 'app_data/previous-staging.txt'
     [IO.File]::WriteAllText($database, 'preserved user data')
     foreach ($arch in @('32', '64')) {
-        $expected = if ($arch -eq '32') { 'synthetic x86 host' } else { 'synthetic x64 host' }
+    $expected = if ($arch -eq '32') { 'synthetic x86 host' } else { 'synthetic x64 host' }
+        $expectedTip = if ($arch -eq '32') { 'synthetic x86 TSF host' } else { 'synthetic x64 TSF host' }
         $packagedHost = Join-Path $installer "tsf_dll/$arch/msime_host_api.dll"
+        $packagedTipHost = Join-Path $installer "tsf_dll/$arch/msime_host_api_tip.dll"
         $expectedDependency = if ($arch -eq '32') { 'synthetic x86 dependency' } else { 'synthetic x64 dependency' }
         if ([IO.File]::ReadAllText((Join-Path $installer "tsf_dll/$arch/synthetic-runtime.dll")) -ne $expectedDependency) {
             throw 'Full package lost matching runtime dependency'
         }
         if ([IO.File]::ReadAllText($packagedHost) -ne $expected) { throw 'TSF Host DLL architecture mapping mismatch' }
+        if ([IO.File]::ReadAllText($packagedTipHost) -ne $expectedTip) { throw 'Static CRT TSF Host DLL architecture mapping mismatch' }
         $sourceHost = Join-Path $fixture "windows/build$arch-release/Release/msime_host_api.dll"
         Remove-Item -LiteralPath $sourceHost
         foreach ($lightMode in @($false, $true)) {
@@ -360,6 +391,14 @@ try {
                 [IO.File]::ReadAllText($packagedHost) -ne $expected) { throw 'Missing Host DLL damaged previous staging' }
         }
         [IO.File]::WriteAllText($sourceHost, $expected)
+        $sourceTipHost = Join-Path $fixture "windows/build$arch-release/Release/msime_host_api_tip.dll"
+        Remove-Item -LiteralPath $sourceTipHost
+        try {
+            $rejected = $false
+            try { & (Join-Path $installer 'Prepare-PackageFiles.ps1') -RepoRoot $fixture -Light:$false }
+            catch { $rejected = $_.Exception.Message -match 'msime_host_api_tip.dll' }
+            if (-not $rejected) { throw 'Missing static CRT TSF Host DLL accepted' }
+        } finally { [IO.File]::WriteAllText($sourceTipHost, $expectedTip) }
     }
     $watchdog = Join-Path $fixture 'server/build-release/bin/Release/MetasequoiaImeWatchdog.exe'
     Remove-Item -LiteralPath $watchdog
@@ -392,6 +431,10 @@ try {
         $expected = if ($arch -eq '32') { 'synthetic x86 host' } else { 'synthetic x64 host' }
         if ([IO.File]::ReadAllText((Join-Path $installer "tsf_dll/$arch/msime_host_api.dll")) -ne $expected) {
             throw 'Light package lost matching TSF Host DLL'
+        }
+        $expectedTip = if ($arch -eq '32') { 'synthetic x86 TSF host' } else { 'synthetic x64 TSF host' }
+        if ([IO.File]::ReadAllText((Join-Path $installer "tsf_dll/$arch/msime_host_api_tip.dll")) -ne $expectedTip) {
+            throw 'Light package lost static CRT TSF Host DLL'
         }
         $expectedDependency = if ($arch -eq '32') { 'synthetic x86 dependency' } else { 'synthetic x64 dependency' }
         if ([IO.File]::ReadAllText((Join-Path $installer "tsf_dll/$arch/synthetic-runtime.dll")) -ne $expectedDependency) {
@@ -449,7 +492,7 @@ try {
     foreach ($mapping in @(@('32', 'x86'), @('64', 'x64'))) {
         $native = Join-Path $fixture "target/windows-full/$($mapping[1])/bin"
         New-Item -ItemType Directory -Force $native | Out-Null
-        foreach ($name in @('MetasequoiaImeTsf.dll', 'MetasequoiaImeTsf.pdb', 'MetasequoiaImeCrashWer.dll', 'MetasequoiaImeCrashWer.pdb')) {
+        foreach ($name in @('MetasequoiaImeTsf.dll', 'MetasequoiaImeTsf.pdb', 'MetasequoiaImeCrashWer.dll', 'MetasequoiaImeCrashWer.pdb', 'msime_host_api_tip.dll')) {
             Copy-Item (Join-Path $fixture "windows/build$($mapping[0])-release/Release/$name") $native
         }
         [IO.File]::WriteAllText((Join-Path $native 'msime_host_api.dll'), "native $($mapping[1]) host")
@@ -458,6 +501,10 @@ try {
     foreach ($mapping in @(@('32', 'x86'), @('64', 'x64'))) {
         if ([IO.File]::ReadAllText((Join-Path $installer "tsf_dll/$($mapping[0])/msime_host_api.dll")) -ne "native $($mapping[1]) host") {
             throw 'Native build directory default was not selected'
+        }
+        $expectedTip = if ($mapping[1] -eq 'x86') { 'synthetic x86 TSF host' } else { 'synthetic x64 TSF host' }
+        if ([IO.File]::ReadAllText((Join-Path $installer "tsf_dll/$($mapping[0])/msime_host_api_tip.dll")) -ne $expectedTip) {
+            throw 'Native build directory default lost the static CRT TSF host'
         }
     }
     & (Join-Path $installer 'Prepare-PackageFiles.ps1') -RepoRoot $fixture -Light `
@@ -558,6 +605,8 @@ try {
     }
     Write-Fixture 'windows/build32-release/Release/msime_host_api_wubi.dll' 'synthetic x86 wubi host'
     Write-Fixture 'windows/build64-release/Release/msime_host_api_wubi.dll' 'synthetic x64 wubi host'
+    Write-Fixture 'windows/build32-release/Release/msime_host_api_wubi_tip.dll' 'synthetic x86 wubi TSF host'
+    Write-Fixture 'windows/build64-release/Release/msime_host_api_wubi_tip.dll' 'synthetic x64 wubi TSF host'
     $wubiArtifacts = @($artifacts | Where-Object { $_.name -in @('msime-pinyin.db', 'msime-wubi.db', 'msime-english.db', 'msime-scowl_Copyright.txt', 'msime-others.db', 'msime-dictionary-manifest.json') })
     Write-Fixture 'resources/editions/wubi.lock.json' (@{
         source_commit = ('a' * 40); artifacts = $wubiArtifacts
@@ -572,7 +621,8 @@ try {
     if (Test-Path (Join-Path $installer 'server_exe/language-dictionaries')) { throw 'Edition without Zhuyin packaged the Zhuyin dictionary' }
     foreach ($arch in @('32', '64')) {
         if (-not (Test-Path (Join-Path $installer "tsf_dll/$arch/msime_host_api_wubi.dll")) -or
-            (Test-Path (Join-Path $installer "tsf_dll/$arch/msime_host_api.dll"))) {
+            (Test-Path (Join-Path $installer "tsf_dll/$arch/msime_host_api.dll")) -or
+            -not (Test-Path (Join-Path $installer "tsf_dll/$arch/msime_host_api_wubi_tip.dll"))) {
             throw "Edition host DLL not packaged under its own name ($arch)"
         }
     }
@@ -589,11 +639,18 @@ try {
     # 越南文版没有中文方案（版本表 features.offline_glosses 为 false）：非英文离线释义不装，即使构建目录里有它们。
     Write-Fixture 'windows/build32-release/Release/msime_host_api_vietnamese.dll' 'synthetic x86 vietnamese host'
     Write-Fixture 'windows/build64-release/Release/msime_host_api_vietnamese.dll' 'synthetic x64 vietnamese host'
+    Write-Fixture 'windows/build32-release/Release/msime_host_api_vietnamese_tip.dll' 'synthetic x86 vietnamese TSF host'
+    Write-Fixture 'windows/build64-release/Release/msime_host_api_vietnamese_tip.dll' 'synthetic x64 vietnamese TSF host'
     $vietnameseArtifacts = @($artifacts | Where-Object { $_.name -in @('msime-english.db', 'msime-scowl_Copyright.txt', 'msime-others.db', 'msime-dictionary-manifest.json') })
     Write-Fixture 'resources/editions/vietnamese.lock.json' (@{
         source_commit = ('a' * 40); artifacts = $vietnameseArtifacts
     } | ConvertTo-Json -Depth 5)
     & (Join-Path $installer 'Prepare-PackageFiles.ps1') -RepoRoot $fixture -Edition vietnamese
+    foreach ($arch in @('32', '64')) {
+        if (-not (Test-Path (Join-Path $installer "tsf_dll/$arch/msime_host_api_vietnamese_tip.dll"))) {
+            throw "Vietnamese edition missing static CRT TSF host ($arch)"
+        }
+    }
     foreach ($absent in @('server_exe/handwriting', 'server_exe/offline-glosses', 'server_exe/language-dictionaries', 'server_exe/character-glosses', 'server_exe/word-glosses')) {
         if (Test-Path (Join-Path $installer $absent)) { throw "Edition without a Chinese scheme packaged $absent" }
     }

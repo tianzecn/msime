@@ -12,19 +12,23 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * 全拼 14 键的设备验收：组码打出「你好」；键区左侧纵向选择 shi / shu，锁定后退格撤销；窄屏侧栏；展开候选、分词、长按字母、英文、123 和密码回落维持原有行为。完整运行之后接着验收双拼（{@link FourteenKeyShuangpinDeviceChecks}）和五笔（{@link FourteenKeyWubiDeviceChecks}）的 14 键；迭代时可用 `-e shuangpin_only true` 或 `-e wubi_only true` 只跑其中一种。
+ * 全拼 14 键的设备验收：组码打出「你好」；字母区左侧没有符号栏，在读音行的拼音条上选择 shi / shu，锁定后退格撤销（#11040）；窄屏读音行；展开候选、分词、长按字母、英文、123 和密码回落维持原有行为。完整运行之后接着验收双拼（{@link FourteenKeyShuangpinDeviceChecks}）和五笔（{@link FourteenKeyWubiDeviceChecks}）的 14 键；迭代时可用 `-e shuangpin_only true` 或 `-e wubi_only true` 只跑其中一种。`-e grid_symbols true` 跑 14/18 键角标符号（{@link GridLetterSymbolDeviceChecks}）。
  */
 public final class FourteenKeyDeviceSmoke extends DeviceSmoke {
     private boolean shuangpinOnly;
     private boolean wubiOnly;
     private boolean eighteenKey;
     private boolean eighteenShuangpin;
+    private boolean gridSymbols;
+    private boolean gridMetrics;
 
     @Override public void onCreate(android.os.Bundle arguments) {
         shuangpinOnly = arguments != null && "true".equals(arguments.getString("shuangpin_only"));
         wubiOnly = arguments != null && "true".equals(arguments.getString("wubi_only"));
         eighteenKey = arguments != null && "true".equals(arguments.getString("eighteen_key"));
         eighteenShuangpin = arguments != null && "true".equals(arguments.getString("eighteen_shuangpin"));
+        gridSymbols = arguments != null && "true".equals(arguments.getString("grid_symbols"));
+        gridMetrics = arguments != null && "true".equals(arguments.getString("grid_metrics"));
         super.onCreate(arguments);
     }
 
@@ -32,14 +36,24 @@ public final class FourteenKeyDeviceSmoke extends DeviceSmoke {
     private static final String PANEL = "九键候选面板";
 
     @Override protected String successDescription() {
+        if (gridMetrics) return "九键、26 键与 14/18 键的读音行分组，纠错候选画 *、编码提示加高候选行，14/18 键字母同字号且居中";
+        if (gridSymbols) return "14/18 键角标符号的滑动、选项、组字中点按与设置";
         if (eighteenShuangpin) return "十八键双拼设置、组码、消歧、分号、自定义表、布局回落与几何";
         if (eighteenKey) return "十八键全拼设置、组码、消歧、实体字母、布局回落与几何";
         if (wubiOnly) return "14 键五笔设置、组码、符号键、实体字母、86/98 保留与布局回落";
         return shuangpinOnly ? "14 键双拼设置、组码、消歧、分号、自定义表与布局回落"
-            : "14 键全拼、双拼与五笔的完整键面、侧栏、候选、分词、长按和布局回落";
+            : "14 键全拼、双拼与五笔的完整键面、读音行拼音条、候选、分词、长按和布局回落";
     }
 
     @Override protected void runChecks() throws Exception {
+        if (gridMetrics) {
+            GridKeyMetricsDeviceChecks.run(this);
+            return;
+        }
+        if (gridSymbols) {
+            GridLetterSymbolDeviceChecks.run(this);
+            return;
+        }
         if (eighteenShuangpin) {
             FourteenKeyShuangpinDeviceChecks.runEighteen(this);
             return;
@@ -97,7 +111,8 @@ public final class FourteenKeyDeviceSmoke extends DeviceSmoke {
             await(described("字母 L"));
             await(described("字母 M"));
             await(described("按键 符号"));
-            await(described("符号栏，可上下滑动"));
+            // 字母区左侧不再画符号栏：第一排的 QW 和第三排的「符」从同一左边界开始（#11040）。
+            awaitGone(described("符号栏，可上下滑动"));
             Rect idleLetter = new Rect();
             awaitStableBounds(described("按键 Q W")).getBoundsInScreen(idleLetter);
             Rect idleSpace = new Rect();
@@ -106,6 +121,11 @@ public final class FourteenKeyDeviceSmoke extends DeviceSmoke {
                 .getDisplayMetrics().density) + 2;
             if (Math.abs(idleLetter.height() - idleSpace.height()) > heightTolerance)
                 throw new AssertionError("Fourteen-key bottom row height differs from its letter rows");
+            Rect idleSymbol = new Rect();
+            awaitStableBounds(described("按键 符号")).getBoundsInScreen(idleSymbol);
+            if (Math.abs(idleLetter.left - idleSymbol.left) > heightTolerance)
+                throw new AssertionError("Fourteen-key letter rows do not start at one left edge: QW " + idleLetter
+                    + ", 符 " + idleSymbol);
             // 中文 14 键没有 Shift，也没有 26 键的单字母键。
             awaitGone(key("q"));
 
@@ -123,37 +143,40 @@ public final class FourteenKeyDeviceSmoke extends DeviceSmoke {
             tap(candidate("你好"));
             await(field("msime-test-plain").and(node -> equalsText("你好", node.getText())));
 
-            // AS GH UI：左侧栏列出 shi 和 shu，读音与候选行保持独立；选 shu 锁定，退格先撤销锁定。
-            stage = "left-side pinyin column";
+            // AS GH UI：读音行右边的拼音条列出 shi 和 shu，和 18 键一样不盖住候选，字母区左侧也不出现拼音列；选 shu 锁定，退格先撤销锁定。
+            stage = "reading-row pinyin strip";
             for (String pair : new String[] {"A S", "G H", "U I"}) tap(described("按键 " + pair));
             await(described(STRIP));
             awaitGone(described("符号栏，可上下滑动"));
             await(described("选择拼音 shu"));
-            // 组字一开始，候选条和左侧栏还在布局；每个尺寸都等停稳再量，否则会读到过渡中的字母键顶边，误报区域高度变了（Release Android run 38669833730，API 35）。
+            // 组字一开始，候选条和读音行还在布局；每个尺寸都等停稳再量，否则会读到过渡中的字母键顶边，误报区域高度变了（Release Android run 38669833730，API 35）。
             Rect composingSpace = new Rect();
             awaitStableBounds(key("空格")).getBoundsInScreen(composingSpace);
             Rect letter = new Rect();
             awaitStableBounds(described("按键 Q W")).getBoundsInScreen(letter);
+            Rect option = new Rect();
+            awaitStableBounds(described("选择拼音 shi")).getBoundsInScreen(option);
             Rect strip = new Rect();
-            awaitStableBounds(described("选择拼音 shi")).getBoundsInScreen(strip);
-            Rect sidebar = new Rect();
-            awaitStableBounds(described(STRIP)).getBoundsInScreen(sidebar);
+            awaitStableBounds(described(STRIP)).getBoundsInScreen(strip);
+            Rect shown = new Rect();
+            awaitStableBounds(described("编辑拼写")).getBoundsInScreen(shown);
             String measured = "idle letter " + idleLetter + ", idle space " + idleSpace + ", letter " + letter
                 + ", space " + composingSpace + ", tolerance " + heightTolerance;
             if (letter.left != idleLetter.left || letter.width() != idleLetter.width())
                 throw new AssertionError("Starting composition moved the fourteen-key letter grid: " + measured);
             if (Math.abs((composingSpace.bottom - letter.top)
                     - (idleSpace.bottom - idleLetter.top)) > heightTolerance)
-                throw new AssertionError("Pinyin sidebar changed the fourteen-key area height: " + measured);
+                throw new AssertionError("Pinyin strip changed the fourteen-key area height: " + measured);
             Rect candidate = new Rect();
             await(describedPrefix("候选 1：")).getBoundsInScreen(candidate);
-            if (sidebar.right > letter.left || sidebar.top < candidate.bottom - 1)
-                throw new AssertionError("Pinyin column is not beside the letter keys: sidebar " + sidebar
-                    + ", letter " + letter + ", candidate " + candidate);
-            float density = getTargetContext().getResources().getDisplayMetrics().density;
-            int minimumHeight = Math.round(36 * density);
-            if (strip.height() < minimumHeight)
-                throw new AssertionError("Pinyin row is smaller than the nine-key row: " + strip);
+            // 拼音条在读音右边、候选行上面，和读音同一行；不叠在候选或字母键上。
+            if (Rect.intersects(strip, candidate) || strip.bottom > letter.top
+                    || strip.left < shown.right - heightTolerance
+                    || shown.centerY() < strip.top || shown.centerY() > strip.bottom)
+                throw new AssertionError("Pinyin strip is not on the reading row: strip " + strip + ", reading " + shown
+                    + ", candidate " + candidate + ", letter " + letter);
+            if (!strip.contains(option))
+                throw new AssertionError("Pinyin option is outside the strip: " + option + ", strip " + strip);
             stage = "lock shu";
             tap(described("选择拼音 shu"));
             await(reading("shu"));
@@ -168,6 +191,7 @@ public final class FourteenKeyDeviceSmoke extends DeviceSmoke {
             await(described(PANEL));
             await(inPanel(described("选择拼音 shu")));
             await(inPanel(described("只显示单字")));
+            NineKeyPanelActionColumnChecks.check(this, this::inPanel);
             stage = "close the three-column panel";
             tap(inPanel(described("收起候选面板")));
             awaitGone(described(PANEL));
@@ -178,7 +202,25 @@ public final class FourteenKeyDeviceSmoke extends DeviceSmoke {
             tap(key("⌫"));
             awaitGone(described(STRIP));
             await(described("按键 符号"));
-            await(described("符号栏，可上下滑动"));
+            awaitGone(described("符号栏，可上下滑动"));
+
+            // 横滑限定字母（#11040）：BN 右滑是 n、UI 右滑是 i，拼音只剩 n 开头、没有 bu；BN 左滑是 b，点按 UI 后只剩 b 开头。
+            stage = "exact swipe narrows the group";
+            GridSwipeTouch.swipe(this, "按键 B N", false, 40);
+            await(reading("n"));
+            GridSwipeTouch.swipe(this, "按键 U I", false, 40);
+            await(described("选择拼音 ni"));
+            GridSwipeTouch.awaitGone(this, described("选择拼音 bu"));
+            tap(key("⌫"));
+            tap(key("⌫"));
+            GridSwipeTouch.swipe(this, "按键 B N", false, -40);
+            tap(described("按键 U I"));
+            await(described("选择拼音 bu"));
+            GridSwipeTouch.awaitGone(this, described("选择拼音 ni"));
+            tap(key("⌫"));
+            tap(key("⌫"));
+            awaitGone(described(STRIP));
+            await(described("按键 符号"));
 
             // 分词键：ZX UI 分词 AS BN 是 z u ' a b，得到「西安」而不是「先」。
             stage = "separator";
@@ -192,17 +234,23 @@ public final class FourteenKeyDeviceSmoke extends DeviceSmoke {
             await(field("msime-test-plain").and(node -> node.getText() != null
                 && node.getText().toString().endsWith("你好西安")));
 
-            // 长按 QW 弹出 q 和 w（没有数字），选 w 上屏字面字母。
+            // 空闲时长按 QW 弹出 q w Q W 和角标符号（没有数字，#11063），选 w 上屏字面字母；单字母 L 也有 l L 和符号。
             stage = "long-press letters";
             AccessibilityNodeInfo qw = await(described("按键 Q W"));
             if (!qw.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK))
                 throw new AssertionError("Long press on QW failed");
             await(described("输入 q"));
+            await(described("输入 W"));
+            await(described("输入 ；"));
             tap(described("输入 w"));
             await(field("msime-test-plain").and(node -> node.getText() != null
                 && node.getText().toString().endsWith("西安w")));
-            AccessibilityNodeInfo l = await(described("字母 L"));
-            if (l.isLongClickable()) throw new AssertionError("L must not offer a long press");
+            if (!await(described("字母 L")).performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK))
+                throw new AssertionError("Long press on L failed");
+            await(described("输入 l"));
+            tap(described("输入 L"));
+            await(field("msime-test-plain").and(node -> node.getText() != null
+                && node.getText().toString().endsWith("西安wL")));
 
             // 英文画 26 键 QWERTY，切回中文仍是 14 键，`touch_keyboard_layout` 不变。
             stage = "English draws 26 keys";
@@ -243,8 +291,8 @@ public final class FourteenKeyDeviceSmoke extends DeviceSmoke {
             stage = "plain field returns to 14 keys";
             tap(field("msime-test-plain"));
             await(described("按键 Q W"));
-            // 专用 AVD 临时缩窄为约 183dp，验证拼音仍在左侧纵向排列，不改用户设备的偏好。
-            stage = "pinyin column on a narrow display";
+            // 专用 AVD 临时缩窄为约 183dp，验证拼音条仍在读音行里横排、不超出屏幕，不改用户设备的偏好。
+            stage = "pinyin strip on a narrow display";
             shellDiscard("wm size 480x1600");
             try {
                 // 改显示尺寸会重建编辑器并收起输入法，先在新配置下重新获得焦点。
@@ -255,28 +303,31 @@ public final class FourteenKeyDeviceSmoke extends DeviceSmoke {
                 await(field("msime-test-plain").and(AccessibilityNodeInfo::isFocused));
                 stage = "narrow display fourteen-key face";
                 awaitStableBounds(described("按键 A S"));
-                stage = "narrow display pinyin column";
+                stage = "narrow display pinyin strip";
                 tap(described("按键 A S"));
                 tap(described("按键 U I"));
                 Rect narrowLetter = new Rect();
                 awaitStableBounds(described("按键 Q W")).getBoundsInScreen(narrowLetter);
-                int columnLeft = -1;
-                int firstTop = Integer.MAX_VALUE;
-                int lastTop = Integer.MIN_VALUE;
+                Rect narrowStrip = new Rect();
+                awaitStableBounds(described(STRIP)).getBoundsInScreen(narrowStrip);
+                int screenWidth = getTargetContext().getResources().getDisplayMetrics().widthPixels;
+                if (narrowStrip.isEmpty() || narrowStrip.bottom > narrowLetter.top || narrowStrip.right > screenWidth)
+                    throw new AssertionError("Narrow pinyin strip left the reading row: " + narrowStrip
+                        + ", letter " + narrowLetter + ", width " + screenWidth);
+                // 窄屏上拼音条可以横向滚动：只量露在外面的几项，它们排在同一行、互不重叠。
+                java.util.List<Rect> shownOptions = new java.util.ArrayList<>();
                 for (String spelling : new String[] {"ai", "si", "su"}) {
                     Rect bounds = new Rect();
                     awaitStableBounds(described("选择拼音 " + spelling)).getBoundsInScreen(bounds);
-                    if (bounds.height() < minimumHeight || bounds.width() <= 0
-                            || bounds.right > narrowLetter.left)
-                        throw new AssertionError("Narrow pinyin column changed: " + bounds);
-                    if (columnLeft >= 0 && columnLeft != bounds.left)
-                        throw new AssertionError("Pinyin options are not in one column");
-                    columnLeft = bounds.left;
-                    firstTop = Math.min(firstTop, bounds.top);
-                    lastTop = Math.max(lastTop, bounds.top);
+                    if (bounds.isEmpty()) continue;
+                    if (!narrowStrip.contains(bounds))
+                        throw new AssertionError("Narrow pinyin option is outside the strip: " + bounds);
+                    for (Rect other : shownOptions)
+                        if (other.top != bounds.top || Rect.intersects(other, bounds))
+                            throw new AssertionError("Pinyin options are not side by side: " + other + ", " + bounds);
+                    shownOptions.add(bounds);
                 }
-                if (lastTop <= firstTop)
-                    throw new AssertionError("Pinyin options are not stacked vertically");
+                if (shownOptions.isEmpty()) throw new AssertionError("No pinyin option is visible on a narrow display");
                 tap(described("选择拼音 su"));
                 await(reading("su"));
             } finally {
@@ -312,7 +363,7 @@ public final class FourteenKeyDeviceSmoke extends DeviceSmoke {
         return node.getText() == null || node.getText().length() == 0 || node.isShowingHintText();
     }
 
-    /** 读音文字与「编辑拼写」动作描述分别校验，避免误匹配侧栏拼音。 */
+    /** 读音文字与「编辑拼写」动作描述分别校验，避免误匹配拼音条上的拼音。 */
     private Predicate<AccessibilityNodeInfo> reading(String text) {
         return described("编辑拼写").and(node -> equalsText(text, node.getText()));
     }

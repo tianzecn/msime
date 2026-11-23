@@ -83,6 +83,16 @@ struct InputSettingsView: View {
       VStack(spacing: 28) {
         DesignGroup(title: "语言与方案", footer: footer(.languages)) {
           languageCard
+          if ChineseInputScheme.shuangpin.isOfferedByEdition {
+            DesignDivider(leading: 16)
+            NavigationLink(destination: ShuangpinCustomSettingsView()) {
+              HStack {
+                Text("双拼方案与自定义")
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+              }.padding(16)
+            }.accessibilityIdentifier("shuangpinCustomSettingsLink")
+          }
           if ChineseInputScheme.nineKeyShuangpin.isOfferedByEdition {
             DesignDivider(leading: 16)
             NavigationLink(destination: NineKeyShuangpinSettingsView()) {
@@ -245,6 +255,11 @@ struct InputSettingsView: View {
     case .ziranma: "自然码"
     case .microsoft: "微软"
     case .shoudao: "首道"
+    case .smartAbc: "智能 ABC"
+    case .sogou: "搜狗"
+    case .jiajia: "加加"
+    case .ziguang: "紫光"
+    case .guobiao: "国标"
     case .zhuyin: "注音"
     case .cantonese: "粤拼"
     case .japanese: "26 键"
@@ -272,9 +287,15 @@ struct InputSettingsView: View {
         if saved { announceDefault(language == .quanpin ? scheme.title : scheme.shortLabel) }
       }
     case .wubi(let profile):
-      let saved = WubiProfilePreference.save(profile) && InputSchemePreference.select(.wubi)
-      record(saved, .languages)
-      if saved { announceDefault(profile == "wubi98" ? "五笔 98" : "五笔 86") }
+      if !resourcePacks.available("wubi") {
+        let saved = InputSchemePreference.setEnabled(.wubi, true)
+        record(saved, .languages)
+        if saved { resourcePacks.request("wubi") }
+      } else {
+        let saved = WubiProfilePreference.save(profile) && InputSchemePreference.select(.wubi)
+        record(saved, .languages)
+        if saved { announceDefault(profile == "wubi98" ? "五笔 98" : "五笔 86") }
+      }
     case .remove:
       remove(language)
     }
@@ -541,8 +562,10 @@ struct InputSettingsView: View {
           .accessibilityIdentifier("wubiAutoCommitUnique")
         DesignDivider()
         // 五笔查码（#6789）：与三个五笔开关一样，只在启用了五笔时列出。
-        navRow("五笔查码", info: "查汉字的 86、98 和新世纪五笔编码", identifier: "wubiCodeLookupLink") {
-          WubiCodeLookupView(profile: wubiProfile)
+        if resourcePacks.available("wubi") {
+          navRow("五笔查码", info: "查汉字的 86、98 和新世纪五笔编码", identifier: "wubiCodeLookupLink") {
+            WubiCodeLookupView(profile: wubiProfile)
+          }
         }
         DesignDivider()
       }

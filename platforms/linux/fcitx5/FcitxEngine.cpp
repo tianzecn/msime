@@ -1,4 +1,8 @@
+#include "../src/settings/DictionaryCollectionsLauncher.h"
 #include "../src/settings/LocalTranslationLauncher.h"
+#include "../src/settings/QuickPhraseClearLauncher.h"
+#include "../src/core/SettingsSyncWorker.h"
+#include "CrossCommitSpacing.h"
 #include "msime_client.h"
 #include "../../common/HostApiString.h"
 #include "../src/candidates/EmbeddedTranslation.h"
@@ -74,6 +78,9 @@
 #include "../src/core/MenuLabels.h"
 #include "../src/core/ReplacedProgram.h"
 #include "../src/overlay/ModeBadgePlacement.h"
+#ifdef MSIME_FCITX5_CUSTOM_IM_INFORMATION
+#include "../src/overlay/ModeHudDeferredUpdate.h"
+#endif
 #ifdef MSIME_FCITX5_MODE_BADGE
 #include "../src/overlay/ModeBadgeSurface.h"
 #endif
@@ -86,6 +93,7 @@
 #endif
 #include "../src/core/BackspaceHoldPolicy.h"
 #include "../src/core/NextWordPrediction.h"
+#include "../src/core/ViewComposition.h"
 #include "../src/core/SmartPunctuationSpace.h"
 #include "../src/core/SmartPunctuationChoice.h"
 #include "../src/core/SpellingSymbols.h"
@@ -105,9 +113,11 @@
 #include "../src/core/JapaneseConversion.h"
 #include "../src/core/KoreanHanja.h"
 #include "../src/core/InputSchemes.h"
+#include "../src/core/CharacterSetTogglePolicy.h"
 #include "../src/core/JsonInteger.h"
 #include "../src/clipboard/CloudClipboardRoute.h"
 #include "../src/system/TypingStatistics.h"
+#include "../src/system/TypingKeyPressRequest.h"
 #include "SystemTheme.h"
 #include "PrecedingCharacters.h"
 #include "../src/voice/VoiceAction.h"
@@ -415,6 +425,9 @@ Json readOptions() {
 bool fcitx_dictionary_sync_started = false;
 
 void startDictionarySync(const Json &options) {
+  if (const auto directory = options.find("preferences_directory");
+      directory != options.end() && directory->is_string())
+    (void)msime::linux_host::start_settings_sync(directory->get_ref<const std::string &>());
   if (fcitx_dictionary_sync_started) return;
   try {
     const auto directory = options.value("preferences_directory", std::string{});
@@ -430,6 +443,7 @@ void startDictionarySync(const Json &options) {
 
 // 插件的代码在 Fcitx5 卸载它之后不能再运行：与 fcitx_detached_jobs 一样等后台线程真正退出（正在跑的那一次同步受锁的 5 秒等待和每个请求的超时约束）。
 void stopDictionarySync() {
+  (void)msime_client_settings_sync_stop(UINT32_MAX);
   if (!fcitx_dictionary_sync_started) return;
   (void)msime_client_dictionary_sync_stop(UINT32_MAX);
   fcitx_dictionary_sync_started = false;
@@ -552,6 +566,8 @@ bool emojiGroupsResultCurrent(const Json &result, uint64_t generation,
 
 bool launchDesktopPanel(const char *panel) {
   if (!panel || !*panel) return false;
+  if (std::strcmp(panel, "quick-phrase-clear") == 0)
+    return msime::linux_host::launch_quick_phrase_clear();
   const char *command = std::getenv("MSIME_CLIENT_SETTINGS_COMMAND");
   if (!command || !*command) command = MSIME_EDITION_SETTINGS_PROGRAM;
   // About, help, feedback and the local dictionary are settings sections, not desktop surfaces, so each travels as "settings:<category>" exactly as the IBus host sends it; the bare name is not a route head and the shared parser would reject it, leaving the window on its home page.
@@ -582,11 +598,27 @@ class FcitxState : public fcitx::InputContextProperty {
 public:
   // system_dark is the engine's last probed appearance, so a context opened between probes starts in it rather than in light until the next change.
   FcitxState(fcitx::InputContext &ic, FcitxEngine *engine, fcitx::EventLoop &loop, bool system_dark)
-      : ic_(ic), engine_(engine), loop_(&loop), system_dark_(system_dark) {
+      : ic_(ic), engine_(engine), loop_(&loop), system_dark_(system_dark)
+#ifdef MSIME_FCITX5_CUSTOM_IM_INFORMATION
+        , mode_hud_deferred_update_(loop)
+#endif
+  {
     wave_overlay_surface_ = create_fcitx_wave_overlay_surface(
         [this](msime::linux_host::WaveOverlayModel::Action action) { handleVoiceOverlayAction(action); });
     preferences_timer_ = loop.addTimeEvent(CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + 250000,
         10000, [this](fcitx::EventSourceTime *timer, uint64_t) {
+          // 焦点不在这里、也没有会话时这一批刷新无事可做：失焦时 close() 已经放掉会话、
+          // 写完按键统计、收起浮层，剩下的读取只对活着的会话有意义。而 Fcitx5 会为进过的
+          // 每个输入框各留一份 FcitxState 和它自己的这一拍，照旧每拍跑一遍，成本随今天点过
+          // 的窗口数线性叠加：每一拍都要经宿主 ABI 读偏好与 provider 套接字（各是一次 JSON），
+          // 还会把 UI 更新推给前端。跳到下一拍，只留下保存重试这类真正需要跑完的任务。
+          const bool idle = !ic_.hasFocus() && !session_ && !preferences_job_.valid() &&
+                            !preferences_save_job_.valid();
+          if (idle) {
+            timer->setNextInterval(250000);
+            timer->setOneShot();
+            return true;
+          }
           refreshDictionaryQuiesce();
           refreshProviderSockets();
           refreshPreferences();
@@ -626,6 +658,9 @@ public:
   }
   ~FcitxState() override { close(); }
   void close() {
+#ifdef MSIME_FCITX5_CUSTOM_IM_INFORMATION
+    mode_hud_deferred_update_.cancel();
+#endif
 #ifdef MSIME_FCITX5_NATIVE_CANVAS
     if (native_canvas_) native_canvas_->hide();
     discardExpanded();
@@ -765,6 +800,14 @@ public:
   // 菜单动作能否作用到这个上下文：有焦点，或者它是失焦后托盘仍然指向的那一个。FcitxEngine 在这里只是前向声明，定义在它之后。
   bool menuTarget() const;
   void clearPanel() {
+#ifdef MSIME_FCITX5_CUSTOM_IM_INFORMATION
+    mode_hud_deferred_update_.cancel();
+#endif
+#ifndef MSIME_FCITX5_CUSTOM_IM_INFORMATION
+    mode_hud_aux_id_++;
+    mode_hud_aux_timer_.reset();
+    mode_hud_aux_text_.clear();
+#endif
 #ifdef MSIME_FCITX5_NATIVE_CANVAS
     discardExpanded();
     if (native_canvas_) native_canvas_->hide();
@@ -1931,6 +1974,7 @@ public:
     preferences_ = std::move(session_preferences);
     applyContextOverrides(preferences_);
     traditional_ = preferences_.value("traditional_chinese_output", false);
+    cantonese_simplified_output_ = preferences_.value("cantonese_simplified_output", false);
     traditional_variant_ = msime_linux_traditional_variant(
         preferences_.value("traditional_chinese_variant", std::string("s2t")));
     chinese_punctuation_ = preferences_.value("chinese_punctuation", true);
@@ -2117,6 +2161,8 @@ public:
             // A width chosen here that the store does not hold - its save failed, or a private window, which never saves - is not undone by the store, as a failed scheme choice is kept; the next session re-reads the store.
             if (!private_ && !unsavedChoice("", "character_width")) syncSessionCharacterWidth();
             traditional_ = preferences_.value("traditional_chinese_output", traditional_);
+            cantonese_simplified_output_ = preferences_.value(
+                "cantonese_simplified_output", cantonese_simplified_output_);
             traditional_variant_ = msime_linux_traditional_variant(
                 preferences_.value("traditional_chinese_variant", std::string("s2t")));
             chinese_punctuation_ = preferences_.value("chinese_punctuation", chinese_punctuation_);
@@ -2735,13 +2781,14 @@ public:
   // `typingStatistics` is false for text the Engine generated rather than the user typed out (the expression, command and mention modes), which the statistics leave out.
   void commitText(const std::string &text,
                   std::optional<msime::linux_host::TypingSource> source = std::nullopt,
-                  bool typingStatistics = true) {
+                  bool typingStatistics = true,
+                  const std::optional<std::string> &spaced = std::nullopt) {
     if (text.empty()) return;
     // 提交前的文档不再描述新光标；先作废，保留同步前端在提交回调内发布的新前文。
     ic_.surroundingText().invalidate();
-    ic_.commitString(text);
+    ic_.commitString(spaced ? *spaced : text);
     if (typingStatistics) recordTypingStatistics(text, source.value_or(typingSource()));
-    rememberSmartPunctuationCommit(text);
+    rememberSmartPunctuationCommit(spaced ? *spaced : text);
   }
   // 「宣传水杉输入法」：先把正在输入的组字上屏，再插入固定的产品介绍（MenuLabels.h 的 kPromotionText），与 IBus 宿主相同。Fcitx5 只从工具栏菜单项进入，不占用 Ctrl+Shift+P：Linux 应用普遍把它用作命令面板或隐私窗口。
   void commitPromotion() {
@@ -3570,7 +3617,8 @@ public:
         last_smart_punctuation_at_ = {};
       }
       commitText(text, std::nullopt,
-                 !context.is_object() || context.value("typing_statistics", true));
+                 !context.is_object() || context.value("typing_statistics", true),
+                 crossCommitText(text, context));
       // 上屏音（或随上屏前进的旋律音符）由生命周期核心在这次派发里出过了，排在按键音之后；隐私字段里核心什么都不出。回复的 feedback 带着上屏之后的打字特效：上屏不计数，只报告连击现在的样子，停顿后断掉的连击就这样让接着画出的辅助行跟着清掉。focus 等不是派发的调用没有它，连击照旧。
       if (const auto effect = msime::linux_host::reply_typing_effect(result); effect && !text.empty())
         typing_combo_ = msime::linux_host::typing_effect_combo(*effect);
@@ -3606,6 +3654,17 @@ public:
       return preceding_characters_with_validated_length<std::vector<std::string>>(
           text, surrounding.cursor(), count, *validatedLength);
     return preceding_characters(text, surrounding.cursor(), count);
+  }
+  std::optional<std::string> crossCommitText(const std::string &text, const Json &context) {
+    if (!preferences_.value("cross_commit_spacing", false) || text.empty() ||
+        !context.is_object() || !ic_.hasFocus() || restricted() || fullwidthOutput() ||
+        !pending_caret_.empty())
+      return std::nullopt;
+    const auto preceding = precedingCharacters(1);
+    if (!preceding || preceding->empty()) return std::nullopt;
+    const auto &scalar = preceding->front();
+    return format_cross_commit(preferences_, ic_.program(), context, text,
+                               fcitx::utf8::getChar(scalar.begin(), scalar.end()));
   }
   bool composingOrCandidates() const {
     return msime::linux_host::view_has_composition(
@@ -4043,6 +4102,26 @@ public:
   bool traditionalApplies() const {
     return traditional_ && scriptConversionApplies();
   }
+  int characterSetScheme() const {
+    return msime::linux_host::scheme_number(effectiveScheme());
+  }
+  bool characterSetFollowsCantonese() const {
+    return msime::linux_host::character_set::follows_cantonese(characterSetScheme());
+  }
+  bool characterSetChecked() const {
+    return msime::linux_host::character_set::checked(
+        characterSetScheme(), traditional_, cantonese_simplified_output_);
+  }
+  bool toggleCharacterSet() {
+    if (!session_ || (!scriptConversionApplies() && !characterSetFollowsCantonese()))
+      return false;
+    if (characterSetFollowsCantonese()) {
+      if (!toggleTopLevelBoolean("cantonese_simplified_output")) return false;
+      cantonese_simplified_output_ = preferences_.value("cantonese_simplified_output", false);
+      return true;
+    }
+    return toggleTraditional();
+  }
   bool toggleTraditional() {
     if (!session_ || !scriptConversionApplies()) return false;
     traditional_ = !traditional_;
@@ -4162,7 +4241,7 @@ public:
   // 生命周期核心最近一次报告的连击数（msime_client_key 的返回值或派发回复的 feedback），以及按住的那个键：它的自动重复只开新的一轮、不出声不画，见 keyDown。
   std::uint32_t typing_combo_ = 0;
   msime::linux_host::KeyRepeat key_repeat_;
-  // Every key event MSIME receives passes through here before key() routes it, so the heatmap counts keys the IME consumes for a composition as well as keys it hands back to the application. Only key downs count, once per physical press; a raw code below 8 has no evdev key behind it (a synthetic event, such as a panel's typed key).
+  // 在 key() 分派前采集物理键及来源，包含组字和透传。raw code 小于 8 的合成事件不计入。
   void countKeyPress(const fcitx::KeyEvent &event) {
     const auto code = event.rawKey().code();
     if (code < 8) return;
@@ -4183,22 +4262,21 @@ public:
     if (id.empty() || options_path_.empty() || options_path_.front() != '/') return;
     const auto day = msime::linux_host::local_day(std::time(nullptr));
     if (day.empty()) return;
-    flushKeyPresses(key_presses_.add(id, options_path_, day, now));
+    const auto source = msime::linux_host::typing_key_press_source(
+        input_enabled_, view_, [this] { return typingSource(); });
+    flushKeyPresses(key_presses_.add(id, options_path_, day, now, source));
   }
   // Writes the pending key presses now, for FcitxEngine's teardown.
   void flushPendingKeyPresses() { flushKeyPresses(key_presses_.take()); }
-  // Sends one batch to the store's record_keys operation on the calling thread.
+  // 在调用线程上写出一批按键总计和按下时的来源快照。
   static void writeKeyPresses(const msime::linux_host::KeyPressBatch &pending) {
     try {
-      const auto request = Json{
-          {"directory", pending.directory},
-          {"action", Json{{"operation", "record_keys"}, {"day", pending.day}, {"keys", pending.keys}}}}
-                               .dump();
+      const auto request = msime::linux_host::typing_key_press_request(pending).dump();
       if (auto *raw = msime_client_typing_statistics(
               reinterpret_cast<const uint8_t *>(request.data()), request.size()))
         msime::host_api::discard_string(raw);
     } catch (...) {
-      // Statistics are best effort and must never affect typing.
+      // 统计失败不能影响输入。
     }
   }
   // Writes a batch of key press counts on its own thread, as recordTypingStatistics does for commits, or on the loop once the addon is unloading (see ~FcitxEngine).
@@ -4273,6 +4351,7 @@ public:
   FcitxEngine *engine_;
   bool private_ = false;
   bool traditional_ = false;
+  bool cantonese_simplified_output_ = false;
   // 偏好 `traditional_chinese_variant` 的编号（0 s2t、1 s2tw、2 s2twp）。
   uint32_t traditional_variant_ = 0;
   bool chinese_punctuation_ = true;
@@ -4455,6 +4534,12 @@ public:
   bool mode_hud_after_focus_ = false;
   std::unique_ptr<fcitx::EventSourceTime> mode_hud_focus_timer_;
 #endif
+#ifndef MSIME_FCITX5_CUSTOM_IM_INFORMATION
+  // 旧版开发头没有自定义模式提示 API 时，用辅助行承载提示，并让过期回调不能清掉后来的内容。
+  uint64_t mode_hud_aux_id_ = 0;
+  std::string mode_hud_aux_text_;
+  std::unique_ptr<fcitx::EventSourceTime> mode_hud_aux_timer_;
+#endif
   bool ctrl_down_ = false;
   std::chrono::steady_clock::time_point modifier_toggle_deadline_{};
   std::shared_future<Json> voice_job_;
@@ -4482,6 +4567,9 @@ public:
   std::unique_ptr<fcitx::EventSourceIO> wave_overlay_io_;
   int wave_overlay_io_fd_ = -1;
   bool system_dark_ = false;
+#ifdef MSIME_FCITX5_CUSTOM_IM_INFORMATION
+  msime::linux_host::ModeHudDeferredUpdate mode_hud_deferred_update_;
+#endif
   bool word_character_enabled_ = true;
   bool word_character_minus_equal_ = false;
   bool translation_candidates_active_ = false;
@@ -5880,7 +5968,9 @@ public:
       auto *state = ic->propertyFor(factory_);
       if (!state || state->restricted() ||
           (std::strcmp(panel_, "voice") == 0 && !state->voice_enabled_)) return;
-      if (std::strcmp(panel_, "local-translation") == 0)
+      if (std::strcmp(panel_, "dictionary-groups") == 0)
+        msime::linux_host::launch_dictionary_collections(state->options_path_);
+      else if (std::strcmp(panel_, "local-translation") == 0)
         msime::linux_host::launch_local_translation(state->options_path_);
       else launchDesktopPanel(panel_);
     } catch (...) {}
@@ -6347,19 +6437,23 @@ public:
   explicit FcitxTraditionalAction(fcitx::FactoryFor<FcitxState> *factory) : factory_(factory) {
     setCheckable(true);
   }
-  std::string shortText(fcitx::InputContext *) const override { return msime::linux_host::menu_label::kTraditionalOutput; }
+  std::string shortText(fcitx::InputContext *ic) const override {
+    if (!ic) return msime::linux_host::menu_label::kTraditionalOutput;
+    const auto *state = ic->propertyFor(factory_);
+    return msime::linux_host::character_set::label(state->characterSetScheme());
+  }
   std::string icon(fcitx::InputContext *) const override { return "input-keyboard"; }
   bool isChecked(fcitx::InputContext *ic) const override {
     if (!ic) return false;
     const auto *state = ic->propertyFor(factory_);
-    return state->session_ && state->traditionalApplies();
+    return state->session_ && state->characterSetChecked();
   }
   void activate(fcitx::InputContext *ic) override {
     if (!ic || !ic->propertyFor(factory_)->menuTarget()) return;
     try {
       auto *state = ic->propertyFor(factory_);
       if (state->restricted() || state->privateInput()) return;
-      if (state->toggleTraditional()) update(ic);
+      if (state->toggleCharacterSet()) update(ic);
     } catch (...) {}
   }
 private:
@@ -6662,6 +6756,29 @@ public:
     // 用户的候选窗样式（缩放、内边距、不透明度、翻页箭头）与皮肤包的行圆角，照 macOS 的 StyledCandidateSkin 生成进主题。
     auto style = host::read_fcitx_candidate_style(preferences);
     style.item_radius = host::candidate_skin_item_radius(catalog, resolved.candidate_skin);
+    style.font_size = host::scaled_candidate_font_size(host::read_candidate_font(preferences));
+    if (const auto geometry = host::candidate_skin_classic_geometry(catalog, resolved.candidate_skin, style.horizontal)) {
+      if (geometry->padding) {
+        style.skin_padding = geometry->padding->value;
+        style.skin_padding_em = geometry->padding->em;
+      }
+      if (geometry->item_gap) {
+        style.skin_item_gap = geometry->item_gap->value;
+        style.skin_item_gap_em = geometry->item_gap->em;
+      }
+      if (geometry->item_extra_height) {
+        style.skin_item_extra_height = geometry->item_extra_height->value;
+        style.skin_item_extra_height_em = geometry->item_extra_height->em;
+      }
+      if (geometry->number_inset) {
+        style.skin_number_inset = geometry->number_inset->value;
+        style.skin_number_inset_em = geometry->number_inset->em;
+      }
+      if (geometry->item_padding_right) {
+        style.skin_item_padding_right = geometry->item_padding_right->value;
+        style.skin_item_padding_right_em = geometry->item_padding_right->em;
+      }
+    }
     // logo 只在 show_app_logo 打开时画，与 macOS、Windows 相同；已存的偏好文档缺这个键时按共享层的读法当作打开。
     const bool show_logo = [&] {
       if (!preferences.is_object()) return true;
@@ -6692,7 +6809,18 @@ public:
         {"request", host::candidate_theme_request(preferences, host::candidate_dark_theme(preferences, system_dark), catalog)},
         {"corner_radius", corner_radius ? Json(*corner_radius) : Json(nullptr)},
         {"user_radius", user_radius},
-        {"style", Json{{"scale", style.scale}, {"padding", style.padding ? Json(*style.padding) : Json(nullptr)},
+        {"style", Json{{"scale", style.scale}, {"font_size", style.font_size},
+                        {"padding", style.padding ? Json(*style.padding) : Json(nullptr)},
+                        {"skin_padding", style.skin_padding ? Json(*style.skin_padding) : Json(nullptr)},
+                        {"skin_padding_em", style.skin_padding_em},
+                        {"skin_item_gap", style.skin_item_gap ? Json(*style.skin_item_gap) : Json(nullptr)},
+                        {"skin_item_gap_em", style.skin_item_gap_em},
+                        {"skin_item_extra_height", style.skin_item_extra_height ? Json(*style.skin_item_extra_height) : Json(nullptr)},
+                        {"skin_item_extra_height_em", style.skin_item_extra_height_em},
+                        {"skin_number_inset", style.skin_number_inset ? Json(*style.skin_number_inset) : Json(nullptr)},
+                        {"skin_number_inset_em", style.skin_number_inset_em},
+                        {"skin_item_padding_right", style.skin_item_padding_right ? Json(*style.skin_item_padding_right) : Json(nullptr)},
+                        {"skin_item_padding_right_em", style.skin_item_padding_right_em},
                        {"opacity", style.opacity}, {"page_arrows", style.page_arrows},
                        {"item_radius", style.item_radius ? Json(*style.item_radius) : Json(nullptr)}}},
         {"logo", show_logo},
@@ -6967,16 +7095,16 @@ public:
     };
     return loop;
   }
-  // 整个插件只有一条悬浮工具栏，与 macOS 的 sharedPanel 相同，跟着当前属主（获得焦点的输入上下文）走。只在开关开着、有上下文接手时才建；建不出来（没有 X 服务器）时记下来不再重试，之后只有状态区的「工具栏」子菜单。
+  // 整个插件只有一条悬浮工具栏，与 macOS 的 sharedPanel 相同，跟着当前属主（获得焦点的输入上下文）走。有活动输入上下文且开关开启时创建；缺少可用的显示协议时沿状态区的「工具栏」子菜单回退。
   msime::linux_host::FloatingToolbar *floatingToolbar(bool create) {
     if (!floating_toolbar_ && create && !floating_toolbar_unavailable_) {
       msime::linux_host::FloatingToolbar::Options options;
       options.icon_path = MSIME_MODE_BADGE_ICON;
       options.display_name = MSIME_EDITION_DISPLAY_NAME;
-      if (auto file = msime::linux_host::floating_toolbar_position_path(
-              std::getenv("XDG_STATE_HOME"), std::getenv("HOME"), MSIME_EDITION_CLIENT_DIRECTORY))
-        options.position_file = *file;
       const char *wayland = std::getenv("WAYLAND_DISPLAY");
+      if (auto file = msime::linux_host::floating_toolbar_position_path(
+              std::getenv("XDG_STATE_HOME"), std::getenv("HOME"), MSIME_EDITION_CLIENT_DIRECTORY, wayland && *wayland))
+        options.position_file = *file;
       options.hide_on_focus_out = wayland && *wayland;
       auto loop = overlayLoop();
       floating_toolbar_ = msime::linux_host::FloatingToolbar::create(
@@ -7313,6 +7441,9 @@ public:
     // 手写、屏幕键盘、表情面板、云词库、云剪贴板和「显示工具栏」与 macOS 一样挂在状态区顶层（arrangeStatusArea）；这里只剩 macOS 菜单里没有的入口。手写识别板只认汉字，不提供手写的版本（日文、越南文和藏文版，LinuxEdition.h 的 MSIME_EDITION_HANDWRITING 为 0）不列它，见 arrangeStatusArea。
     desktop_tools_menu_.addAction(&desktop_clipboard_action_);
     desktop_tools_menu_.addAction(&desktop_voice_action_);
+#ifdef MSIME_HAS_QUICK_PHRASE_CLEAR_SETTINGS
+    desktop_tools_menu_.addAction(&quick_phrase_clear_action_);
+#endif
     desktop_tools_menu_.addAction(&help_action_);
     desktop_tools_menu_.addAction(&feedback_action_);
     desktop_tools_menu_.addAction(&reload_service_action_);
@@ -7338,7 +7469,13 @@ public:
              {&website_action_, MSIME_EDITION_FCITX5_ADDON "-website"},
              {&toolbar_separator_, MSIME_EDITION_FCITX5_ADDON "-toolbar-separator"},
              {&dictionary_action_, MSIME_EDITION_FCITX5_ADDON "-dictionary"},
+#ifdef MSIME_HAS_QUICK_PHRASE_CLEAR_SETTINGS
+             {&quick_phrase_clear_action_, MSIME_EDITION_FCITX5_ADDON "-quick-phrase-clear"},
+#endif
              {&local_translation_action_, MSIME_EDITION_FCITX5_ADDON "-local-translation"},
+#ifdef MSIME_HAS_DICTIONARY_COLLECTIONS
+             {&dictionary_groups_action_, MSIME_EDITION_FCITX5_ADDON "-dictionary-groups"},
+#endif
              {&settings_action_, MSIME_EDITION_FCITX5_ADDON "-settings"},
              {&about_action_, MSIME_EDITION_FCITX5_ADDON "-about"},
              {&scheme_quanpin_action_, MSIME_EDITION_FCITX5_ADDON "-scheme-quanpin"},
@@ -7747,10 +7884,17 @@ public:
     state->cancelFocusInputModeHud();
     dismissModeBadge(event.inputContext());
 #endif
-    // 切换到别的输入法时，把打开的韩文音节、注音转换、越南文单词或藏文音节串作为文字结束，因为它已经是用户写下的内容。失焦不需要在这里处理：那时 Fcitx5 会自己上屏客户端预编辑（见 focus_watch_）。
+    // 切换到别的输入法时，先把普通中文组字的读入串原样上屏。Fcitx5 的
+    // InputContextSwitchInputMethod 不保证客户端预编辑会替插件交给编辑器；直接关会话会把
+    // nihao 这样的内容丢掉。已经由客户端预编辑承载的韩文、注音、越南文和藏文仍走下面
+    // 的 commits_on_blur 分支，避免同一段文字上屏两次。失焦不需要在这里处理：那时
+    // Fcitx5 会自己上屏客户端预编辑（见 focus_watch_）。
     if (event.type() == fcitx::EventType::InputContextSwitchInputMethod && state->session_ &&
-        state->commitsOnBlur() && !state->view_.value("editing_text", std::string{}).empty()) {
-      try { state->command(MSIME_FINISH_COMPOSITION); } catch (...) {}
+        !state->view_.value("editing_text", std::string{}).empty()) {
+      try {
+        if (state->commitsOnBlur()) state->command(MSIME_FINISH_COMPOSITION);
+        else state->command(MSIME_COMMIT_RAW);
+      } catch (...) {}
     }
     // 失焦时会话和状态动作留给托盘菜单（见 holdMenuContext 与 README「状态区」一段）；换输入法等其余情况照旧关掉、清空。
     if (event.type() == fcitx::EventType::InputContextFocusOut && !state->restricted()) {
@@ -7824,6 +7968,9 @@ public:
         {&voice_action_, state->session_ && state->voice_enabled_ && focused}, {&voice_cancel_action_, focused},
 #ifdef MSIME_HAS_LOCAL_TRANSLATION_SETTINGS
         {&local_translation_action_, true},
+#endif
+#ifdef MSIME_HAS_DICTIONARY_COLLECTIONS
+        {&dictionary_groups_action_, true},
 #endif
         {&settings_action_, true}, {&about_action_, true},
         {&dictionary_action_, true}, {&maintenance_action_, focused}, {&nine_key_action_, true},
@@ -8181,6 +8328,12 @@ public:
   bool vocabulary_listed_ = false;
   FcitxDesktopPanelAction desktop_cloud_clipboard_action_{&factory_, "cloud-clipboard", msime::linux_host::menu_label::kCloudClipboard};
   FcitxDesktopPanelAction dictionary_action_{&factory_, "dictionary", msime::linux_host::menu_label::kDictionary};
+#ifdef MSIME_HAS_QUICK_PHRASE_CLEAR_SETTINGS
+  FcitxDesktopPanelAction quick_phrase_clear_action_{&factory_, "quick-phrase-clear", "清空快捷短语…"};
+#endif
+#ifdef MSIME_HAS_DICTIONARY_COLLECTIONS
+  FcitxDesktopPanelAction dictionary_groups_action_{&factory_, "dictionary-groups", "词库分组…"};
+#endif
   FcitxDesktopPanelAction local_translation_action_{&factory_, "local-translation", "本地模型翻译…"};
   FcitxDesktopPanelAction settings_action_{&factory_, "settings", msime::linux_host::menu_label::kSettings};
   FcitxToolbarAction toolbar_action_;
@@ -8293,13 +8446,9 @@ void FcitxState::refreshToolbar() {
   engine_->arrangeStatusArea(&ic_);
 }
 
-// 候选页下方的辅助行：页码、本地模式、候选预编辑显示拼音时的拼音、光标后编辑生效时的「候选编辑：光标后」，最后是打字连击（有的时候）。提示排在连击前面，连击数随按键变宽变窄时提示不跟着挪（CaretEditSuffix.h）。
+// 候选页下方的辅助行：本地模式、候选预编辑显示拼音时的拼音、光标后编辑生效时的「候选编辑：光标后」、打字连击（有的时候），页码排在最后。classicui 横排时把这一行画在候选那一行的开头，页码放在最前面会挡在拼音前头；macOS 首行把「1 / 3」靠右画在拼音后面，这里照那个顺序排。提示排在连击前面，连击数随按键变宽变窄时提示不跟着挪（CaretEditSuffix.h）。
 std::string FcitxState::candidateAux() const {
-  const auto page = msime::linux_host::strict_json_required_integer<int>(view_.at("page"));
-  const auto page_count =
-      msime::linux_host::strict_json_required_integer<int>(view_.at("page_count"));
-  std::string aux = msime::linux_host::candidate_page_indicator(page, page_count);
-  if (!preferences_.value("show_candidate_page_number", true)) aux.clear();
+  std::string aux;
   const auto mode = view_.value("local_mode", std::string("none"));
   if (const char *modeLabel = msime::linux_host::candidate_local_mode_label(mode))
     aux += (aux.empty() ? "" : " · ") + std::string(modeLabel);
@@ -8319,6 +8468,12 @@ std::string FcitxState::candidateAux() const {
   msime::linux_host::append_caret_edit_suffix_hint(aux, msime::linux_host::caret_edit_suffix(view_), " · ");
   const auto combo = msime::linux_host::typing_combo_label(typing_combo_);
   if (!combo.empty()) aux += (aux.empty() ? "" : " · ") + combo;
+  if (preferences_.value("show_candidate_page_number", true)) {
+    const auto page = msime::linux_host::strict_json_required_integer<int>(view_.at("page"));
+    const auto page_count =
+        msime::linux_host::strict_json_required_integer<int>(view_.at("page_count"));
+    aux += (aux.empty() ? "" : " · ") + msime::linux_host::candidate_page_indicator(page, page_count);
+  }
   return aux;
 }
 
@@ -8396,7 +8551,13 @@ void FcitxState::render() {
       preedit.setCursor(static_cast<int>(composed.text.size()));
     if (ic_.capabilityFlags().test(fcitx::CapabilityFlag::Preedit))
       ic_.inputPanel().setClientPreedit(preedit);
-    else ic_.inputPanel().setPreedit(preedit);
+    else if (alwaysInline ||
+             preferences_.value("candidate_preedit_style",
+                                std::string("pinyin")) != "empty")
+      // 不支持客户端预编辑的编辑器只能由 Fcitx5
+      // 的候选面板代画。候选窗口预编辑关闭时，
+      // 不能把行内预编辑样式偷偷回退成候选窗顶端的一行；韩文等必须内嵌的方案仍例外。
+      ic_.inputPanel().setPreedit(preedit);
   }
   if (!view_.at("candidates").empty()) {
     // Look up the registered factory via the owning engine for stable candidate callbacks.
@@ -8899,7 +9060,6 @@ msime::linux_host::CandidateTheme fcitx_mode_badge_theme(const Json &preferences
 }
 
 void FcitxState::showInputModeHud([[maybe_unused]] ModeHudTrigger trigger) {
-#ifdef MSIME_FCITX5_CUSTOM_IM_INFORMATION
 #ifdef MSIME_FCITX5_MODE_BADGE
   // 新的提示取代还在等光标的那条获得焦点提示。
   if (trigger != ModeHudTrigger::FocusSettled) cancelFocusInputModeHud();
@@ -8948,13 +9108,41 @@ void FcitxState::showInputModeHud([[maybe_unused]] ModeHudTrigger trigger) {
 #endif
   // 徽章已经放在光标旁时不再发面板提示：macOS 只显示一处。
   if (hint == msime::linux_host::ModeBadgeHint::CaretBadge) return;
-  if (auto *instance = engine_->instance()) {
+#ifdef MSIME_FCITX5_CUSTOM_IM_INFORMATION
+  if (engine_->instance()) {
+    mode_hud_deferred_update_.schedule(label, [this](const std::string &deferred_label) {
+      // Fcitx5 的自定义提示会同步刷新输入面板；把它排到按键或焦点事件返回后，避免 Qt 输入法模块在事件栈内重入。
+      if (!ic_.hasFocus() || restricted() || privateInput()) return;
+      auto *deferred_instance = engine_->instance();
+      if (!deferred_instance) return;
 #ifdef MSIME_FCITX5_HINT_FONT
-    instance->showCustomInputMethodInformation(&ic_, engine_->modeHintLabel(ic_.display(), label));
+      deferred_instance->showCustomInputMethodInformation(&ic_,
+          engine_->modeHintLabel(ic_.display(), deferred_label));
 #else
-    instance->showCustomInputMethodInformation(&ic_, label);
+      deferred_instance->showCustomInputMethodInformation(&ic_, deferred_label);
 #endif
+    });
   }
+#else
+  // 5.1.11 以前的开发头没有 showCustomInputMethodInformation；辅助行仍是 Fcitx5 的稳定接口。
+  ++mode_hud_aux_id_;
+  mode_hud_aux_text_ = label;
+  ic_.inputPanel().setAuxUp(fcitx::Text(label));
+  ic_.updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+  const auto id = mode_hud_aux_id_;
+  mode_hud_aux_timer_ = loop_->addTimeEvent(
+      CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + 600000, 0,
+      [this, id](fcitx::EventSourceTime *timer, uint64_t) {
+        timer->setOneShot();
+        if (id != mode_hud_aux_id_ || mode_hud_aux_text_.empty()) return true;
+        if (!msime::linux_host::view_is_composing(view_) &&
+            ic_.inputPanel().auxUp().toString() == mode_hud_aux_text_) {
+          ic_.inputPanel().setAuxUp(fcitx::Text());
+          ic_.updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+          mode_hud_aux_text_.clear();
+        }
+        return true;
+      });
 #endif
 }
 
@@ -8968,7 +9156,7 @@ msime::linux_host::FloatingToolbarState FcitxState::floatingToolbarState() const
   toolbar.scheme_title = schemeMenuTitle(toolbar.scheme);
   toolbar.chinese_punctuation = chinese_punctuation_;
   toolbar.fullwidth = fullwidthOutput();
-  toolbar.traditional = traditional_;
+  toolbar.traditional = characterSetChecked();
   for (const char *scheme : msime::linux_host::kSchemeMenuOrder) {
     const std::string_view id(scheme);
     const bool offered = id == "cantonese" || id == "zhuyin" || id == "stroke" ? schemeAvailable(scheme)
@@ -9463,18 +9651,30 @@ bool FcitxState::key(fcitx::KeyEvent &event) {
         !ic_.hasFocus() || restricted())
       return false;
     const bool keypad = sym >= FcitxKey_KP_Space && sym <= FcitxKey_KP_9;
+    const auto scalar = static_cast<char32_t>(fcitx::Key::keySymToUnicode(sym));
     const auto text = msime::linux_host::english_mode_output(
-        static_cast<char32_t>(fcitx::Key::keySymToUnicode(sym)), keypad,
+        scalar, keypad,
         punctuation_lock_ == 1 || (punctuation_lock_ == 0 && english_chinese_punctuation_),
         fullwidthOutput(), english_punctuation_, viewPunctuationMarks());
-    if (text.empty()) return false;
+    if (text.empty()) {
+      if (!preferences_.value("cross_commit_spacing", false) || keypad ||
+          states.test(fcitx::KeyState::Mod5) || scalar > 0x7f ||
+          !std::isalnum(static_cast<unsigned char>(scalar)))
+        return false;
+      const std::string literal(1, static_cast<char>(scalar));
+      const auto spaced = crossCommitText(literal, Json{
+          {"scheme", typingScheme()}, {"local_mode", "direct_english"}});
+      if (!spaced) return false;
+      commitText(literal, msime::linux_host::TypingSource::English, true, spaced);
+      return true;
+    }
     commitText(text, msime::linux_host::TypingSource::English);
     return true;
   }
   if (character_set_shortcut_enabled_ && ctrl && shift && !alt &&
       (sym == FcitxKey_f || sym == FcitxKey_F)) {
     // The composition stays: the character set only changes how its candidates are written, as on Windows.
-    if (!toggleTraditional()) return false;
+    if (!toggleCharacterSet()) return false;
     toggle_chord_held_ = FcitxKey_f;
     return true;
   }

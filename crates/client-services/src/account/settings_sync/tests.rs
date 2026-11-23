@@ -57,11 +57,20 @@ fn full_schema() -> AccountPreferenceSchema {
             },
         );
     }
+    for (key, value) in export_desktop_settings_for(DesktopHost::MacOS, &Preferences::default()) {
+        schema
+            .fields
+            .entry(key)
+            .or_insert_with(|| AccountPreferenceField {
+                value_type: value.kind().to_owned(),
+            });
+    }
     schema
 }
 
-/// msime-cloud#1277 加进字段表、此前没有宿主导出的共享偏好；两个思考强度和三个快捷键只有 macOS 能改，共享层的宿主都不导出。
+/// `msime-cloud#1277` 加进字段表、此前没有宿主导出的共享偏好，加上插件列表展示顺序；两个思考强度和三个快捷键只有 macOS 能改，共享层的宿主都不导出。
 const NEW_SHARED_KEYS: &[(&str, &str)] = &[
+    ("plugins.plugin_order", "string"),
     ("mixed_input.quick_phrase", "boolean"),
     ("mixed_input.quick_phrase_frequency", "boolean"),
     ("sentence_association.grammar_model", "string"),
@@ -167,6 +176,9 @@ fn settings_sync_export_is_exactly_the_shared_android_keys() {
     preferences.dictionary_sync_webdav.url = "https://SENTINEL-dictionary.example.test".into();
     preferences.dictionary_sync_webdav.username = "SENTINEL-dictionary-user".into();
     preferences.dictionary_sync_webdav.password = "SENTINEL-dictionary-password".into();
+    preferences.settings_sync_webdav.url = "https://SENTINEL-settings.example.test".into();
+    preferences.settings_sync_webdav.username = "SENTINEL-settings-user".into();
+    preferences.settings_sync_webdav.password = "SENTINEL-settings-password".into();
     let exported = export_android_settings(&preferences, Some(&feedback())).unwrap();
     let keys: Vec<&str> = exported.keys().map(String::as_str).collect();
     assert_eq!(
@@ -181,6 +193,7 @@ fn settings_sync_export_is_exactly_the_shared_android_keys() {
             "input.frequency_mode",
             "input.frequency_trigger_count",
             "input.learning",
+            "input.nine_key_flick_threshold",
             "input.paired_punctuation",
             "input.quote_style",
             "input.schema",
@@ -195,6 +208,7 @@ fn settings_sync_export_is_exactly_the_shared_android_keys() {
             "platform.android.custom_candidate_skin_dark",
             "platform.android.custom_keyboard_skin",
             "platform.android.custom_theme_base",
+            "platform.android.fourteen_key_letter_widths",
             "platform.android.fourteen_key_style",
             "platform.android.global_theme",
             "platform.android.haptic_strength",
@@ -206,6 +220,7 @@ fn settings_sync_export_is_exactly_the_shared_android_keys() {
             "platform.android.keyboard_skin_light",
             "platform.android.language_key_side",
             "platform.android.nine_key_digit_symbols",
+            "platform.android.nine_key_flick_threshold",
             "platform.android.nine_key_style",
             "platform.android.nine_key_swipe",
             "platform.android.nine_key_symbols",
@@ -318,26 +333,57 @@ fn settings_sync_leaves_a_custom_shuangpin_profile_on_the_device() {
 
 #[test]
 fn settings_sync_preserves_a_local_smart_abc_profile() {
-    let local = Preferences {
-        shuangpin_profile: ShuangpinProfile::SmartAbc,
-        ..Preferences::default()
-    };
-    let exported = export_android_settings(&local, None).unwrap();
-    assert!(!exported.contains_key("input.shuangpin_schema"));
-    let values = BTreeMap::from([(
-        "input.shuangpin_schema".into(),
-        AccountPreferenceValue::String("microsoft".into()),
-    )]);
-    let applied = apply(
-        &local,
-        values,
-        &schema_for(&[("input.shuangpin_schema", "string")]),
-    );
-    assert_eq!(
-        applied.preferences.shuangpin_profile,
-        ShuangpinProfile::SmartAbc
-    );
-    assert!(applied.skipped.is_empty());
+    // 智能 ABC、搜狗、加加、紫光和国标都还不上传：已经发布的 iOS 读到不认识的双拼方案会拒绝整份账号设置。
+    for profile in [
+        ShuangpinProfile::SmartAbc,
+        ShuangpinProfile::Sogou,
+        ShuangpinProfile::Jiajia,
+        ShuangpinProfile::Ziguang,
+        ShuangpinProfile::Guobiao,
+    ] {
+        let local = Preferences {
+            shuangpin_profile: profile,
+            ..Preferences::default()
+        };
+        let exported = export_android_settings(&local, None).unwrap();
+        assert!(
+            !exported.contains_key("input.shuangpin_schema"),
+            "{profile:?}"
+        );
+        let values = BTreeMap::from([(
+            "input.shuangpin_schema".into(),
+            AccountPreferenceValue::String("microsoft".into()),
+        )]);
+        let applied = apply(
+            &local,
+            values,
+            &schema_for(&[("input.shuangpin_schema", "string")]),
+        );
+        assert_eq!(applied.preferences.shuangpin_profile, profile);
+        assert!(applied.skipped.is_empty());
+    }
+}
+
+#[test]
+fn settings_sync_applies_downloaded_new_shuangpin_profiles() {
+    for (value, profile) in [
+        ("sogou", ShuangpinProfile::Sogou),
+        ("jiajia", ShuangpinProfile::Jiajia),
+        ("ziguang", ShuangpinProfile::Ziguang),
+        ("guobiao", ShuangpinProfile::Guobiao),
+    ] {
+        let values = BTreeMap::from([(
+            "input.shuangpin_schema".into(),
+            AccountPreferenceValue::String(value.into()),
+        )]);
+        let applied = apply(
+            &Preferences::default(),
+            values,
+            &schema_for(&[("input.shuangpin_schema", "string")]),
+        );
+        assert_eq!(applied.preferences.shuangpin_profile, profile);
+        assert!(applied.skipped.is_empty());
+    }
 }
 
 #[test]
@@ -370,6 +416,7 @@ fn settings_sync_round_trips_every_exported_key() {
         touch_shuangpin_key_hints: !Preferences::default().touch_shuangpin_key_hints,
         touch_twenty_six_key_style: TouchTwentySixKeyStyle::LongSpace,
         touch_fourteen_key_style: TouchFourteenKeyStyle::Emoji,
+        touch_fourteen_key_letter_widths: TouchFourteenKeyLetterWidths::Varied,
         touch_nine_key_style: TouchNineKeyStyle::CommaPeriod,
         touch_number_row: !Preferences::default().touch_number_row,
         touch_twenty_six_symbol_first: !Preferences::default().touch_twenty_six_symbol_first,
@@ -602,7 +649,7 @@ fn settings_sync_unknown_enum_values_skip_only_their_key() {
 
     let unknown_values = [
         ("input.character_set", "cyrillic"),
-        ("input.shuangpin_schema", "sogou"),
+        ("input.shuangpin_schema", "unknown_profile"),
         ("input.wubi_schema", "wubi2030"),
         ("input.frequency_mode", "random"),
         ("input.quote_style", "semantic"),
@@ -1138,18 +1185,24 @@ fn settings_sync_desktop_export_is_the_shared_input_keys_and_its_own_settings() 
     preferences.dictionary_sync_webdav.url = "https://SENTINEL-dictionary.example.test".into();
     preferences.dictionary_sync_webdav.username = "SENTINEL-dictionary-user".into();
     preferences.dictionary_sync_webdav.password = "SENTINEL-dictionary-password".into();
+    preferences.settings_sync_webdav.url = "https://SENTINEL-settings.example.test".into();
+    preferences.settings_sync_webdav.username = "SENTINEL-settings-user".into();
+    preferences.settings_sync_webdav.password = "SENTINEL-settings-password".into();
     let exported = export_desktop_settings(&preferences);
-    assert!(exported
-        .keys()
-        .all(|key| key.starts_with("input.") || NEW_SHARED_KEYS.iter().any(|(new, _)| new == key)));
+    assert!(exported.keys().all(|key| {
+        key.starts_with("input.")
+            || NEW_SHARED_KEYS.iter().any(|(new, _)| new == key)
+            || (cfg!(target_os = "macos") && key.starts_with("platform.macos."))
+    }));
     assert!(exported.values().all(|value| !matches!(
         value,
         AccountPreferenceValue::String(text) if text.contains("SENTINEL")
     )));
     let android = export_android_settings(&preferences, None).unwrap();
+    // 九键 flick 阈值是手机三端共用的 `input.*` 键，桌面不导出。
     let shared: BTreeMap<_, _> = android
         .into_iter()
-        .filter(|(key, _)| key.starts_with("input."))
+        .filter(|(key, _)| key.starts_with("input.") && key != MOBILE_NINE_KEY_FLICK_THRESHOLD)
         .collect();
     let exported_input: BTreeMap<_, _> = exported
         .clone()
@@ -1165,6 +1218,123 @@ fn settings_sync_desktop_export_is_the_shared_input_keys_and_its_own_settings() 
         exported.get("input.wubi_schema"),
         Some(&AccountPreferenceValue::String("wubi86".into()))
     );
+}
+
+/// 桌面没有九键 flick 阈值的设置项，导出的话桌面偏好里的默认 24 会在合并上传时盖掉手机上改的值；应用时也不动桌面偏好里的这个字段。
+#[test]
+fn settings_sync_desktop_hosts_neither_export_nor_apply_the_nine_key_flick_threshold() {
+    let preferences = Preferences {
+        touch_nine_key_flick_threshold: 34,
+        ..Preferences::default()
+    };
+    for host in [DesktopHost::MacOS, DesktopHost::Linux, DesktopHost::Windows] {
+        assert!(!export_desktop_settings_for(host, &preferences)
+            .contains_key(MOBILE_NINE_KEY_FLICK_THRESHOLD));
+        let cloud = document(BTreeMap::from([(
+            MOBILE_NINE_KEY_FLICK_THRESHOLD.into(),
+            AccountPreferenceValue::Integer(34),
+        )]));
+        let applied =
+            apply_desktop_settings_for(host, &Preferences::default(), &cloud, &full_schema())
+                .unwrap();
+        assert_eq!(applied.preferences.touch_nine_key_flick_threshold, 24);
+    }
+}
+
+/// 跨平台键和本平台旧键同时在云端时以跨平台键为准：iOS 改成 20 后，Android 留在云端的旧平台键 30 不能把它改回去。
+#[test]
+fn settings_sync_android_prefers_the_shared_nine_key_flick_threshold_over_its_platform_key() {
+    let schema = full_schema();
+    let applied = apply(
+        &Preferences::default(),
+        BTreeMap::from([
+            (
+                MOBILE_NINE_KEY_FLICK_THRESHOLD.into(),
+                AccountPreferenceValue::Integer(20),
+            ),
+            (
+                NINE_KEY_FLICK_THRESHOLD.into(),
+                AccountPreferenceValue::Integer(30),
+            ),
+        ]),
+        &schema,
+    );
+    assert_eq!(applied.preferences.touch_nine_key_flick_threshold, 20);
+    // 只有旧版本上传过、文档里还没有跨平台键时，退回本平台键。
+    let applied = apply(
+        &Preferences::default(),
+        BTreeMap::from([(
+            NINE_KEY_FLICK_THRESHOLD.into(),
+            AccountPreferenceValue::Integer(30),
+        )]),
+        &schema,
+    );
+    assert_eq!(applied.preferences.touch_nine_key_flick_threshold, 30);
+}
+
+#[test]
+fn settings_sync_plugin_order_round_trips_on_all_desktop_hosts() {
+    let mut remote = Preferences::default();
+    remote.plugins.plugin_order = vec![
+        "phrase_table/synthetic-phrases".into(),
+        "command_table/synthetic-commands".into(),
+    ];
+    let expected = AccountPreferenceValue::String(
+        serde_json::to_string(&remote.plugins.plugin_order).unwrap(),
+    );
+
+    for host in [DesktopHost::Windows, DesktopHost::Linux, DesktopHost::MacOS] {
+        let exported = export_desktop_settings_for(host, &remote);
+        assert_eq!(exported.get(PLUGIN_ORDER), Some(&expected));
+        let applied = apply_desktop_settings_for(
+            host,
+            &Preferences::default(),
+            &document(exported),
+            &full_schema(),
+        )
+        .unwrap();
+        assert!(
+            applied.skipped.is_empty(),
+            "{host:?}: {:?}",
+            applied.skipped
+        );
+        assert_eq!(
+            applied.preferences.plugins.plugin_order,
+            remote.plugins.plugin_order
+        );
+    }
+}
+
+#[test]
+fn settings_sync_plugin_order_skips_invalid_json_without_affecting_other_keys() {
+    for value in [
+        "not-json",
+        "[1]",
+        "[\"command_table/synthetic\",\"command_table/synthetic\"]",
+        "[\"../escape\"]",
+        "[\"command_table/\"]",
+    ] {
+        let settings = BTreeMap::from([
+            (
+                PLUGIN_ORDER.to_owned(),
+                AccountPreferenceValue::String(value.into()),
+            ),
+            (
+                "input.learning".to_owned(),
+                AccountPreferenceValue::Boolean(true),
+            ),
+        ]);
+        let applied = apply_desktop_settings_for(
+            DesktopHost::MacOS,
+            &Preferences::default(),
+            &document(settings),
+            &full_schema(),
+        )
+        .unwrap();
+        assert_eq!(applied.skipped, [PLUGIN_ORDER]);
+        assert!(applied.preferences.learning);
+        assert!(applied.preferences.plugins.plugin_order.is_empty());
+    }
 }
 
 #[test]
@@ -1356,6 +1526,52 @@ fn settings_sync_punctuation_styles_round_trip() {
     .unwrap();
     assert_eq!(applied.preferences.quote_style, QuoteStyle::Curly);
     assert!(applied.skipped.is_empty());
+}
+/// 旧客户端上传的云快照没有 `input.traditional_variant`（只带 `input.character_set`），服务端字段表也可能还没有这个键：Android 应用这样的快照时保留本机已选的臺灣变体，不清回 `s2t`。
+#[test]
+fn android_settings_apply_keeps_the_local_traditional_variant_for_old_snapshots() {
+    for variant in [
+        TraditionalVariant::Taiwan,
+        TraditionalVariant::TaiwanPhrases,
+    ] {
+        let local = Preferences {
+            traditional_chinese_output: true,
+            traditional_chinese_variant: variant,
+            ..Preferences::default()
+        };
+        let mut old = export_android_settings(&local, Some(&feedback())).unwrap();
+        assert!(old.remove("input.traditional_variant").is_some());
+        old.insert(
+            "input.character_set".into(),
+            AccountPreferenceValue::String("simplified".into()),
+        );
+        let applied = apply(&local, old.clone(), &full_schema());
+        assert!(!applied.preferences.traditional_chinese_output);
+        assert_eq!(applied.preferences.traditional_chinese_variant, variant);
+        assert!(applied.skipped.is_empty());
+
+        let mut schema = full_schema();
+        schema.fields.remove("input.traditional_variant");
+        let applied = apply(&local, old, &schema);
+        assert_eq!(applied.preferences.traditional_chinese_variant, variant);
+    }
+    // 新快照里的变体照常应用；认不出的值（`s2hk`）只跳过这个键，由上面的未知取值用例覆盖。
+    let local = Preferences {
+        traditional_chinese_variant: TraditionalVariant::Taiwan,
+        ..Preferences::default()
+    };
+    let applied = apply(
+        &local,
+        BTreeMap::from([(
+            "input.traditional_variant".to_owned(),
+            AccountPreferenceValue::String("s2twp".into()),
+        )]),
+        &full_schema(),
+    );
+    assert_eq!(
+        applied.preferences.traditional_chinese_variant,
+        TraditionalVariant::TaiwanPhrases
+    );
 }
 #[test]
 fn android_keyboard_skin_mode_slots_sync_without_overwriting_global_theme() {
@@ -1766,6 +1982,63 @@ fn language_key_side_syncs_by_its_wire_name() {
     );
 }
 
+/// 14/18 键字母键宽度按共享偏好的写法上传，读回来还是原值；默认的等宽也导出，云端写回 `equal` 时本机回到等宽，云端是本机不认识的分法时只跳过这一个键。
+#[test]
+fn fourteen_key_letter_widths_sync_by_their_wire_names() {
+    let defaults = export_android_settings(&Preferences::default(), None).unwrap();
+    assert_eq!(
+        defaults[FOURTEEN_KEY_LETTER_WIDTHS],
+        AccountPreferenceValue::String("equal".into())
+    );
+
+    let varied = Preferences {
+        touch_fourteen_key_letter_widths: TouchFourteenKeyLetterWidths::Varied,
+        ..Preferences::default()
+    };
+    let exported = export_android_settings(&varied, None).unwrap();
+    assert_eq!(
+        exported[FOURTEEN_KEY_LETTER_WIDTHS],
+        AccountPreferenceValue::String("varied".into())
+    );
+    let applied = apply(&Preferences::default(), exported, &full_schema());
+    assert!(applied.skipped.is_empty(), "{:?}", applied.skipped);
+    assert_eq!(applied.preferences, varied);
+
+    let applied = apply(
+        &varied,
+        BTreeMap::from([(
+            FOURTEEN_KEY_LETTER_WIDTHS.to_owned(),
+            AccountPreferenceValue::String("equal".into()),
+        )]),
+        &full_schema(),
+    );
+    assert!(applied.skipped.is_empty(), "{:?}", applied.skipped);
+    assert_eq!(applied.preferences, Preferences::default());
+
+    let applied = apply(
+        &varied,
+        BTreeMap::from([
+            (
+                FOURTEEN_KEY_LETTER_WIDTHS.to_owned(),
+                AccountPreferenceValue::String("equal_indented".into()),
+            ),
+            (
+                TWENTY_SIX_SYMBOL_FIRST.to_owned(),
+                AccountPreferenceValue::Boolean(true),
+            ),
+        ]),
+        &full_schema(),
+    );
+    assert_eq!(applied.skipped, [FOURTEEN_KEY_LETTER_WIDTHS]);
+    assert_eq!(
+        applied.preferences,
+        Preferences {
+            touch_twenty_six_symbol_first: true,
+            ..varied
+        }
+    );
+}
+
 /// 九键滑动输入数字按共享偏好的写法上传，读回来还是原值；默认值 `off` 也导出，云端才能被改回关闭；云端是本机不认识的写法时只跳过这一个键。同步键与 Android 本机旧设置同名，旧键不在本机同步表里，导出的值只来自共享偏好。
 #[test]
 fn nine_key_swipe_digits_syncs_by_its_wire_names() {
@@ -1831,7 +2104,7 @@ fn nine_key_swipe_digits_syncs_by_its_wire_names() {
     );
 }
 
-/// 每个宿主只导出本机设置页能改、运行时也读的新增共享偏好：Android 一个都不导出，Windows 只有语法模型，Linux 是除思考强度和快捷键之外的全部。
+/// 每个宿主只导出本机设置页能改、运行时也读的新增共享偏好：Android 一个都不导出，Windows 还导出插件列表顺序，Linux 是除思考强度和快捷键之外的全部。
 #[test]
 fn settings_sync_new_shared_keys_follow_what_each_host_can_change() {
     let preferences = new_shared_preferences();
@@ -1840,12 +2113,13 @@ fn settings_sync_new_shared_keys_follow_what_each_host_can_change() {
     let windows = export_desktop_settings_for(DesktopHost::Windows, &preferences);
     assert_eq!(
         exported_new_keys(&windows),
-        ["sentence_association.grammar_model"]
+        ["plugins.plugin_order", "sentence_association.grammar_model"]
     );
     let linux = export_desktop_settings_for(DesktopHost::Linux, &preferences);
     assert_eq!(
         exported_new_keys(&linux),
         [
+            "plugins.plugin_order",
             "mixed_input.quick_phrase",
             "mixed_input.quick_phrase_frequency",
             "sentence_association.grammar_model",
@@ -1864,10 +2138,28 @@ fn settings_sync_new_shared_keys_follow_what_each_host_can_change() {
         linux.get("second_third_candidate.keys"),
         Some(&AccountPreferenceValue::String("semicolon_quote".into()))
     );
-    // macOS 的共享设置页与 Linux 是同一套，这八项在 macOS 上都有控件、运行时也读；两个思考强度和三个切换热键本次不同步（见 [`DesktopHost::MacOS`]）。`platform.macos.*` 是原生回退窗口的快照，这里不写。
+    // macOS 的共享设置页与 Linux 是同一套，这八项在 macOS 上都有控件、运行时也读；两个思考强度和三个切换热键本次不同步（见 [`DesktopHost::MacOS`]）。macOS 另外同步候选窗外观，旧版原生窗口用过的 `platform.macos.*` 键也由同一份文档兼容读取。
     let macos = export_desktop_settings_for(DesktopHost::MacOS, &preferences);
-    assert_eq!(macos, linux);
-    assert!(macos.keys().all(|key| !key.starts_with("platform.")));
+    let mut macos_shared = macos.clone();
+    for key in macos
+        .keys()
+        .filter(|key| key.starts_with("platform.macos."))
+    {
+        macos_shared.remove(key);
+    }
+    assert_eq!(macos_shared, linux);
+    for key in [
+        "platform.macos.global_theme",
+        "platform.macos.custom_theme_base",
+        "platform.macos.custom_candidate_skin",
+        "platform.macos.custom_candidate_skin_dark",
+        "platform.macos.candidate_padding_vertical",
+        "platform.macos.candidate_item_corner_radius",
+        "platform.macos.candidate_scale_percent",
+        "platform.macos.candidate_window_fit_content",
+    ] {
+        assert!(macos.contains_key(key), "{key}");
+    }
 }
 
 /// macOS 往返：导出的每一项都应用回来；账号文档里旧版原生窗口上传的 `platform.macos.*`、别的设备选的思考强度和切换热键都不动本机。
@@ -1882,7 +2174,7 @@ fn settings_sync_macos_round_trips_the_shared_page_keys_and_leaves_the_rest() {
     );
     settings.insert(
         "platform.macos.global_theme".into(),
-        AccountPreferenceValue::String("dongxue".into()),
+        AccountPreferenceValue::String("night".into()),
     );
     settings.insert(
         "ai_assistant.thinking".into(),
@@ -1917,7 +2209,209 @@ fn settings_sync_macos_round_trips_the_shared_page_keys_and_leaves_the_rest() {
     expected.local_modes.date_time_menu = remote.local_modes.date_time_menu;
     expected.second_third_candidate = remote.second_third_candidate;
     expected.translation_ai = remote.translation_ai;
+    expected.global_theme = GlobalTheme::Night;
     assert_eq!(applied.preferences, expected);
+}
+
+#[test]
+fn settings_sync_macos_round_trips_candidate_window_appearance_and_theme() {
+    let local = Preferences::default();
+    let mut remote = Preferences {
+        global_theme: GlobalTheme::Night,
+        candidate_theme: SettingsTheme::Dark,
+        ..Preferences::default()
+    };
+    remote.custom_theme.base = GlobalTheme::Paper;
+    remote.custom_theme.candidate_skin = Some("synthetic-skin".into());
+    remote.custom_theme.candidate_skin_dark = Some("synthetic-dark".into());
+    remote.candidate_layout = CandidateLayout::Horizontal;
+    remote.candidate_preedit_style = CandidatePreeditStyle::Empty;
+    remote.candidate_count_mode = CandidateCountMode::Adaptive;
+    remote.candidate_page_size = 8;
+    remote.candidate_max_width = 640;
+    remote.candidate_columns = 4;
+    remote.candidate_font_size = 22;
+    remote.candidate_preedit_font_size = 20;
+    remote.candidate_translation_font_size = Some(18);
+    remote.candidate_scale_percent = 150;
+    remote.candidate_opacity_percent = 80;
+    remote.candidate_corner_radius = Some(12);
+    remote.candidate_padding = Some(6);
+    remote.candidate_padding_horizontal = Some(4);
+    remote.candidate_padding_vertical = Some(9);
+    remote.candidate_item_padding_horizontal = Some(3);
+    remote.candidate_item_padding_vertical = Some(5);
+    remote.candidate_item_corner_radius = Some(7);
+    remote.candidate_item_spacing = Some(8);
+    remote.candidate_window_fit_content = true;
+    remote.candidate_follow_cursor = false;
+    remote.show_candidate_page_number = false;
+    remote.show_candidate_status = false;
+    remote.show_app_logo = false;
+    remote.expand_candidates = true;
+    remote.show_candidate_expand_button = false;
+    remote.candidate_font_family = "Synthetic Sans".into();
+    remote.candidate_english_font = Some("Synthetic English".into());
+    remote.candidate_fallback_fonts = vec!["Synthetic Sans".into(), "Synthetic CJK".into()];
+    remote.candidate_font_weight = CandidateFontWeight::Semibold;
+    remote.custom_theme.candidate_colors.text = Some("#112233".into());
+    remote.custom_theme.candidate_colors.accent = Some("#223344".into());
+    remote.custom_theme.candidate_colors.selected = Some("#334455".into());
+    remote.custom_theme.candidate_colors.selected_text = Some("#445566".into());
+    remote.custom_theme.candidate_colors.hover = Some("#556677".into());
+    remote.custom_theme.candidate_colors.surface = Some("#667788".into());
+
+    let settings = export_desktop_settings_for(DesktopHost::MacOS, &remote);
+    let applied = apply_desktop_settings_for(
+        DesktopHost::MacOS,
+        &local,
+        &document(settings),
+        &full_schema(),
+    )
+    .unwrap();
+    assert!(applied.skipped.is_empty(), "{:?}", applied.skipped);
+    assert_eq!(applied.preferences.global_theme, remote.global_theme);
+    assert_eq!(applied.preferences.candidate_theme, remote.candidate_theme);
+    assert_eq!(applied.preferences.custom_theme, remote.custom_theme);
+    assert_eq!(
+        applied.preferences.candidate_layout,
+        remote.candidate_layout
+    );
+    assert_eq!(
+        applied.preferences.candidate_preedit_style,
+        remote.candidate_preedit_style
+    );
+    assert_eq!(
+        applied.preferences.candidate_count_mode,
+        remote.candidate_count_mode
+    );
+    assert_eq!(
+        applied.preferences.candidate_page_size,
+        remote.candidate_page_size
+    );
+    assert_eq!(
+        applied.preferences.candidate_max_width,
+        remote.candidate_max_width
+    );
+    assert_eq!(
+        applied.preferences.candidate_columns,
+        remote.candidate_columns
+    );
+    assert_eq!(
+        applied.preferences.candidate_font_size,
+        remote.candidate_font_size
+    );
+    assert_eq!(
+        applied.preferences.candidate_preedit_font_size,
+        remote.candidate_preedit_font_size
+    );
+    assert_eq!(
+        applied.preferences.candidate_translation_font_size,
+        remote.candidate_translation_font_size
+    );
+    assert_eq!(
+        applied.preferences.candidate_scale_percent,
+        remote.candidate_scale_percent
+    );
+    assert_eq!(
+        applied.preferences.candidate_opacity_percent,
+        remote.candidate_opacity_percent
+    );
+    assert_eq!(
+        applied.preferences.candidate_corner_radius,
+        remote.candidate_corner_radius
+    );
+    assert_eq!(
+        applied.preferences.candidate_padding,
+        remote.candidate_padding
+    );
+    assert_eq!(
+        applied.preferences.candidate_padding_vertical,
+        remote.candidate_padding_vertical
+    );
+    assert_eq!(
+        applied.preferences.candidate_item_corner_radius,
+        remote.candidate_item_corner_radius
+    );
+    assert_eq!(
+        applied.preferences.candidate_item_spacing,
+        remote.candidate_item_spacing
+    );
+    assert_eq!(
+        applied.preferences.candidate_window_fit_content,
+        remote.candidate_window_fit_content
+    );
+    assert_eq!(
+        applied.preferences.candidate_follow_cursor,
+        remote.candidate_follow_cursor
+    );
+    assert_eq!(
+        applied.preferences.show_candidate_page_number,
+        remote.show_candidate_page_number
+    );
+    assert_eq!(
+        applied.preferences.show_candidate_status,
+        remote.show_candidate_status
+    );
+    assert_eq!(applied.preferences.show_app_logo, remote.show_app_logo);
+    assert_eq!(
+        applied.preferences.expand_candidates,
+        remote.expand_candidates
+    );
+    assert_eq!(
+        applied.preferences.show_candidate_expand_button,
+        remote.show_candidate_expand_button
+    );
+    assert_eq!(
+        applied.preferences.candidate_font_family,
+        remote.candidate_font_family
+    );
+    assert_eq!(
+        applied.preferences.candidate_english_font,
+        remote.candidate_english_font
+    );
+    assert_eq!(
+        applied.preferences.candidate_fallback_fonts,
+        remote.candidate_fallback_fonts
+    );
+    assert_eq!(
+        applied.preferences.candidate_font_weight,
+        remote.candidate_font_weight
+    );
+}
+
+#[test]
+fn settings_sync_macos_skips_invalid_candidate_values_individually() {
+    let local = Preferences::default();
+    let mut settings = BTreeMap::new();
+    settings.insert(
+        "platform.macos.candidate_max_width".into(),
+        AccountPreferenceValue::Integer(159),
+    );
+    settings.insert(
+        "platform.macos.candidate_color_text".into(),
+        AccountPreferenceValue::String("not-a-color".into()),
+    );
+    settings.insert(
+        "platform.macos.candidate_fallback_fonts".into(),
+        AccountPreferenceValue::String("[1]".into()),
+    );
+    let applied = apply_desktop_settings_for(
+        DesktopHost::MacOS,
+        &local,
+        &document(settings),
+        &full_schema(),
+    )
+    .unwrap();
+    assert_eq!(
+        applied.skipped,
+        vec![
+            "platform.macos.candidate_color_text",
+            "platform.macos.candidate_fallback_fonts",
+            "platform.macos.candidate_max_width",
+        ]
+    );
+    assert_eq!(applied.preferences, local);
 }
 
 /// Linux 往返：导出的每一项都应用回来；Windows 只应用语法模型，云端的 `translation.ai` 等不动本机（Windows 运行时读它，设置里却关不掉）。

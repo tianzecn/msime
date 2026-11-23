@@ -23,6 +23,31 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
     continueAfterFailure = false
   }
 
+  /// 系统编辑器退到后台再回来时，键盘顶栏与按键不能被旧的窗口高度错开（#11780）。
+  func testKeyboardTopRowKeepsItsPositionWhenHostReturnsFromBackground() throws {
+    let app = XCUIApplication()
+    let field = try focusedTryoutKeyboard(app, toolbarTest: true)
+    let toolbarButton = app.buttons["moreShortcut"]
+    let deleteKey = app.buttons["letterDeleteKey"]
+    XCTAssertTrue(toolbarButton.waitForExistence(timeout: 10))
+    XCTAssertTrue(deleteKey.waitForExistence(timeout: 10))
+    let originalGap = deleteKey.frame.minY - toolbarButton.frame.minY
+    let originalToolbarY = toolbarButton.frame.minY
+    keepScreenshot("键盘退后台前", in: app)
+
+    XCUIDevice.shared.press(.home)
+    XCTAssertTrue(app.wait(for: .runningBackground, timeout: 2)
+                  || app.wait(for: .runningBackgroundSuspended, timeout: 6))
+    app.activate()
+
+    XCTAssertTrue(field.waitForExistence(timeout: 10))
+    XCTAssertTrue(toolbarButton.waitForExistence(timeout: 10), "宿主回到前台后应恢复工具栏")
+    XCTAssertTrue(deleteKey.waitForExistence(timeout: 10))
+    keepScreenshot("键盘回到前台", in: app)
+    XCTAssertEqual(toolbarButton.frame.minY, originalToolbarY, accuracy: 1)
+    XCTAssertEqual(deleteKey.frame.minY - toolbarButton.frame.minY, originalGap, accuracy: 1)
+  }
+
   /// 在系统扩展与独立编辑器之间核对粤语逐段选词，不能只检查引擎返回的提交字段。
   func testCantoneseShuangpinPartialSelectionKeepsCommittedPrefixInSystemEditor() throws {
     let app = XCUIApplication()
@@ -106,6 +131,15 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
     try select(last)
     expectDocument("香港地有上" + last)
     keepScreenshot("粤语逐段选词-完成", in: editor)
+
+    type("yk")
+    let top = editor.buttons.matching(NSPredicate(format: "label MATCHES %@", "^候选词 1：有(?:，.*)?$")).firstMatch
+    XCTAssertTrue(top.waitForExistence(timeout: 5), "切换前需要存在粤语首选")
+    keepScreenshot("粤语切换英文-组字中", in: editor)
+    language.tap()
+    expectDocument("香港地有上" + last + "有")
+    XCTAssertEqual(language.label, "切换到中文输入")
+    keepScreenshot("粤语切换英文-转换已上屏", in: editor)
   }
 
   /// 自绘输入框（Flutter 一类）的 insertText 只替换选区、不替换标记文本；全拼选词上屏后输入框里只能剩汉字，拼音不能留在前面（#10873）。编辑器是测试宿主里按这条规则写的 `SelectionOnlyInsertEditor`，经真实的跨进程键盘代理写入。
@@ -191,7 +225,7 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
   }
 
   /// 失败时保留实际界面，区分入口、遮挡和产品行为，不能只看断言行号。
-  private func keepScreenshot(_ name: String, in app: XCUIApplication) {
+  func keepScreenshot(_ name: String, in app: XCUIApplication) {
     let shot = XCTAttachment(screenshot: app.screenshot())
     shot.name = name
     shot.lifetime = .keepAlways
@@ -212,7 +246,7 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
   ///
   /// `fullAccess` 是测试要的「允许完全访问」状态；返回开关最后是否就是这个状态（没走到开关时为假）。
   @discardableResult
-  private func addKeyboardInSettingsIfNeeded(fullAccess wanted: Bool = true) -> Bool {
+  func addKeyboardInSettingsIfNeeded(fullAccess wanted: Bool = true) -> Bool {
     let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
     settings.launch()
     defer { settings.terminate() }
@@ -303,7 +337,7 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
   }
 
   /// 共用系统键盘识别与切换流程，编辑器可以属于产品宿主或独立测试应用。
-  private func activeSystemKeyboard(in app: XCUIApplication, field: XCUIElement,
+  func activeSystemKeyboard(in app: XCUIApplication, field: XCUIElement,
                                     toolbarTest: Bool = false) throws -> XCUIElement {
     // 编辑器出现时自动聚焦，键盘动画期间再次点击可能误触按键。
     let focused = XCTNSPredicateExpectation(
@@ -337,11 +371,18 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
     if globe.waitForExistence(timeout: 6) {
       // 从系统列表直接选中扩展，避免同名系统键盘影响轮转。
       globe.press(forDuration: 1)
-      let entry = app.descendants(matching: .any)
-        .matching(NSPredicate(format: "label BEGINSWITH %@", "水杉输入法")).firstMatch
-      if entry.waitForExistence(timeout: 3) {
-        entry.tap()
-        if try waitForKeyboard(timeout: 6) { return readyKeyboard() }
+      keepScreenshot("系统键盘选择列表", in: app)
+      for host in [app, XCUIApplication(bundleIdentifier: "com.apple.springboard")] {
+        let tree = XCTAttachment(string: host.debugDescription)
+        tree.name = "系统键盘选择列表-可访问树"
+        tree.lifetime = .keepAlways
+        add(tree)
+        let entry = host.descendants(matching: .any)
+          .matching(NSPredicate(format: "label BEGINSWITH %@", "水杉输入法")).firstMatch
+        if entry.waitForExistence(timeout: 3) {
+          entry.tap()
+          if try waitForKeyboard(timeout: 6) { return readyKeyboard() }
+        }
       }
       // 全新的 iOS 27 模拟器默认启用十四个键盘，其中几个显示名相同，所以轮转次数要覆盖整圈，而不是只点寥寥几次。
       for _ in 0..<20 {
@@ -973,7 +1014,7 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
     }
     var expected = ""
     for (identifier, literal) in [("nineKey1", "1"), ("nineKeyZero", "0"),
-                                  ("nineKeyMiddleKey", "."), ("运算符 +", "+"),
+                                  ("bottomLanguageKey", "."), ("nineKeyMiddleKey", "="), ("运算符 +", "+"),
                                   ("运算符 -", "-"), ("运算符 *", "*"), ("运算符 /", "/")] {
       key("字母 N").tap()
       key("字母 I").tap()
@@ -1034,7 +1075,7 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
         switch character {
         case "0": target = key("nineKeyZero")
         case "1"..."9": target = key("nineKey\(character)")
-        case ".": target = key("nineKeyMiddleKey")
+        case ".": target = key("bottomLanguageKey")
         default: target = app.buttons["运算符 \(character)"]
         }
         revealNumberPadSidebarKey(target, in: app)
@@ -1427,9 +1468,12 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
       XCTAssertTrue(link.waitForExistence(timeout: 10))
       link.tap()
     }
-    func openMandarin() {
+    func openLanguage(for schemeIdentifier: String) {
       openSettings("inputSettingsLink")
-      let row = app.buttons["inputLanguage_mandarin"]
+      let language = schemeIdentifier.contains("shuangpin") || schemeIdentifier.contains("ziranma")
+        || schemeIdentifier.contains("microsoft") || schemeIdentifier.contains("shoudao")
+        ? "shuangpin" : "mandarin"
+      let row = app.buttons["inputLanguage_\(language)"]
       XCTAssertTrue(row.waitForExistence(timeout: 5))
       row.tap()
       XCTAssertTrue(app.buttons["designOptionSheetCancel"].waitForExistence(timeout: 5))
@@ -1439,7 +1483,7 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
                     "选项退场后才会保存，不能提前终止宿主")
     }
     func selectScheme(_ identifier: String) {
-      openMandarin()
+      openLanguage(for: identifier)
       let option = app.buttons[identifier]
       XCTAssertTrue(option.waitForExistence(timeout: 5))
       option.tap()
@@ -1452,7 +1496,7 @@ final class KeyboardExtensionEditorUITests: XCTestCase {
       picker.tap()
     }
 
-    openMandarin()
+    openLanguage(for: "inputScheme_quanpin")
     let previousScheme = try XCTUnwrap(app.buttons.allElementsBoundByIndex.first {
       $0.identifier.hasPrefix("inputScheme_") && $0.isSelected
     }?.identifier, "此专项需要已启用的普通话方案")

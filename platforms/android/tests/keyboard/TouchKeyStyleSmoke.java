@@ -75,7 +75,7 @@ public final class TouchKeyStyleSmoke {
             "a style a face cannot draw falls back to standard");
     }
 
-    /** 哪些键面读哪一类样式：中文 26 键读 26 键样式，英文、韩文和其他语言的 26 键保留标准底行。 */
+    /** 哪些键面读哪一类样式：中文方案的 26 键连同其英文模式读 26 键样式，韩文和其他语言的 26 键保留标准底行。 */
     private static void faces() {
         TouchKeyStyle.Styles styles = new TouchKeyStyle.Styles(TouchKeyStyle.Row.EMOJI, TouchKeyStyle.Row.LONG_SPACE,
             TouchKeyStyle.Row.COMMA_PERIOD);
@@ -83,8 +83,8 @@ public final class TouchKeyStyleSmoke {
         for (int scheme : new int[] {InputSchemeTraits.QUANPIN, InputSchemeTraits.SHUANGPIN, InputSchemeTraits.WUBI,
                 InputSchemeTraits.CANTONESE, -1})
             check(styles.forLayout(standard, scheme, false) == TouchKeyStyle.Row.EMOJI, "Chinese 26 key reads its style " + scheme);
-        check(styles.forLayout(standard, InputSchemeTraits.QUANPIN, true) == TouchKeyStyle.Row.STANDARD,
-            "English 26 key keeps the standard row");
+        check(styles.forLayout(standard, InputSchemeTraits.QUANPIN, true) == TouchKeyStyle.Row.EMOJI,
+            "English mode on a Chinese 26 key reads its style");
         for (int scheme : new int[] {InputSchemeTraits.JAPANESE, InputSchemeTraits.VIETNAMESE, InputSchemeTraits.TIBETAN})
             check(styles.forLayout(standard, scheme, false) == TouchKeyStyle.Row.STANDARD, "other languages keep the standard row");
         check(styles.forLayout(KeyboardLayout.KOREAN_LAYOUT, InputSchemeTraits.KOREAN, false) == TouchKeyStyle.Row.STANDARD,
@@ -109,8 +109,8 @@ public final class TouchKeyStyleSmoke {
         for (int scheme : new int[] {InputSchemeTraits.QUANPIN, InputSchemeTraits.SHUANGPIN, InputSchemeTraits.WUBI,
                 InputSchemeTraits.CANTONESE, -1})
             check(longSpace.keepsToolbarRow(standard, scheme), "a Chinese 26 key keyboard keeps the toolbar row " + scheme);
-        // 英文 26 键自己画标准底行，但同一块键盘的工具栏行不随中/英出没。
-        check(longSpace.forLayout(standard, InputSchemeTraits.QUANPIN, true) == TouchKeyStyle.Row.STANDARD
+        // 英文模式沿用同一中文方案的样式，工具栏行也不随中/英出没。
+        check(longSpace.forLayout(standard, InputSchemeTraits.QUANPIN, true) == TouchKeyStyle.Row.LONG_SPACE
             && longSpace.keepsToolbarRow(standard, InputSchemeTraits.QUANPIN), "English on the same keyboard keeps the row");
         for (int scheme : new int[] {InputSchemeTraits.JAPANESE, InputSchemeTraits.VIETNAMESE, InputSchemeTraits.TIBETAN})
             check(!longSpace.keepsToolbarRow(standard, scheme), "other languages draw no long space and keep no row " + scheme);
@@ -126,11 +126,12 @@ public final class TouchKeyStyleSmoke {
 
     private static void twentySixKeyRows() {
         int layout = KeyboardLayout.STANDARD_TOUCH_LAYOUT;
-        expect(layout, TouchKeyStyle.Row.STANDARD, entries(LAYER, 1.25f, SYMBOL, 1.05f, SPACE, 4f, COMMA, 1f, LANGUAGE, 1.05f, RETURN, 1.9f));
+        expect(layout, TouchKeyStyle.Row.STANDARD,
+            entries(LAYER, 1.5f, SYMBOL, 1f, PERIOD, 1f, SPACE, 3f, COMMA, 1f, LANGUAGE, 1f, RETURN, 1.5f));
         expect(layout, TouchKeyStyle.Row.COMMA_PERIOD,
-            entries(LAYER, 1.25f, SYMBOL, 1.05f, COMMA, 1f, SPACE, 3f, PERIOD, 1f, LANGUAGE, 1.05f, RETURN, 1.9f));
-        expect(layout, TouchKeyStyle.Row.LONG_SPACE, entries(LAYER, 1.25f, COMMA, 1f, SPACE, 5.05f, LANGUAGE, 1.05f, RETURN, 1.9f));
-        expect(layout, TouchKeyStyle.Row.EMOJI, entries(LAYER, 1.25f, EMOJI, 1.05f, SPACE, 4f, COMMA, 1f, LANGUAGE, 1.05f, RETURN, 1.9f));
+            entries(LAYER, 1.5f, SYMBOL, 1f, COMMA, 1f, SPACE, 3f, PERIOD, 1f, LANGUAGE, 1f, RETURN, 1.5f));
+        expect(layout, TouchKeyStyle.Row.LONG_SPACE, entries(LAYER, 1.5f, COMMA, 1f, SPACE, 5f, LANGUAGE, 1f, RETURN, 1.5f));
+        expect(layout, TouchKeyStyle.Row.EMOJI, entries(LAYER, 1.5f, EMOJI, 1f, SPACE, 4f, COMMA, 1f, LANGUAGE, 1f, RETURN, 1.5f));
         check(row(layout, false, TouchKeyStyle.Row.STANDARD).equals(KeyboardActionRow.designEntries(layout, false)),
             "the standard style is today's row");
         check(row(layout, true, TouchKeyStyle.Row.STANDARD).equals(KeyboardActionRow.designEntries(layout, true)),
@@ -138,19 +139,21 @@ public final class TouchKeyStyleSmoke {
         check(row(layout, false, TouchKeyStyle.Row.LONG_SPACE)
                 .equals(KeyboardActionRow.designEntries(layout, false, false, false, false, true)),
             "long_space is exactly the earlier Android long-space row");
-        // 英文模式不受样式影响（长空格沿用旧长空格行的写法），宿主对英文一律传标准样式。
-        for (TouchKeyStyle.Row style : List.of(TouchKeyStyle.Row.COMMA_PERIOD, TouchKeyStyle.Row.EMOJI))
-            check(KeyboardActionRow.designEntries(layout, false, false, false, true, style)
-                    .equals(KeyboardActionRow.designEntries(layout, false, false, false, true)),
-                "English 26 key draws the English row whatever the style");
+        // 英文模式沿用中文方案的样式，但键面文字由英文分支绘制。
+        check(KeyboardActionRow.designEntries(layout, false, false, false, true, TouchKeyStyle.Row.COMMA_PERIOD)
+                .equals(entries(LAYER, 1.5f, SYMBOL, 1f, COMMA, 1f, SPACE, 3f, PERIOD, 1f, LANGUAGE, 1f, RETURN, 1.5f)),
+            "English 26 key keeps comma-period style");
+        check(KeyboardActionRow.designEntries(layout, false, false, false, true, TouchKeyStyle.Row.EMOJI)
+                .equals(entries(LAYER, 1.5f, EMOJI, 1f, SPACE, 4f, COMMA, 1f, LANGUAGE, 1f, RETURN, 1.5f)),
+            "English 26 key keeps emoji style");
     }
 
     private static void fourteenKeyRows() {
         for (int layout : new int[] {KeyboardLayout.FOURTEEN_KEY_LAYOUT, KeyboardLayout.EIGHTEEN_KEY_LAYOUT}) {
-            expect(layout, TouchKeyStyle.Row.STANDARD, entries(LAYER, 1.25f, COMMA, 1f, SPACE, 4f, PERIOD, 1f, LANGUAGE, 1.05f, RETURN, 1.9f));
-            expect(layout, TouchKeyStyle.Row.LONG_SPACE, entries(LAYER, 1.25f, COMMA, 1f, SPACE, 5f, LANGUAGE, 1.05f, RETURN, 1.9f));
+            expect(layout, TouchKeyStyle.Row.STANDARD, entries(LAYER, 1.5f, COMMA, 1f, SPACE, 4f, PERIOD, 1f, LANGUAGE, 1f, RETURN, 1.5f));
+            expect(layout, TouchKeyStyle.Row.LONG_SPACE, entries(LAYER, 1.5f, COMMA, 1f, SPACE, 5f, LANGUAGE, 1f, RETURN, 1.5f));
             // 😀 在原逗号的位置、取原逗号的宽度；逗号挪到原句号的位置、取原句号的宽度。
-            expect(layout, TouchKeyStyle.Row.EMOJI, entries(LAYER, 1.25f, EMOJI, 1f, SPACE, 4f, COMMA, 1f, LANGUAGE, 1.05f, RETURN, 1.9f));
+            expect(layout, TouchKeyStyle.Row.EMOJI, entries(LAYER, 1.5f, EMOJI, 1f, SPACE, 4f, COMMA, 1f, LANGUAGE, 1f, RETURN, 1.5f));
             expect(layout, TouchKeyStyle.Row.COMMA_PERIOD, row(layout, false, TouchKeyStyle.Row.STANDARD));
             check(row(layout, false, TouchKeyStyle.Row.STANDARD).equals(KeyboardActionRow.designEntries(layout, false)),
                 "the standard 14/18 style is today's row");
@@ -162,11 +165,11 @@ public final class TouchKeyStyleSmoke {
 
     private static void nineKeyRows() {
         for (int layout : new int[] {KeyboardLayout.QUANPIN_NINE_KEY_LAYOUT, KeyboardLayout.STROKE_LAYOUT}) {
-            expect(layout, TouchKeyStyle.Row.STANDARD, entries(SYMBOL, 1.05f, LAYER, 1.25f, SPACE, 4f, LANGUAGE, 1.05f, RETURN, 1.9f));
+            expect(layout, TouchKeyStyle.Row.STANDARD, entries(SYMBOL, S, LAYER, H, SPACE, fill(S, H, H, S), LANGUAGE, H, RETURN, S));
             expect(layout, TouchKeyStyle.Row.COMMA_PERIOD,
-                entries(SYMBOL, 1.05f, LAYER, 1.25f, COMMA, 1f, SPACE, 2f, PERIOD, 1f, LANGUAGE, 1.05f, RETURN, 1.9f));
+                entries(SYMBOL, S, LAYER, H, COMMA, H, SPACE, fill(S, H, H, H, H, S), PERIOD, H, LANGUAGE, H, RETURN, S));
             expect(layout, TouchKeyStyle.Row.EMOJI,
-                entries(SYMBOL, 1.05f, LAYER, 1.25f, EMOJI, 1.05f, SPACE, 2.95f, LANGUAGE, 1.05f, RETURN, 1.9f));
+                entries(SYMBOL, S, LAYER, H, EMOJI, H, SPACE, fill(S, H, H, H, S), LANGUAGE, H, RETURN, S));
             expect(layout, TouchKeyStyle.Row.LONG_SPACE, row(layout, false, TouchKeyStyle.Row.STANDARD));
             check(row(layout, false, TouchKeyStyle.Row.STANDARD).equals(KeyboardActionRow.designEntries(layout, false)),
                 "the standard nine-key style is today's row");
@@ -204,22 +207,22 @@ public final class TouchKeyStyleSmoke {
         for (int layout : new int[] {KeyboardLayout.STANDARD_TOUCH_LAYOUT, KeyboardLayout.FOURTEEN_KEY_LAYOUT,
                 KeyboardLayout.EIGHTEEN_KEY_LAYOUT, KeyboardLayout.HANDWRITING_LAYOUT, KeyboardLayout.ZHUYIN_NINE_KEY_LAYOUT})
             check(!KeyboardActionRow.drawsTallReturn(layout, tall), "no tall frame on " + layout);
-        // 拼音九键：九宫格占外框 14/20；标准九键底行总份额 9.25（带地球键 10.25）。
+        // 拼音九键：九宫格占外框 14/20；九键底行合计 10 份，九宫格下方一行是其中的 7 份，123、中/英和数字层的空格各占九宫格半列。
         float nineShare = NineKeyLayout.GRID_WEIGHT / (2 * NineKeyLayout.SIDE_COLUMN_WEIGHT + NineKeyLayout.GRID_WEIGHT);
-        expectTall(nineShare, false, false, false, entries(LAYER, 1.25f, SPACE, 9.25f * 0.7f - 2.3f, LANGUAGE, 1.05f));
-        expectTall(nineShare, true, false, false, entries(LAYER, 1.25f, GLOBE, 1f, SPACE, 10.25f * 0.7f - 3.3f, LANGUAGE, 1.05f));
-        expectTall(nineShare, false, true, false, entries(LANGUAGE, 1.05f, SPACE, 9.25f * 0.7f - 2.3f, LAYER, 1.25f));
+        float ten = total(KeyboardActionRow.designEntries(nine, false));
+        float tenGlobe = total(KeyboardActionRow.designEntries(nine, true));
+        expectTall(nineShare, false, false, false, entries(LAYER, H, SPACE, ten * nineShare - H * 2, LANGUAGE, H));
+        expectTall(nineShare, true, false, false, entries(LAYER, H, GLOBE, H, SPACE, tenGlobe * nineShare - H * 3, LANGUAGE, H));
+        expectTall(nineShare, false, true, false, entries(LANGUAGE, H, SPACE, ten * nineShare - H * 2, LAYER, H));
         expectTall(nineShare, false, false, true,
-            entries(LAYER, 1.25f, KeyboardActionRow.DesignSlot.ZERO, 9.25f * 0.7f - 3.35f, SPACE, 1.05f, LANGUAGE, 1.05f));
-        expectTall(nineShare, true, false, true, entries(LAYER, 1.25f, GLOBE, 1f, KeyboardActionRow.DesignSlot.ZERO,
-            10.25f * 0.7f - 4.35f, SPACE, 1.05f, LANGUAGE, 1.05f));
-        expectTall(nineShare, true, true, true, entries(LANGUAGE, 1.05f, GLOBE, 1f, KeyboardActionRow.DesignSlot.ZERO,
-            10.25f * 0.7f - 4.35f, SPACE, 1.05f, LAYER, 1.25f));
-        check(KeyboardActionRow.TALL_RETURN_DIGIT_SPACE_WEIGHT == 1.05f, "the number layer's space is 1.05, as wide as 中/英");
-        // 笔画外框 0.9 / 3 / 0.9：同一行按笔画网格的比例变窄，变的只有空格（数字层是 0）。
-        expectTall(3f / 4.8f, false, false, false, entries(LAYER, 1.25f, SPACE, 9.25f * 0.625f - 2.3f, LANGUAGE, 1.05f));
-        expectTall(3f / 4.8f, false, false, true, entries(LAYER, 1.25f, KeyboardActionRow.DesignSlot.ZERO,
-            9.25f * 0.625f - 3.35f, SPACE, 1.05f, LANGUAGE, 1.05f));
+            entries(LAYER, H, KeyboardActionRow.DesignSlot.ZERO, ten * nineShare - H * 3, SPACE, H, LANGUAGE, H));
+        expectTall(nineShare, true, false, true, entries(LAYER, H, GLOBE, H, KeyboardActionRow.DesignSlot.ZERO,
+            tenGlobe * nineShare - H * 4, SPACE, H, LANGUAGE, H));
+        expectTall(nineShare, true, true, true, entries(LANGUAGE, H, GLOBE, H, KeyboardActionRow.DesignSlot.ZERO,
+            tenGlobe * nineShare - H * 4, SPACE, H, LAYER, H));
+        check(KeyboardActionRow.TALL_RETURN_DIGIT_SPACE_WEIGHT == H, "the number layer's space is half a grid column, as wide as 中/英");
+        // 笔画与拼音九键同一外框 3 | 14 | 3，九宫格下方一行同宽。
+        check(KeyboardActionRow.tallReturnGridShare(KeyboardLayout.STROKE_LAYOUT) == nineShare, "stroke shares the nine-key frame");
         frameColumns();
         for (float share : new float[] {nineShare, 3f / 4.8f}) {
             for (boolean globe : new boolean[] {false, true}) {
@@ -244,7 +247,7 @@ public final class TouchKeyStyleSmoke {
     }
 
     /**
-     * 外框三列的宽度按画着的键面取：拼音九键 3 / 14 / 3，笔画 0.9 / 3 / 0.9。笔画的数字层借的是九键数字九宫格（`rebuildNineKeyRows`），键面仍是笔画，两层取同一组份额：符（左列）、123 / 返回、中/英和回车（右列）在整行里的位置与宽度不随切层变。原来数字层按九键份额画，符 和回车从 18.75% 缩到 15%，123 往左挪了 3.75%。
+     * 外框三列的宽度按画着的键面取；拼音九键和笔画都是 3 / 14 / 3。笔画的数字层借的是九键数字九宫格（`rebuildNineKeyRows`），键面仍是笔画，两层取同一组份额：符（左列）、123 / 返回、中/英和回车（右列）在整行里的位置与宽度不随切层变。原来数字层按九键份额画，符 和回车从 18.75% 缩到 15%，123 往左挪了 3.75%。
      */
     private static void frameColumns() {
         int nine = KeyboardLayout.QUANPIN_NINE_KEY_LAYOUT;
@@ -252,10 +255,11 @@ public final class TouchKeyStyleSmoke {
         check(KeyboardActionRow.tallReturnSideWeight(nine) == NineKeyLayout.SIDE_COLUMN_WEIGHT
             && KeyboardActionRow.tallReturnGridWeight(nine) == NineKeyLayout.GRID_WEIGHT, "pinyin nine-key keeps the 3 / 14 / 3 frame");
         check(KeyboardActionRow.tallReturnSideWeight(stroke) == StrokeKeyboardLayout.SIDE_COLUMN_WEIGHT
-            && KeyboardActionRow.tallReturnGridWeight(stroke) == StrokeKeyboardLayout.GRID_WEIGHT, "stroke keeps the 0.9 / 3 / 0.9 frame");
-        check(StrokeKeyboardLayout.SIDE_COLUMN_WEIGHT == 0.9f && StrokeKeyboardLayout.GRID_WEIGHT == 3f, "stroke column weights");
+            && KeyboardActionRow.tallReturnGridWeight(stroke) == StrokeKeyboardLayout.GRID_WEIGHT, "stroke draws its own frame constants");
+        check(StrokeKeyboardLayout.SIDE_COLUMN_WEIGHT == NineKeyLayout.SIDE_COLUMN_WEIGHT
+            && StrokeKeyboardLayout.GRID_WEIGHT == NineKeyLayout.GRID_WEIGHT, "stroke shares the 3 / 14 / 3 frame");
         check(Math.abs(KeyboardActionRow.tallReturnGridShare(nine) - 0.7f) < 1e-6f, "pinyin nine-key grid share 14/20");
-        check(Math.abs(KeyboardActionRow.tallReturnGridShare(stroke) - 0.625f) < 1e-6f, "stroke grid share 3/4.8");
+        check(Math.abs(KeyboardActionRow.tallReturnGridShare(stroke) - 0.7f) < 1e-6f, "stroke grid share 14/20");
         for (int layout : new int[] {nine, stroke}) {
             float side = KeyboardActionRow.tallReturnSideWeight(layout);
             float row = 2 * side + KeyboardActionRow.tallReturnGridWeight(layout);
@@ -274,7 +278,7 @@ public final class TouchKeyStyleSmoke {
                     check(Math.abs(total(letters) - total(digits)) < 1e-4f, "both layers' strips span the same grid on " + layout);
                 }
             }
-            check(Math.abs(side / row - (layout == stroke ? 0.1875f : 0.15f)) < 1e-6f, "符 and the return column share on " + layout);
+            check(Math.abs(side / row - 0.15f) < 1e-6f, "符 and the return column take 15% (3 of 20 columns) on " + layout);
         }
     }
 
@@ -367,19 +371,43 @@ public final class TouchKeyStyleSmoke {
         legacy.clear();
         legacy.put(AndroidLocalSettings.LONG_SPACE_LAYOUT, true);
         check(KeyLayoutStyleMigration.pending(new AndroidLocalSettings.Snapshot(legacy)), "long space pending");
-        // #10229：九键滑动输入数字的旧本机键同样要迁，关闭也算（迁完要删）；距离仍是本机设置，不让迁移一直挂着。
+        // #10229：九键滑动输入数字的旧本机键同样要迁，关闭也算（迁完要删）。
         legacy.clear();
         legacy.put(AndroidLocalSettings.NINE_KEY_SWIPE, NineKeySwipePolicy.OFF);
         check(KeyLayoutStyleMigration.pending(new AndroidLocalSettings.Snapshot(legacy)),
             "an explicit nine-key off still has to be deleted");
         legacy.clear();
-        legacy.put(AndroidLocalSettings.NINE_KEY_SWIPE_DISTANCE, 30);
-        check(!KeyLayoutStyleMigration.pending(new AndroidLocalSettings.Snapshot(legacy)),
-            "the nine-key swipe distance stays local and is not migrated");
+        // 旧的「九键滑动距离」迁进三端共用的 flick 阈值后删掉；默认 24 也算待删，但不迁（共享偏好不写默认值，缺键就是 24）。
+        legacy.put(AndroidLocalSettings.NINE_KEY_SWIPE_DISTANCE, 40);
+        AndroidLocalSettings.Snapshot distance = new AndroidLocalSettings.Snapshot(AndroidLocalSettings.accepted(legacy));
+        check(KeyLayoutStyleMigration.pending(distance), "the legacy nine-key swipe distance has to be migrated and deleted");
+        check(Integer.valueOf(40).equals(KeyLayoutStyleMigration.legacyFlickThreshold(distance)),
+            "a custom legacy distance becomes the shared flick threshold");
+        legacy.put(AndroidLocalSettings.NINE_KEY_SWIPE_DISTANCE, NineKeyFlickPolicy.DEFAULT_THRESHOLD_DP);
+        AndroidLocalSettings.Snapshot defaultDistance = new AndroidLocalSettings.Snapshot(AndroidLocalSettings.accepted(legacy));
+        check(KeyLayoutStyleMigration.pending(defaultDistance)
+            && KeyLayoutStyleMigration.legacyFlickThreshold(defaultDistance) == null,
+            "a default legacy distance is deleted without writing the shared threshold");
+        check(KeyLayoutStyleMigration.legacyFlickThreshold(new AndroidLocalSettings.Snapshot(Map.of())) == null,
+            "no legacy distance migrates nothing");
+        // 键盘只读共享阈值：共享偏好缺键（默认 24 不写进文件）时就是 24，本机旧距离 40 不再当退路，否则用户调回 24 后键盘仍用 40。
+        check(NineKeyFlickPolicy.threshold(null) == NineKeyFlickPolicy.DEFAULT_THRESHOLD_DP
+            && NineKeyFlickPolicy.threshold(24) == 24 && NineKeyFlickPolicy.threshold(40) == 40,
+            "the keyboard reads the shared threshold and treats a missing key as 24");
+        check(NineKeyFlickPolicy.threshold(25) == 24 && NineKeyFlickPolicy.threshold(50) == 24
+            && NineKeyFlickPolicy.threshold(30.5) == 24 && NineKeyFlickPolicy.threshold("30") == 24,
+            "an invalid shared threshold falls back to 24");
         check(!AndroidLocalSettings.spec(AndroidLocalSettings.LONG_SPACE_LAYOUT).synced
             && !AndroidLocalSettings.spec(AndroidLocalSettings.NUMBER_ROW).synced
             && !AndroidLocalSettings.spec(AndroidLocalSettings.NINE_KEY_SWIPE).synced,
             "the legacy keys never travel through android_local");
+        check(AndroidLocalSettings.LONG_SPACE_LAYOUT.equals(
+                KeyLayoutStyleMigration.legacyKeyForSharedPreference(TouchKeyStyle.TWENTY_SIX_KEY_PREFERENCE))
+            && AndroidLocalSettings.NUMBER_ROW.equals(
+                KeyLayoutStyleMigration.legacyKeyForSharedPreference(TouchKeyStyle.NUMBER_ROW_PREFERENCE))
+            && KeyLayoutStyleMigration.legacyKeyForSharedPreference(TouchKeyStyle.FOURTEEN_KEY_PREFERENCE) == null
+            && KeyLayoutStyleMigration.legacyKeyForSharedPreference(TouchKeyStyle.NINE_KEY_PREFERENCE) == null,
+            "explicit shared choices clear only their corresponding legacy keys");
         nineKeySidebarMigration();
     }
 
@@ -435,8 +463,8 @@ public final class TouchKeyStyleSmoke {
             && KeyLayoutStyleMigration.legacyKey(AndroidLocalSettings.NINE_KEY_SYMBOLS)
             && KeyLayoutStyleMigration.legacyKey(AndroidLocalSettings.NINE_KEY_DIGIT_SYMBOLS)
             && KeyLayoutStyleMigration.legacyKey(AndroidLocalSettings.NINE_KEY_SWIPE)
-            && !KeyLayoutStyleMigration.legacyKey(AndroidLocalSettings.NINE_KEY_SWIPE_DISTANCE)
-            && !KeyLayoutStyleMigration.legacyKey("platform.android.synthetic"), "恢复时只移除五个已转换旧键，九键滑动距离留在本机");
+            && KeyLayoutStyleMigration.legacyKey(AndroidLocalSettings.NINE_KEY_SWIPE_DISTANCE)
+            && !KeyLayoutStyleMigration.legacyKey("platform.android.synthetic"), "恢复时只移除六个已转换旧键");
         // 两张符号表：旧备份的文本转成账号文档的写法；等于出厂表或解析不出时写空串（出厂表）；备份里已有新字段时以新字段为准。账号字段名与旧键同名。
         String letters = "platform.android.nine_key_symbols";
         String digits = "platform.android.nine_key_digit_symbols";
@@ -463,6 +491,20 @@ public final class TouchKeyStyleSmoke {
             "不认识的九键滑动旧值不制造默认值");
         check(KeyLayoutStyleMigration.restoredSharedEdits(Map.of(oldNumber, true, oldNine, "up"), Map.of())
             .equals(Map.of(number, true, nine, "up")), "数字行和九键滑动一起恢复");
+
+        // 旧备份里的「九键滑动距离」转成九键 flick 阈值的平台键，默认 24 也写；备份已带新阈值（平台键或三端共用键）时以它为准，不合规的旧值不恢复。
+        String oldDistance = AndroidLocalSettings.NINE_KEY_SWIPE_DISTANCE;
+        String flick = "platform.android.nine_key_flick_threshold";
+        check(KeyLayoutStyleMigration.restoredSharedEdits(Map.of(oldDistance, 40), Map.of())
+            .equals(Map.of(flick, 40)), "旧备份的九键滑动距离恢复成 flick 阈值");
+        check(KeyLayoutStyleMigration.restoredSharedEdits(Map.of(oldDistance, 24), Map.of())
+            .equals(Map.of(flick, 24)), "旧备份明确存着的 24 也恢复");
+        check(KeyLayoutStyleMigration.restoredSharedEdits(Map.of(oldDistance, 40), Map.of(flick, 30)).isEmpty()
+            && KeyLayoutStyleMigration.restoredSharedEdits(Map.of(oldDistance, 40),
+                Map.of("input.nine_key_flick_threshold", 30)).isEmpty(), "备份已带新阈值时不用旧距离");
+        check(KeyLayoutStyleMigration.restoredSharedEdits(Map.of(oldDistance, 25), Map.of()).isEmpty()
+            && KeyLayoutStyleMigration.restoredSharedEdits(Map.of(oldDistance, "40"), Map.of()).isEmpty(),
+            "不合规的旧距离不恢复");
     }
 
     /**
@@ -473,9 +515,9 @@ public final class TouchKeyStyleSmoke {
         TouchKeyStyle.NumberPadSpace platform = TouchKeyStyle.NumberPadSpace.PLATFORM_DEFAULT;
         check(TouchKeyStyle.SYMBOL_FIRST_PREFERENCE.equals("touch_twenty_six_symbol_first"), "symbol-first key matches client-core");
         check(slots(KeyboardActionRow.designEntries(standard, false, false, false, false, TouchKeyStyle.Row.STANDARD, true, platform))
-            .equals(List.of(SYMBOL, LAYER, SPACE, COMMA, LANGUAGE, RETURN)), "standard 26 key puts 符 first");
+            .equals(List.of(SYMBOL, LAYER, PERIOD, SPACE, COMMA, LANGUAGE, RETURN)), "standard 26 key puts 符 first");
         check(slots(KeyboardActionRow.designEntries(standard, true, false, false, false, TouchKeyStyle.Row.STANDARD, true, platform))
-            .equals(List.of(SYMBOL, LAYER, GLOBE, SPACE, COMMA, LANGUAGE, RETURN)), "the globe stays right after 123");
+            .equals(List.of(SYMBOL, LAYER, GLOBE, PERIOD, SPACE, COMMA, LANGUAGE, RETURN)), "the globe stays right after 123");
         check(slots(KeyboardActionRow.designEntries(standard, false, false, false, false, TouchKeyStyle.Row.COMMA_PERIOD, true, platform))
             .equals(List.of(SYMBOL, LAYER, COMMA, SPACE, PERIOD, LANGUAGE, RETURN)), "comma_period swaps too");
         check(slots(KeyboardActionRow.designEntries(standard, false, false, false, true, TouchKeyStyle.Row.STANDARD, true, platform))
@@ -497,7 +539,7 @@ public final class TouchKeyStyleSmoke {
                 .equals(KeyboardActionRow.designEntries(layout, true)), layout + " is unchanged");
         // 交换中/英与 123 叠在互换之后：符 仍在最左。
         check(slots(KeyboardActionRow.designEntries(standard, false, true, false, false, TouchKeyStyle.Row.STANDARD, true, platform))
-            .equals(List.of(SYMBOL, LANGUAGE, SPACE, COMMA, LAYER, RETURN)), "the language/number swap still applies");
+            .equals(List.of(SYMBOL, LANGUAGE, PERIOD, SPACE, COMMA, LAYER, RETURN)), "the language/number swap still applies");
         // 借来的数字九宫格：返回键留在字母层 123 那一格。
         check(!KeyboardActionRow.numberPadLayerFirst(standard, TouchKeyStyle.Row.STANDARD, true)
             && KeyboardActionRow.numberPadLayerFirst(standard, TouchKeyStyle.Row.STANDARD, false)
@@ -513,8 +555,8 @@ public final class TouchKeyStyleSmoke {
                 && Math.abs(pad.get(0).weight() - letters.get(0).weight()) < 1e-5f
                 && Math.abs(pad.get(1).weight() - letters.get(1).weight()) < 1e-5f,
                 "符 and 返回 sit where 符 and 123 were, globe " + globe);
-            check(pad.equals(KeyboardActionRow.numberPadEntries(KeyboardLayout.QUANPIN_NINE_KEY_LAYOUT, globe, false,
-                TouchKeyStyle.Row.STANDARD)), "the pad uses the nine-key order, globe " + globe);
+            check(slots(pad).equals(slots(KeyboardActionRow.numberPadEntries(KeyboardLayout.QUANPIN_NINE_KEY_LAYOUT, globe, false,
+                TouchKeyStyle.Row.STANDARD))), "the pad uses the nine-key order, globe " + globe);
         }
         check(slots(KeyboardActionRow.numberPadEntries(standard, false, false, TouchKeyStyle.Row.EMOJI, true, platform)).get(0) == LAYER,
             "an emoji-style source keeps 返回 first");
@@ -577,16 +619,16 @@ public final class TouchKeyStyleSmoke {
         List<KeyboardActionRow.DesignEntry> today = KeyboardActionRow.designEntries(nine, false, false, true);
         for (TouchKeyStyle.NumberPadSpace space : List.of(TouchKeyStyle.NumberPadSpace.PLATFORM_DEFAULT, TouchKeyStyle.NumberPadSpace.RIGHT_COLUMN))
             check(KeyboardActionRow.designEntries(nine, false, false, true, false, TouchKeyStyle.Row.STANDARD, false, space).equals(today)
-                && today.equals(entries(SYMBOL, 1.05f, LAYER, 1.25f, zero, 4f, LANGUAGE, 1.05f, RETURN, 1.9f)),
+                && today.equals(entries(SYMBOL, S, LAYER, H, zero, fill(S, H, H, S), LANGUAGE, H, RETURN, S)),
                 space + " is today's number layer");
         List<KeyboardActionRow.DesignEntry> after = KeyboardActionRow.designEntries(nine, false, false, true, false,
             TouchKeyStyle.Row.STANDARD, false, TouchKeyStyle.NumberPadSpace.AFTER_ZERO);
-        check(after.equals(entries(SYMBOL, 1.05f, LAYER, 1.25f, zero, 2.95f, SPACE, 1.05f, LANGUAGE, 1.05f, RETURN, 1.9f)),
-            "after_zero: 0 then a 1.05 space " + after);
+        check(after.equals(entries(SYMBOL, S, LAYER, H, zero, fill(S, H, H, S) - H, SPACE, H, LANGUAGE, H, RETURN, S)),
+            "after_zero: 0 then a half-column space " + after);
         List<KeyboardActionRow.DesignEntry> before = KeyboardActionRow.designEntries(nine, true, false, true, false,
             TouchKeyStyle.Row.STANDARD, false, TouchKeyStyle.NumberPadSpace.BEFORE_ZERO);
-        check(before.equals(entries(SYMBOL, 1.05f, LAYER, 1.25f, GLOBE, 1f, SPACE, 2.95f, zero, 1.05f, LANGUAGE, 1.05f, RETURN, 1.9f)),
-            "before_zero: a wide space then a 1.05 zero " + before);
+        check(before.equals(entries(SYMBOL, S, LAYER, H, GLOBE, H, SPACE, fill(S, H, H, H, S) - H, zero, H, LANGUAGE, H, RETURN, S)),
+            "before_zero: a wide space then a half-column zero " + before);
         for (TouchKeyStyle.NumberPadSpace space : TouchKeyStyle.NumberPadSpace.values()) {
             List<KeyboardActionRow.DesignEntry> pad = KeyboardActionRow.designEntries(nine, false, false, true, false,
                 TouchKeyStyle.Row.STANDARD, false, space);
@@ -596,7 +638,9 @@ public final class TouchKeyStyleSmoke {
             // 借来的数字九宫格（26 键）同样按它排，返回键仍在第一格。
             List<KeyboardActionRow.DesignEntry> borrowed = KeyboardActionRow.numberPadEntries(KeyboardLayout.STANDARD_TOUCH_LAYOUT,
                 false, false, TouchKeyStyle.Row.STANDARD, false, space);
-            check(borrowed.get(0).slot() == LAYER && borrowed.containsAll(pad), space + " lays the borrowed pad the same way");
+            check(borrowed.get(0).slot() == LAYER && slots(borrowed).containsAll(slots(pad))
+                    && Math.abs(total(borrowed) - KeyboardActionRow.ROW_SHARES) < 1e-4f,
+                space + " lays the borrowed pad the same way, in the letter row's shares");
             // 交换中/英与 123 照样作用。
             List<KeyboardActionRow.DesignEntry> swapped = KeyboardActionRow.numberPadEntries(nine, false, true,
                 TouchKeyStyle.Row.STANDARD, false, space);
@@ -634,61 +678,61 @@ public final class TouchKeyStyleSmoke {
 
         // 中文 26 键。
         expectLeft(standard, false, TouchKeyStyle.Row.STANDARD, false,
-            entries(LAYER, 1.25f, SYMBOL, 1.05f, LANGUAGE, 1.05f, SPACE, 4f, COMMA, 1f, RETURN, 1.9f));
+            entries(LAYER, 1.5f, SYMBOL, 1f, LANGUAGE, 1f, PERIOD, 1f, SPACE, 3f, COMMA, 1f, RETURN, 1.5f));
         expectLeft(standard, false, TouchKeyStyle.Row.COMMA_PERIOD, false,
-            entries(LAYER, 1.25f, SYMBOL, 1.05f, LANGUAGE, 1.05f, COMMA, 1f, SPACE, 3f, PERIOD, 1f, RETURN, 1.9f));
+            entries(LAYER, 1.5f, SYMBOL, 1f, LANGUAGE, 1f, COMMA, 1f, SPACE, 3f, PERIOD, 1f, RETURN, 1.5f));
         expectLeft(standard, false, TouchKeyStyle.Row.LONG_SPACE, false,
-            entries(LAYER, 1.25f, LANGUAGE, 1.05f, COMMA, 1f, SPACE, 5.05f, RETURN, 1.9f));
+            entries(LAYER, 1.5f, LANGUAGE, 1f, COMMA, 1f, SPACE, 5f, RETURN, 1.5f));
         expectLeft(standard, false, TouchKeyStyle.Row.EMOJI, false,
-            entries(LAYER, 1.25f, EMOJI, 1.05f, LANGUAGE, 1.05f, SPACE, 4f, COMMA, 1f, RETURN, 1.9f));
+            entries(LAYER, 1.5f, EMOJI, 1f, LANGUAGE, 1f, SPACE, 4f, COMMA, 1f, RETURN, 1.5f));
         expectLeft(standard, false, TouchKeyStyle.Row.STANDARD, true,
-            entries(SYMBOL, 1.05f, LAYER, 1.25f, LANGUAGE, 1.05f, SPACE, 4f, COMMA, 1f, RETURN, 1.9f));
+            entries(SYMBOL, 1f, LAYER, 1.5f, LANGUAGE, 1f, PERIOD, 1f, SPACE, 3f, COMMA, 1f, RETURN, 1.5f));
         expectLeft(standard, false, TouchKeyStyle.Row.COMMA_PERIOD, true,
-            entries(SYMBOL, 1.05f, LAYER, 1.25f, LANGUAGE, 1.05f, COMMA, 1f, SPACE, 3f, PERIOD, 1f, RETURN, 1.9f));
+            entries(SYMBOL, 1f, LAYER, 1.5f, LANGUAGE, 1f, COMMA, 1f, SPACE, 3f, PERIOD, 1f, RETURN, 1.5f));
         // 英文 26 键：中/英与中文 26 键停在同一格（第三格），切中/英时不跳。
         List<KeyboardActionRow.DesignEntry> english = KeyboardActionRow.designEntries(standard, false, false, false, true,
             TouchKeyStyle.Row.STANDARD, false, platform, true);
-        check(english.equals(entries(LAYER, 1.25f, SYMBOL, 1.05f, LANGUAGE, 1.05f, PERIOD, 1f, SPACE, 3f, COMMA, 1f, RETURN, 1.9f)),
+        check(english.equals(entries(LAYER, 1.5f, SYMBOL, 1f, LANGUAGE, 1f, PERIOD, 1f, SPACE, 3f, COMMA, 1f, RETURN, 1.5f)),
             "English 26 key keeps . against the space " + english);
         check(slots(english).indexOf(LANGUAGE) == slots(row(standard, false, TouchKeyStyle.Row.STANDARD, false, true)).indexOf(LANGUAGE),
             "中/英 sits in the same slot on the Chinese and English 26 key");
         check(slots(KeyboardActionRow.designEntries(KeyboardLayout.KOREAN_LAYOUT, false, false, false, false,
-            TouchKeyStyle.Row.STANDARD, false, platform, true)).equals(List.of(LAYER, SYMBOL, LANGUAGE, SPACE, COMMA, RETURN)), "Korean too");
+            TouchKeyStyle.Row.STANDARD, false, platform, true)).equals(List.of(LAYER, SYMBOL, LANGUAGE, PERIOD, SPACE, COMMA, RETURN)), "Korean too");
         // 14 / 18 键和大千注音。
         for (int layout : new int[] {fourteen, KeyboardLayout.EIGHTEEN_KEY_LAYOUT, KeyboardLayout.ZHUYIN_LAYOUT})
             check(row(layout, false, TouchKeyStyle.Row.STANDARD, false, true)
-                .equals(entries(LAYER, 1.25f, LANGUAGE, 1.05f, COMMA, 1f, SPACE, 4f, PERIOD, 1f, RETURN, 1.9f)), layout + " standard");
+                .equals(entries(LAYER, 1.5f, LANGUAGE, 1f, COMMA, 1f, SPACE, 4f, PERIOD, 1f, RETURN, 1.5f)), layout + " standard");
         expectLeft(fourteen, false, TouchKeyStyle.Row.LONG_SPACE, false,
-            entries(LAYER, 1.25f, LANGUAGE, 1.05f, COMMA, 1f, SPACE, 5f, RETURN, 1.9f));
+            entries(LAYER, 1.5f, LANGUAGE, 1f, COMMA, 1f, SPACE, 5f, RETURN, 1.5f));
         expectLeft(fourteen, false, TouchKeyStyle.Row.EMOJI, false,
-            entries(LAYER, 1.25f, EMOJI, 1f, LANGUAGE, 1.05f, SPACE, 4f, COMMA, 1f, RETURN, 1.9f));
+            entries(LAYER, 1.5f, EMOJI, 1f, LANGUAGE, 1f, SPACE, 4f, COMMA, 1f, RETURN, 1.5f));
         // 九键外框（拼音九键、九键双拼、笔画）。
         for (int layout : new int[] {nine, KeyboardLayout.STROKE_LAYOUT}) {
             expectLeft(layout, false, TouchKeyStyle.Row.STANDARD, false,
-                entries(SYMBOL, 1.05f, LAYER, 1.25f, LANGUAGE, 1.05f, SPACE, 4f, RETURN, 1.9f));
+                entries(SYMBOL, S, LAYER, H, LANGUAGE, H, SPACE, fill(S, H, H, S), RETURN, S));
             expectLeft(layout, false, TouchKeyStyle.Row.COMMA_PERIOD, false,
-                entries(SYMBOL, 1.05f, LAYER, 1.25f, LANGUAGE, 1.05f, COMMA, 1f, SPACE, 2f, PERIOD, 1f, RETURN, 1.9f));
+                entries(SYMBOL, S, LAYER, H, LANGUAGE, H, COMMA, H, SPACE, fill(S, H, H, H, H, S), PERIOD, H, RETURN, S));
             expectLeft(layout, false, TouchKeyStyle.Row.EMOJI, false,
-                entries(SYMBOL, 1.05f, LAYER, 1.25f, EMOJI, 1.05f, LANGUAGE, 1.05f, SPACE, 2.95f, RETURN, 1.9f));
+                entries(SYMBOL, S, LAYER, H, EMOJI, H, LANGUAGE, H, SPACE, fill(S, H, H, H, S), RETURN, S));
         }
         // 地球键照旧紧跟 123（互换后紧跟 123）。
         check(slots(row(standard, true, TouchKeyStyle.Row.STANDARD, false, true))
-            .equals(List.of(LAYER, GLOBE, SYMBOL, LANGUAGE, SPACE, COMMA, RETURN)), "the globe stays right after 123");
+            .equals(List.of(LAYER, GLOBE, SYMBOL, LANGUAGE, PERIOD, SPACE, COMMA, RETURN)), "the globe stays right after 123");
         check(slots(row(standard, true, TouchKeyStyle.Row.STANDARD, true, true))
-            .equals(List.of(SYMBOL, LAYER, GLOBE, LANGUAGE, SPACE, COMMA, RETURN)), "the globe stays right after the swapped 123");
+            .equals(List.of(SYMBOL, LAYER, GLOBE, LANGUAGE, PERIOD, SPACE, COMMA, RETURN)), "the globe stays right after the swapped 123");
         check(slots(row(nine, true, TouchKeyStyle.Row.STANDARD, false, true))
             .equals(List.of(SYMBOL, LAYER, GLOBE, LANGUAGE, SPACE, RETURN)), "nine-key globe");
 
         // 九键数字层三种空格位置。
-        expectNumbers(nine, platform, entries(SYMBOL, 1.05f, LAYER, 1.25f, LANGUAGE, 1.05f, zero, 4f, RETURN, 1.9f));
+        expectNumbers(nine, platform, entries(SYMBOL, S, LAYER, H, LANGUAGE, H, zero, fill(S, H, H, S), RETURN, S));
         expectNumbers(nine, TouchKeyStyle.NumberPadSpace.AFTER_ZERO,
-            entries(SYMBOL, 1.05f, LAYER, 1.25f, LANGUAGE, 1.05f, zero, 2.95f, SPACE, 1.05f, RETURN, 1.9f));
+            entries(SYMBOL, S, LAYER, H, LANGUAGE, H, zero, fill(S, H, H, S) - H, SPACE, H, RETURN, S));
         expectNumbers(nine, TouchKeyStyle.NumberPadSpace.BEFORE_ZERO,
-            entries(SYMBOL, 1.05f, LAYER, 1.25f, LANGUAGE, 1.05f, SPACE, 2.95f, zero, 1.05f, RETURN, 1.9f));
+            entries(SYMBOL, S, LAYER, H, LANGUAGE, H, SPACE, fill(S, H, H, S) - H, zero, H, RETURN, S));
         // 借来的数字九宫格：返回 | 符 之后是中/英，与 26 键字母层的中/英同一格；14/18 键差一格（数字九宫格多一个 符）。
         for (int layout : new int[] {standard, KeyboardLayout.HANDWRITING_LAYOUT, fourteen})
             expectNumbers(layout, TouchKeyStyle.NumberPadSpace.AFTER_ZERO,
-                entries(LAYER, 1.25f, SYMBOL, 1.05f, LANGUAGE, 1.05f, zero, 2.95f, SPACE, 1.05f, RETURN, 1.9f));
+                entries(LAYER, 1.5f, SYMBOL, 1f, LANGUAGE, 1f, zero, 4f, SPACE, 1f, RETURN, 1.5f));
         check(slots(KeyboardActionRow.numberPadEntries(standard, false, false, TouchKeyStyle.Row.STANDARD, false, platform, true))
             .indexOf(LANGUAGE) == slots(row(standard, false, TouchKeyStyle.Row.STANDARD, false, true)).indexOf(LANGUAGE),
             "the borrowed pad keeps 中/英 in the letter row's slot");
@@ -722,15 +766,15 @@ public final class TouchKeyStyleSmoke {
                 check(left.containsAll(right) && Math.abs(total(left) - total(right)) < 1e-5f, "tall strip keeps every width");
                 // 交换中/英与 123 按键对调：中/英挪到左边后不在最后一格，不能再对调首尾。
                 List<KeyboardActionRow.DesignEntry> swapped = KeyboardActionRow.tallReturnEntries(nineShare, globe, true, digits, true);
-                check(swapped.get(0).equals(new KeyboardActionRow.DesignEntry(LANGUAGE, 1.05f))
-                    && swapped.get(slots(left).indexOf(LANGUAGE)).equals(new KeyboardActionRow.DesignEntry(LAYER, 1.25f))
+                check(swapped.get(0).equals(new KeyboardActionRow.DesignEntry(LANGUAGE, H))
+                    && swapped.get(slots(left).indexOf(LANGUAGE)).equals(new KeyboardActionRow.DesignEntry(LAYER, H))
                     && swapped.get(swapped.size() - 1).slot() == SPACE, "tall strip swaps 中/英 and 123 by key: " + swapped);
             }
         }
 
-        // 本机「交换语言键与数字键」最后一步，按键对调：叠出百度「经典」中英 | 符 | 123 | 空格。
+        // 本机「交换语言键与数字键」最后一步，按键对调：叠出百度「经典」的前三键 中英 | 符 | 123，26 键标准底行的句号仍紧挨空格左边。
         check(KeyboardActionRow.designEntries(standard, false, true, false, false, TouchKeyStyle.Row.STANDARD, false, platform, true)
-            .equals(entries(LANGUAGE, 1.05f, SYMBOL, 1.05f, LAYER, 1.25f, SPACE, 4f, COMMA, 1f, RETURN, 1.9f)), "26 key left + swap");
+            .equals(entries(LANGUAGE, 1f, SYMBOL, 1f, LAYER, 1.5f, PERIOD, 1f, SPACE, 3f, COMMA, 1f, RETURN, 1.5f)), "26 key left + swap");
         check(slots(KeyboardActionRow.designEntries(nine, false, true, false, false, TouchKeyStyle.Row.STANDARD, false, platform, true))
             .equals(List.of(SYMBOL, LANGUAGE, LAYER, SPACE, RETURN)), "nine key left + swap");
         check(slots(KeyboardActionRow.numberPadEntries(standard, false, true, TouchKeyStyle.Row.STANDARD, false, platform, true))
@@ -767,9 +811,9 @@ public final class TouchKeyStyleSmoke {
             }
         }
         // 行里没有中/英、或中/英左边紧挨的不是空格一类时原样返回。
-        List<KeyboardActionRow.DesignEntry> noLanguage = entries(LAYER, 1.25f, SPACE, 4f, RETURN, 1.9f);
+        List<KeyboardActionRow.DesignEntry> noLanguage = entries(LAYER, 1.5f, SPACE, 4f, RETURN, 1.5f);
         check(KeyboardActionRow.languageBeforeSpace(noLanguage) == noLanguage, "a row without 中/英 is unchanged");
-        List<KeyboardActionRow.DesignEntry> leading = entries(LANGUAGE, 1.05f, SPACE, 4f, RETURN, 1.9f);
+        List<KeyboardActionRow.DesignEntry> leading = entries(LANGUAGE, 1f, SPACE, 4f, RETURN, 1.5f);
         check(KeyboardActionRow.languageBeforeSpace(leading) == leading, "中/英 already left of the space is unchanged");
         check(KeyboardActionRow.designEntries(KeyboardLayout.JAPANESE_NINE_KEY_LAYOUT, true, false, false, false,
                 TouchKeyStyle.Row.STANDARD, false, platform, true).isEmpty()
@@ -830,6 +874,17 @@ public final class TouchKeyStyleSmoke {
         int language = slots(actual).indexOf(LANGUAGE);
         check(swapped.get(slots(actual).indexOf(LAYER)).slot() == LANGUAGE && swapped.get(language).slot() == LAYER,
             layout + " " + style + " swaps 中/英 and 123");
+    }
+
+    /** 九键外框底行的侧列（符、回车）和九宫格半列（123、中/英与多出的键）。 */
+    private static final float S = KeyboardActionRow.DESIGN_NINE_SIDE_WEIGHT;
+    private static final float H = KeyboardActionRow.DESIGN_NINE_HALF_COLUMN_WEIGHT;
+
+    /** 空格占一行 10 份里剩下的，按 {@code others} 的先后相加，与宿主算法相同。 */
+    private static float fill(float... others) {
+        float sum = 0f;
+        for (float other : others) sum += other;
+        return KeyboardActionRow.ROW_SHARES - sum;
     }
 
     private static List<KeyboardActionRow.DesignEntry> entries(Object... pairs) {

@@ -216,6 +216,15 @@ def main():
                 assert context.ProcessKeyEvent(32, 0, 0, False, 0), "Commit key rejected"
                 wait(lambda: len(commits) == 1)
                 assert commits == ["你好"], "Unexpected committed result"
+                # 切到另一个输入法时，普通中文组字也必须把用户输入的原始读入串交给编辑器。
+                for character in "nihao":
+                    assert context.ProcessKeyEvent(ord(character), 0, 0, False, 0), "Composition key rejected before input-method switch"
+                wait(lambda: preedits and preedits[-1] == "nihao")
+                control.SetCurrentIM("keyboard-us")
+                wait(lambda: str(control.CurrentInputMethod()) == "keyboard-us")
+                wait(lambda: commits[-1:] == ["nihao"])
+                control.SetCurrentIM("msime")
+                wait(lambda: str(control.CurrentInputMethod()) == "msime")
                 if "--page-number" in sys.argv[4:]:
                     panels = []
                     context.connect_to_signal("UpdateClientSideUI", lambda *args: panels.append(args))
@@ -244,6 +253,11 @@ def main():
 
                     # Missing keys retain the old page indicator, independently of reading text.
                     assert aux(compose(None)).startswith("1 / "), "Legacy page indicator missing"
+                    # 拼音在前、页码在后，与 macOS 首行的顺序一致。
+                    trailing = aux(compose(True, "pinyin"))
+                    indicator = trailing.rfind(" · 1 / ")
+                    assert 0 <= trailing.find("ni") < indicator and "/" not in trailing[indicator + len(" · 1 / "):], \
+                        "Page indicator did not trail the reading"
                     first = compose(False)
                     assert aux(first) == "", "Hidden page/preedit left an auxiliary line"
                     assert context.ProcessKeyEvent(ord("]"), 0, 0, False, 0)
@@ -251,8 +265,9 @@ def main():
                     assert aux(panels[-1]) == "", "Paging restored the hidden indicator"
                     assert context.ProcessKeyEvent(ord("["), 0, 0, False, 0)
                     wait(lambda: panels[-1][4] == first[4])
+                    commits_before_selection = len(commits)
                     assert context.ProcessKeyEvent(32, 0, 0, False, 0)
-                    wait(lambda: len(commits) == 2)
+                    wait(lambda: len(commits) == commits_before_selection + 1)
                     assert commits[-1] == "你好", "Hidden indicator broke candidate selection"
                     assert aux(compose(True)).startswith("1 / "), "Re-enabled page indicator missing"
                     reading = aux(compose(False, "pinyin"))

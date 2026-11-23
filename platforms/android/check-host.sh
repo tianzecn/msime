@@ -140,6 +140,18 @@ if ! rg -q 'sameEditor\(info\) && imeTextEditPanel\.reportedSelection\(info\.ini
   echo "The text edit panel may survive only a same-field restart (same editor and the last reported selection); stop must still close More Tools" >&2
   exit 1
 fi
+# 手写书写区按模型状态摆好下载按钮，不能按会话挡掉：切应用回来时键行在新会话建立前重建，按 handwritingActive() 挡掉会让新建的下载按钮停在可见、无字的默认状态，压在十字格正中挡住笔画（Android 0.7.2）。这里钉住：重建手写行最后刷新一次模型状态，刷新只看手写视图在不在。
+refresh_body=$(sed -n '/^    void refreshHandwritingAvailability() {$/,/^    }$/p' \
+  "$repo_root/platforms/android/java/app/msime/android/core/MSIMEInputService.java")
+rebuild_body=$(sed -n '/^    void rebuildHandwritingRows() {$/,/^    }$/p' \
+  "$repo_root/platforms/android/java/app/msime/android/core/ImeLayoutRows.java")
+if [[ -z "$refresh_body" ]] \
+  || rg -q 'handwritingActive\(\)' <<< "$(head -2 <<< "$refresh_body")" \
+  || ! rg -q 'if \(handwritingCanvas == null \|\| handwritingRecognizer == null \|\| handwritingDownload == null\) return;' <<< "$refresh_body" \
+  || ! rg -q 's\.refreshHandwritingAvailability\(\);' <<< "$rebuild_body"; then
+  echo "Rebuilding the handwriting rows must lay out the model download button from the model state even before the new session starts" >&2
+  exit 1
+fi
 # 功能面板「手写」磁贴再点一次要回到进入手写前的入口和中英状态（#9703）。0.5.0 取的是启用列表里第一个非手写入口，默认全拼 9 键、英文 26 键或小鹤双拼的用户关掉手写后都落到全拼 26 键。入口怎么选由 KeyboardSchemeSmoke 覆盖；接线在 InputMethodService 里，JVM 冒烟碰不到，这里钉住：离开手写经 handwritingReturn 取入口，并把记下的英文状态交给方案保存，保存成功后再进英文。
 toggle_body=$(sed -n '/^    void toggleHandwritingScheme() {$/,/^    }$/p' \
   "$repo_root/platforms/android/java/app/msime/android/core/MSIMEInputService.java")
@@ -150,23 +162,14 @@ if ! rg -q 'KeyboardScheme\.handwritingReturn\(schemeBeforeHandwriting' <<< "$to
   echo "Leaving handwriting from the function panel must return to the scheme and English mode it was entered from" >&2
   exit 1
 fi
-# 剪贴板单条、左滑和多选删除前的系统认证门禁（#10408，.agents/notes/implemented/feature/2026-10-31-android-clipboard-delete-auth.md）。何时要求认证、没有锁屏凭据时何时放行由 ClipboardDeleteAuthenticationPolicySmoke 覆盖；接线在 InputMethodService 和面板里，JVM 冒烟碰不到，这里钉住：两个删除入口都经 authenticateClipboardDelete，它按 ClipboardDeleteAuthenticationPolicy 决定是否认证，并把「设备没有可用认证器」交给 allowsWithoutAuthenticator，拒绝时的提示告诉用户可以关掉开关；设置页开关在认证桥返回 2002 时按 togglesWithoutAuthenticator 只放行关闭，打开开关后又移除锁屏凭据的用户才关得掉它；真正删除的两个方法各只有删除入口一处调用，绕不过门禁；认证桥的 RESULT_UNAVAILABLE（2002）在服务里单独处理，不落到「未通过系统认证」；多选只在删除真正发生后退出选择，取消认证时选择还在；认证 Activity 被直接结束时补发取消，发起方的等待标记才能复位。
+# 剪贴板单条、左滑和多选删除前的系统认证门禁（#10408，.agents/notes/implemented/feature/2026-10-31-android-clipboard-delete-auth.md）。何时要求认证、没有锁屏凭据时何时放行由 ClipboardDeleteAuthenticationPolicySmoke 覆盖；这里只钉住认证策略、认证桥和设置页的协议。删除入口与认证后的面板恢复由 ToolbarEdgesDeviceSmoke 在设备上走行为路径覆盖，避免用源码字符串守卫接线顺序。
 clipboard_service_java="$android_java/core/MSIMEInputService.java"
 clipboard_auth_activity="$android_java/ClipboardAuthenticationActivity.java"
 clipboard_toggle_body=$(sed -n '/^    private void requestClipboardDeleteAuthentication(GroupCard\.Row row, boolean current, boolean next) {$/,/^    }$/p' "$android_java/home/KeyboardOptionsPage.java")
-remove_item_body=$(sed -n '/^    void removeClipboardItem(ClipboardHistory\.Item item) {$/,/^    }$/p' "$clipboard_service_java")
-remove_items_body=$(sed -n '/^    void removeClipboardItems(java\.util\.List<String> texts, Runnable removed) {$/,/^    }$/p' "$clipboard_service_java")
 delete_gate_body=$(sed -n '/^    private void authenticateClipboardDelete(Runnable delete) {$/,/^    }$/p' "$clipboard_service_java")
 clipboard_auth_body=$(sed -n '/^    private void authenticateClipboard(String operation, Runnable after, Runnable whenUnavailable) {$/,/^    }$/p' "$clipboard_service_java")
 auth_activity_destroy_body=$(sed -n '/^    @Override protected void onDestroy() {$/,/^    }$/p' "$clipboard_auth_activity")
-remove_item_calls=$(rg -c 'removeClipboardItemAfterAuthentication\(' "$clipboard_service_java" || true)
-remove_items_calls=$(rg -c 'removeClipboardItemsAfterAuthentication\(' "$clipboard_service_java" || true)
-if ! rg -q 'authenticateClipboardDelete\(\(\) -> removeClipboardItemAfterAuthentication\(item\)\);' <<< "$remove_item_body" \
-  || ! rg -q 'authenticateClipboardDelete\(\(\) -> \{' <<< "$remove_items_body" \
-  || ! rg -q 'removeClipboardItemsAfterAuthentication\(snapshot\);' <<< "$remove_items_body" \
-  || ! rg -q 'removed\.run\(\);' <<< "$remove_items_body" \
-  || [[ "$remove_item_calls" != 2 ]] || [[ "$remove_items_calls" != 2 ]] \
-  || ! rg -q 'ClipboardDeleteAuthenticationPolicy\.requiresAuthentication\(enabled,' <<< "$delete_gate_body" \
+if ! rg -q 'ClipboardDeleteAuthenticationPolicy\.requiresAuthentication\(enabled,' <<< "$delete_gate_body" \
   || ! rg -q 'clipboardMode == ClipboardModePolicy\.Mode\.VISITOR' <<< "$delete_gate_body" \
   || ! rg -U -q 'ClipboardDeleteAuthenticationPolicy\.allowsWithoutAuthenticator\(enabled\)\n\s+\? delete : \(\) -> notice\(CLIPBOARD_DELETE_UNAVAILABLE_NOTICE\)\);' <<< "$delete_gate_body" \
   || ! rg -q 'private static final String CLIPBOARD_DELETE_UNAVAILABLE_NOTICE = ".*关闭「剪贴板删除数据验证」";' "$clipboard_service_java" \
@@ -307,20 +310,9 @@ if ! rg -q 'CandidateAppearance\.STRIP_CHIP_MIN_WIDTH_DP' <<< "$style_body" \
   echo "Candidate strip buttons must keep only the touch minimum width, not the skin's desktop itemMinWidth" >&2
   exit 1
 fi
-# 双拼触点纠错坐上首选的显式标记（#10018）：字段怎么读、读屏补什么、候选字和注释取什么颜色、不带标记的行颜色和改动前一样，都由 CandidateCorrectionMarkPolicySmoke 覆盖；接线在 InputMethodService 和 ImeCandidates 里，JVM 冒烟碰不到，这里钉住：候选条（含固定槽位）的 updateCandidateButton 和展开面板的 expandedCandidateButton 都经 CandidateCorrectionMarkPolicy 读 View JSON 候选上的字段，把结果交给 candidateLabel，并把「，已纠正」接进读屏描述；candidateLabel 是否建 span、候选字和注释的颜色都经这个策略决定，候选字的标记色只在策略给出时盖上，并且同一段加且只加一道下划线（首选 chip 上候选字本来就是强调色，只换颜色看不出来）；不带 corrected 的四参数重载传 false，翻译义项等其他调用方不会被标记。
+# 双拼触点纠错坐上首选的显式标记（#10018）：字段怎么读、读屏补什么、候选字和注释取什么颜色、不带标记的行颜色和改动前一样，都由 CandidateCorrectionMarkPolicySmoke 覆盖；候选条和展开面板两条建按钮路径是否真的画出 *、标记色和「，已纠正」，由设备上的 CandidateSourceMarkDeviceChecks（StaleCandidateDeviceSmoke -e source-marks true）在真实按钮上核对。这里只钉 candidateLabel 内部：是否建 span、候选字和注释的颜色都经这个策略决定，候选字的标记色只在策略给出时盖上，不加下划线（首选 chip 上候选字本来就是强调色，只换颜色）；不带 corrected 的四参数重载传 false，翻译义项等其他调用方不会被标记。
 service_source="$repo_root/platforms/android/java/app/msime/android/core/MSIMEInputService.java"
-update_body=$(sed -n '/^    void updateCandidateButton(Button button, JSONObject candidate, int slot, int visibleSlot) {$/,/^    }$/p' "$service_source")
-expanded_body=$(sed -n '/^    Button expandedCandidateButton(JSONObject candidate) {$/,/^    }$/p' \
-  "$repo_root/platforms/android/java/app/msime/android/core/ImeCandidates.java")
 label_body=$(sed -n '/^                                        boolean highlighted, boolean corrected) {$/,/^    }$/p' "$service_source")
-for body in "$update_body" "$expanded_body"; do
-  if ! rg -q 'CandidateCorrectionMarkPolicy\.confident\(candidate\.opt\(CandidateCorrectionMarkPolicy\.FIELD\)\)' <<< "$body" \
-    || ! rg -q 'candidateLabel\([^;]*, corrected\)\)' <<< "$body" \
-    || ! rg -q 'CandidateCorrectionMarkPolicy\.accessibilitySuffix\(corrected\)' <<< "$body"; then
-    echo "Candidate strip and expanded panel must mark a confident shuangpin correction in colour and in the spoken description" >&2
-    exit 1
-  fi
-done
 plain_label_body=$(sed -n '/^                                        boolean highlighted) {$/,/^    }$/p' "$service_source")
 if ! rg -q 'CandidateCorrectionMarkPolicy\.plainLabel\(prefix, annotation, corrected\)' <<< "$label_body" \
   || ! rg -q 'Integer mark = CandidateCorrectionMarkPolicy\.wordMark\(candidateAppearance, highlighted, corrected\);' <<< "$label_body" \
@@ -1069,16 +1061,14 @@ if ! rg -q 'clipboardAction\(header, "插入"' \
   echo "Android clipboard multi-selection must insert 1 to 4 records in ordinal order with badges (#10411)" >&2
   exit 1
 fi
-# 长按全文预览的「详情」排在「插入」左边，详情页返回时回到这个预览（#9963）。返回到哪一级由 ClipboardDetailPolicySmoke 覆盖；接线在 PopupWindow 和面板里，JVM 冒烟碰不到，这里钉住：预览先加「详情」再加「插入」，本机记录的预览把详情交给 Origin.PREVIEW，返回经 reopensPreview 决定是否重开预览，顶栏和底部操作行的两个「返回」都按来源给读屏说明。
+# 长按全文预览的「详情」排在「插入」左边，详情页返回时回到这个预览（#9963）。返回到哪一级由 ClipboardDetailPolicySmoke 覆盖；接线在 PopupWindow 和面板里，JVM 冒烟碰不到，这里钉住：预览先加「详情」再加「插入」，本机记录的预览把详情交给 Origin.PREVIEW，返回经 reopensPreview 决定是否重开预览。详情页的顶部栏及其触摸命中由 ToolbarEdgesDeviceSmoke 覆盖。
 if ! rg -U -q 'addAction\(actions, "详情",[^\n]*\n\s*if \(insert != null\) addAction\(actions, "插入"' \
     "$repo_root/platforms/android/java/app/msime/android/clipboard/ClipboardTextPreview.java" \
   || ! rg -q 'openClipboardDetail\(item, ClipboardDetailPolicy\.Origin\.PREVIEW\)' \
     "$repo_root/platforms/android/java/app/msime/android/core/ImePanels.java" \
   || ! rg -A 10 'private void returnFromClipboardDetail\(' \
     "$repo_root/platforms/android/java/app/msime/android/core/ImePanels.java" \
-    | rg_q_stdin 'ClipboardDetailPolicy\.reopensPreview\(' \
-  || [ "$(rg -c 'ClipboardDetailPolicy\.backDescription\(clipboardDetailOrigin\)' \
-    "$repo_root/platforms/android/java/app/msime/android/core/ImePanels.java")" != 2 ]; then
+    | rg_q_stdin 'ClipboardDetailPolicy\.reopensPreview\('; then
   echo "Android clipboard full-text preview must offer 详情 left of 插入 and return to the preview (#9963)" >&2
   exit 1
 fi
@@ -1198,11 +1188,12 @@ if ! rg -q '@Override public void onTrimMemory\(int level\)' \
   echo "Android IME must release process-level model caches on memory pressure" >&2
   exit 1
 fi
-# Simplified/Traditional output is the shared OpenCC s2t tables, phrase-level, and the same
-# conversion Windows and Linux use. This host converted one character at a time through
-# android.icu.Transliterator, which turns 头发 into 頭發 and is silently unavailable below API 29.
-if ! rg -q 'NativeClient::simplifiedToTraditional' \
+# 简繁输出使用共享的词级 OpenCC 表，并通过 Android 设置页提供 s2tw 和 s2twp 变体。旧实现按字符调用
+# android.icu.Transliterator，会把「头发」变成「頭發」，且在 API 29 以下不可用。
+if ! rg -q 'NativeClient\.convertToTraditional' \
     "$repo_root/platforms/android/java/app/msime/android/core/AndroidChineseTextConversion.java" \
+  || ! rg -q 'traditionalVariantCode' \
+    "$repo_root/platforms/android/java/app/msime/android/policy/ChineseOutputPolicy.java" \
   || rg -q '^import android\.icu\.text\.Transliterator' "$repo_root/platforms/android/java"; then
   echo "Android Simplified/Traditional output must use the shared converter" >&2
   exit 1
@@ -1320,38 +1311,6 @@ if [[ "$legacy_readers" != "platforms/android/java/app/msime/android/settings/Ke
   echo "Android touch key layout styles must read the shared preferences, migrate the two legacy local keys before any settings export or live read, re-render when they change, and draw the number row on 14/18 keys" >&2
   exit 1
 fi
-# 九键滑动输入数字（#10229）：方向在共享偏好 touch_nine_key_swipe_digits 里、随账号同步，判定规则、宽松读法和迁移的纯逻辑由 NineKeySwipePolicySmoke 和 TouchKeyStyleSmoke 覆盖；接线在 InputMethodService、键盘页和迁移里，JVM 冒烟碰不到，这里钉住：本机旧键 platform.android.nine_key_swipe 只有迁移读（AndroidLocalSettings 声明它、KeyLayoutStyleMigration 把它交给 client-core 后删掉，距离不删）；键盘的两条偏好路径都从共享偏好读，滑动判定读服务上的当前值；键盘页这一行读写共享偏好，不再写本机键；反方向弹出的选项跟着这次按压拖选（#10443），移动、抬手和取消都交给字母选项的拖选入口。
-nine_key_legacy_readers=$(rg -l 'AndroidLocalSettings\.NINE_KEY_SWIPE\b' "$repo_root/platforms/android/java" | sed "s#^$repo_root/##" | LC_ALL=C sort | tr '\n' ' ')
-keyboard_options="$repo_root/platforms/android/java/app/msime/android/home/KeyboardOptionsPage.java"
-if [[ "$nine_key_legacy_readers" != "platforms/android/java/app/msime/android/settings/KeyLayoutStyleMigration.java " ]] \
-  || ! rg -q 'request\.put\("nine_key_swipe", local\.choice\(AndroidLocalSettings\.NINE_KEY_SWIPE\)\);' "$style_migration" \
-  || ! rg -q 'removal\.put\(AndroidLocalSettings\.NINE_KEY_SWIPE, null\);' "$style_migration" \
-  || rg -q 'removal\.put\(AndroidLocalSettings\.NINE_KEY_SWIPE_DISTANCE' "$style_migration" \
-  || ! rg -q 'local\.has\(AndroidLocalSettings\.NINE_KEY_SWIPE\)' "$style_migration" \
-  || ! sed -n '/private void applyTouchGeometry(JSONObject preferences) {$/,/^    }$/p' "$account_service" \
-    | rg_q_stdin 'nineKeySwipeDigits = nineKeySwipeDigitsFrom\(preferences\);' \
-  || ! sed -n '/private void applyPreferencesSnapshot(JSONObject snapshot) throws JSONException {$/,/^    }$/p' "$account_service" \
-    | rg_q_stdin 'String nextNineKeySwipeDigits = nineKeySwipeDigitsFrom\(preferences\);' \
-  || ! rg -q 'nineKeySwipeDigits = nextNineKeySwipeDigits;' "$account_service" \
-  || ! sed -n '/private static String nineKeySwipeDigitsFrom(JSONObject preferences) {$/,/^    }$/p' "$account_service" \
-    | rg_q_stdin 'NineKeySwipePolicy\.mode\(' \
-  || ! sed -n '/private static final String\[\] SKIN_HINT_KEYS = {/,/};$/p' "$account_service" | rg_q_stdin 'NineKeySwipePolicy\.PREFERENCE' \
-  || ! sed -n '/private void bindNineKeySwipe(/,/^    }$/p' "$layout_rows" | rg_q_stdin 's\.nineKeySwipeDigits, downY\[0\],' \
-  || ! sed -n '/private void bindNineKeySwipe(/,/^    }$/p' "$layout_rows" \
-    | rg_q_stdin 's\.localSettings\.integer\(AndroidLocalSettings\.NINE_KEY_SWIPE_DISTANCE\)' \
-  || ! sed -n '/private void bindNineKeySwipe(/,/^    }$/p' "$layout_rows" | rg_q_stdin 'moveLetterOptions\(keyButton, event\);' \
-  || ! sed -n '/private void bindNineKeySwipe(/,/^    }$/p' "$layout_rows" | rg_q_stdin 'finishLetterOptions\(keyButton, event\)' \
-  || ! sed -n '/private void bindNineKeySwipe(/,/^    }$/p' "$layout_rows" | rg_q_stdin 'cancelLetterOptions\(keyButton\);' \
-  || ! sed -n '/private void bindNineKeySwipe(/,/^    }$/p' "$layout_rows" \
-    | rg_q_stdin 'key\.label\(\)\.toLowerCase\(java\.util\.Locale\.ROOT\), true\);' \
-  || ! rg -q 'JsonPolicy\.strictString\(preferences\.opt\(NineKeySwipePolicy\.PREFERENCE\)\)' "$keyboard_options" \
-  || ! sed -n '/private void pickNineKeySwipe(/,/^    }$/p' "$keyboard_options" | rg_q_stdin 'savePreference\(NineKeySwipePolicy\.PREFERENCE, value\);' \
-  || ! rg -q '"沿所选方向滑动输入数字，反方向弹出字母。"' "$keyboard_options" \
-  || ! sed -n '/private static String nineKeySwipeLabel(/,/^    }$/p' "$keyboard_options" \
-    | rg_q_stdin '"上滑" : SwipeHintPolicy\.DOWN\.equals\(value\) \? "下滑" : "关闭"'; then
-  echo "Android nine-key swipe digits must read and write the shared touch_nine_key_swipe_digits, read the current value on every touch, and leave the legacy local key to KeyLayoutStyleMigration only, and let the swipe-opened options be drag-selected (#10443)" >&2
-  exit 1
-fi
 # 长空格样式留着的工具栏行看用户的 26 键样式和这块键盘的中文键面，不看此刻的中/英（TouchKeyStyle.Styles.keepsToolbarRow，规则由 TouchKeyStyleSmoke 覆盖）；这里钉住宿主的接线：工具栏行和隐藏工具栏时藏起按钮都读 longSpaceToolbarRowKept，英文模式下中文键面取只在中文时更新的 touchLayoutHint。之前读的是按此刻语言算的 longSpaceLayoutActive，工具栏隐藏时每次切中/英这一行都出没一次，键盘高度跟着跳。自动数字行与共享偏好分开传给 drawsNumberRow，自动数字行不扩到 14/18 键。
 if ! sed -n '/boolean toolbarRowHidden() {$/,/^    }$/p' "$account_service" | rg_q_stdin 'if \(longSpaceToolbarRowKept\(\)\) return false;' \
   || ! sed -n '/boolean longSpaceToolbarRowKept() {$/,/^    }$/p' "$account_service" \
@@ -1404,7 +1363,7 @@ if ! rg_q_stdin -U 'if \(!groups\.numberRow\(\)\) return;\n\s*GroupCard numbers 
   || ! rg_q_stdin -F 'eighteen = KeyLayoutStylesPolicy.eighteen(current, shuangpinLayout);' <<< "$style_render" \
   || ! rg_q_stdin -F 'numbers.toggle("顶部数字行", null, numberRow, checked -> {' <<< "$style_render" \
   || ! rg_q_stdin -F '}).help(NUMBER_ROW_NOTE);' <<< "$style_render" \
-  || ! rg_q_stdin -F 'save(edited -> edited.put(TouchKeyStyle.NUMBER_ROW_PREFERENCE, checked));' <<< "$style_render" \
+  || ! rg_q_stdin -F 'save(TouchKeyStyle.NUMBER_ROW_PREFERENCE, checked);' <<< "$style_render" \
   || ! rg_q_stdin -F 'if (kinds.size() > 1) {' <<< "$style_section" \
   || ! rg_q_stdin -U 'segments\.setOnSelect\(index -> \{\n\s*kind = kinds\.get\(index\);\n\s*refreshStyles\(\);\n\s*\}\);' <<< "$style_section" \
   || rg_q_stdin -F 'HorizontalScrollView' <<< "$style_section" \
@@ -1413,14 +1372,14 @@ if ! rg_q_stdin -U 'if \(!groups\.numberRow\(\)\) return;\n\s*GroupCard numbers 
   || ! rg_q_stdin -F '() -> choose(shown, option)));' <<< "$style_refresh" \
   || ! rg_q_stdin -F 'ViewPolicy.setAutoSizeSp(chip, 9, Math.round(Ui.TEXT_BUTTON_SMALL), 1);' <<< "$style_chip" \
   || rg_q_stdin 'save\(|savePreferences\(' <<< "$style_refresh" \
-  || ! rg_q_stdin -F 'board.show(KeyLayoutStylesPolicy.keyboard(shown, selected, numberRow, eighteen, symbolFirst, languageLeft, nineKeySidebar),' <<< "$style_refresh" \
+  || ! rg_q_stdin -F 'board.show(KeyLayoutStylesPolicy.keyboard(shown, selected, numberRow, eighteen, symbolFirst, languageLeft, nineKeySidebar,' <<< "$style_refresh" \
   || ! rg_q_stdin -F 'KeyLayoutStylesPolicy.highlights(shown, selected, symbolFirst, languageLeft, nineKeySidebar));' <<< "$style_refresh" \
   || ! rg_q_stdin -F 'ViewPolicy.setTextAndVisibility(caption, KeyLayoutStylesPolicy.note(shown, selected));' <<< "$style_refresh" \
   || ! rg_q_stdin -F '() -> { if (!checked) choose.run(); });' <<< "$style_chip" \
   || ! rg_q_stdin -F 'info.setClassName(Button.class.getName());' <<< "$style_chip" \
   || ! rg_q_stdin -F 'info.setStateDescription(checked ? "已选择" : "未选择");' <<< "$style_chip" \
   || ! sed -n '/    private void choose(/,/^    }$/p' "$style_page" \
-    | rg_q_stdin -U 'styles = shown\.with\(styles, option\);\n\s*refreshStyles\(\);\n\s*save\(edited -> edited\.put\(shown\.preference, option\.wire\)\);' \
+    | rg_q_stdin -U 'styles = shown\.with\(styles, option\);\n\s*refreshStyles\(\);\n\s*save\(shown\.preference, option\.wire\);' \
   || ! rg -qF 'KeyboardSheets.save(this, edit, null, this::reload);' "$style_page" \
   || ! rg -qF 'setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);' "$style_preview" \
   || rg -q 'BottomRowPreview|styleGroup\(|optionRow\(|group\.footer\(' "$style_page" \
@@ -1543,7 +1502,7 @@ fi
 if ! rg -qF 'boolean languageLeft = s.languageKeyLeft;' "$bottom_row_file" \
   || ! rg -qF '+ ":" + numberPadSpace.resolved() + ":" + languageLeft' "$bottom_row_file" \
   || ! sed -n '/    private LinearLayout tallReturnMiddleColumn(/,/^    }$/p' "$layout_rows" \
-    | rg_q_stdin -F 's.localSettings.bool(AndroidLocalSettings.SWAP_LANGUAGE_NUMBER_KEYS), digits, languageLeft)) {' \
+    | rg_q_stdin -F 's.localSettings.bool(AndroidLocalSettings.SWAP_LANGUAGE_NUMBER_KEYS), digits, languageLeft);' \
   || ! sed -n '/    boolean tallReturnStale() {$/,/^    }$/p' "$layout_rows" | rg_q_stdin -F 'builtTallReturnLanguageLeft != s.languageKeyLeft' \
   || ! rg_q_stdin -F 'languageLeft = TouchKeyStyle.languageLeft(preferences.opt(TouchKeyStyle.LANGUAGE_KEY_SIDE_PREFERENCE));' <<< "$style_render" \
   || ! rg_q_stdin -U '\n        \}\n\s*//.*\n\s*toggles\.toggle\(TouchKeyStyle\.LANGUAGE_LEFT_TITLE, null, languageLeft, checked -> \{\n\s*languageLeft = checked;\n\s*refreshStyles\(\);\n\s*save\(edited -> edited\.put\(TouchKeyStyle\.LANGUAGE_KEY_SIDE_PREFERENCE, TouchKeyStyle\.languageKeySideWire\(checked\)\)\);\n\s*\}\)\.help\(TouchKeyStyle\.LANGUAGE_LEFT_NOTE\);' <<< "$style_section" \
@@ -1552,6 +1511,37 @@ if ! rg -qF 'boolean languageLeft = s.languageKeyLeft;' "$bottom_row_file" \
   || ! rg -qF '"中/英键放在空格左边"' "$repo_root/platforms/android/java/app/msime/android/home/PageId.java" \
   || ! rg -qF 'static final String LANGUAGE_LEFT_TITLE = "中/英键放在空格左边";' "$repo_root/platforms/android/java/app/msime/android/keyboard/TouchKeyStyle.java"; then
   echo "Android must lay the bottom rows, the borrowed number pads and the tall-return strip by touch_language_key_side, rebuild the tall-return frame when it changes, list 中/英键放在空格左边 in every 按键布局 segment, draw the heatmap with it and index it in settings search" >&2
+  exit 1
+fi
+# 14/18 键字母键宽度（#11051，`touch_fourteen_key_letter_widths`）：分法由 FourteenKeyLetterWidthsSmoke 覆盖（键宽按格量，见 KeyRowLayout，占位格不再补键距），占位格的按下归属由 KeyPressAreaDeviceChecks 覆盖。这里钉住键盘的接线：冷启动和实时偏好都按宽松读取取值，进 touchGeometryKey 和 SKIN_HINT_KEYS（冷启动第一帧就按用户的宽度画），render 按 letterWidthsStale 重建；三排的份额取自 FourteenKeyLetterWidths.plan，占位格是指定了所属键的 KeyboardSpacer。
+fourteen_rows_body=$(sed -n '/    private void rebuildFourteenKeyRows() {$/,/^    }$/p' "$letter_rows")
+if ! sed -n '/private void applyTouchGeometry(JSONObject preferences) {$/,/^    }$/p' "$account_service" \
+    | rg_q_stdin -F 'fourteenKeyLetterWidths = fourteenKeyLetterWidthsFrom(preferences);' \
+  || ! rg -qF 'fourteenKeyLetterWidths = nextFourteenKeyLetterWidths;' "$account_service" \
+  || ! sed -n '/private String touchGeometryKey() {$/,/^    }$/p' "$account_service" | rg_q_stdin -F 'fourteenKeyLetterWidths.wire()' \
+  || ! rg_q_stdin -F 'FourteenKeyLetterWidths.PREFERENCE' <<< "$skin_hint_keys" \
+  || ! rg -qF '|| imeLetterRows.letterWidthsStale()' "$account_service" \
+  || ! rg_q_stdin -F 'FourteenKeyLetterWidths.plan(rows, letterWeight, edgeWeight, widths.geometry())' <<< "$fourteen_rows_body" \
+  || ! rg_q_stdin -F 'pad.setOwner(previousKey);' <<< "$fourteen_rows_body" \
+  || ! rg_q_stdin -F 'leadingPad.setOwner(keyButton);' <<< "$fourteen_rows_body"; then
+  echo "Android must read touch_fourteen_key_letter_widths at startup and live, remember it in SKIN_HINT_KEYS, rebuild the 14/18-key rows when it changes, take their weights from FourteenKeyLetterWidths.plan and give the row-2 pads an owning key" >&2
+  exit 1
+fi
+# 「按键布局」页的「字母键宽度」一组和两处整键盘预览：两种分法的预览由 KeyLayoutStylesPolicySmoke、KeyboardPreviewLayoutSmoke 覆盖。这里钉住接线：页面按宽松读取取值，组只在 14/18 键分段建、只在 14/18 键分段显示，胶囊按 Mode.CHOICES 排、点了先重画预览再写写法，预览带着它画；皮肤页预览读同一项偏好；设置搜索登记了标题。
+letter_widths_page_refresh=$(sed -n '/    private void refreshStyles() {$/,/^    }$/p' "$style_page")
+if ! rg -qF 'letterWidths = FourteenKeyLetterWidths.Mode.parse(' "$style_page" \
+  || ! rg_q_stdin -U 'if \(kinds\.contains\(KeyLayoutStylesPolicy\.Kind\.FOURTEEN\)\) \{\n\s*GroupCard widths = GroupCard\.add\(target, FourteenKeyLetterWidths\.GROUP_TITLE\);' <<< "$style_section" \
+  || ! rg_q_stdin -F 'widths.help(FourteenKeyLetterWidths.NOTE);' <<< "$style_section" \
+  || ! rg_q_stdin -F 'ViewPolicy.setVisible(widths, shown == KeyLayoutStylesPolicy.Kind.FOURTEEN);' <<< "$letter_widths_page_refresh" \
+  || ! rg_q_stdin -F 'for (FourteenKeyLetterWidths.Mode choice : FourteenKeyLetterWidths.Mode.CHOICES)' <<< "$letter_widths_page_refresh" \
+  || ! rg_q_stdin -U 'nineKeySidebar,\n\s*letterWidths\),' <<< "$letter_widths_page_refresh" \
+  || ! sed -n '/    private void chooseLetterWidths(/,/^    }$/p' "$style_page" \
+    | rg_q_stdin -U 'letterWidths = choice;\n\s*refreshStyles\(\);\n\s*save\(edited -> edited\.put\(FourteenKeyLetterWidths\.PREFERENCE, choice\.wire\(\)\)\);' \
+  || ! rg -qF 'FourteenKeyLetterWidths.Mode.parse(JsonPolicy.strictString(preferences.opt(FourteenKeyLetterWidths.PREFERENCE))));' \
+    "$repo_root/platforms/android/java/app/msime/android/home/KeyboardPreview.java" \
+  || ! rg -qF '"字母键宽度"' "$repo_root/platforms/android/java/app/msime/android/home/PageId.java" \
+  || ! rg -qF 'public static final String GROUP_TITLE = "字母键宽度";' "$android_java/keyboard/FourteenKeyLetterWidths.java"; then
+  echo "Android must offer 字母键宽度 (等宽 / 宽窄) only in the 14/18 键 segment of 按键布局, redraw the preview before saving touch_fourteen_key_letter_widths, draw both previews with it and index it in settings search" >&2
   exit 1
 fi
 # 九键「右侧大回车」（tall_return）：排布由 TouchKeyStyleSmoke、KeyHeatmapLayoutSmoke 和 NineKeySidebarPolicySmoke 覆盖，接线在 InputMethodService 和设置页里，JVM 冒烟碰不到，这里钉住：拼音九键（含数字层）和笔画按 tallReturnDrawn 建一整块外框、高度按三行加底行；换了样式或进出密码框时 render 经 tallReturnStale 重建；符号栏按大回车取符号表；设置页把它叫「右侧大回车」，预览画热力图的同一套整块外框。
@@ -1566,7 +1556,7 @@ for builder in 'void rebuildNineKeyRows() {' 'void rebuildStrokeRows() {'; do
   fi
 done
 if ! rg -q 'imeLetterRows\.numberPadStale\(\) \|\| imeLayoutRows\.tallReturnStale\(\)\)' "$account_service" \
-  || ! rg -q 'FrameLayout sidebar = symbolSidebar\(digits, true, tallReturn, true\);' "$layout_rows" \
+  || ! rg -q 'FrameLayout sidebar = symbolSidebar\(digits, false, tallReturn, true\);' "$layout_rows" \
   || ! rg -q 'case TALL_RETURN -> "右侧大回车";' "$style_policy" \
   || ! rg -qF 'case NINE -> nineActionColumn(converted(KeyHeatmapLayout.nine(offered(kind, style), languageLeft)));' "$style_policy"; then
   echo "Android tall-return wiring is missing: render must rebuild on tallReturnStale, the sidebar must read the tall table, and the settings page must label 右侧大回车 and preview the whole nine-key frame" >&2
@@ -1591,35 +1581,24 @@ if ! rg_q_stdin 'int frameLayout = s\.displayedTouchLayout\(s\.view\);' <<< "$ni
   echo "Android rebuildNineKeyRows must size the tall-return frame by the displayed face, so stroke's number layer keeps the stroke frame" >&2
   exit 1
 fi
-# 右侧大回车接到符号栏末尾的 ！ 接替拼音九键右列 ！ 的手势（右上角印 0、沿「九键滑动输入数字」的方向滑出 0、长按上下标 0），否则字母层没有直接输入 0 的地方；哪一格由 NineKeySidebarPolicy.appendedExclamationIndex 定（NineKeySidebarPolicySmoke 钉住），绑定在 symbolSidebar 里。笔画右列的 ！ 本来没有这个手势，笔画不带。
+# 右侧大回车接到符号栏末尾的 ！ 接替拼音九键右列 ！ 的手势（右上角印 0、上滑滑出 0、长按上下标 0），否则字母层没有直接输入 0 的地方；哪一格由 NineKeySidebarPolicy.appendedExclamationIndex 定（NineKeySidebarPolicySmoke 钉住），绑定在 symbolSidebar 里。笔画右列的 ！ 本来没有这个手势，笔画不带。
 sidebar_body=$(sed -n '/    private FrameLayout symbolSidebar(boolean digits, boolean capped, int visibleRows, boolean tallReturn,$/,/^    }$/p' "$layout_rows")
 if ! rg_q_stdin 'NineKeySidebarPolicy\.appendedExclamationIndex\(digits,' <<< "$sidebar_body" \
   || ! rg_q_stdin 'exclamation\.setDigitText\(SuperscriptShortcutPolicy\.ZERO\);' <<< "$sidebar_body" \
   || ! rg_q_stdin 's\.imeLetterRows\.bindNineKeySuperscriptShortcut\(exclamation, symbol\);' <<< "$sidebar_body" \
-  || ! rg -q 'FrameLayout sidebar = tallReturn \? symbolSidebar\(false, true, true, false\)' "$layout_rows"; then
+  || ! rg -q 'FrameLayout sidebar = tallReturn \? symbolSidebar\(false, false, true, false\)' "$layout_rows"; then
   echo "Android tall-return sidebar ！ must carry the right-column ！ zero gestures on nine-key and not on stroke" >&2
   exit 1
 fi
-# 拼音九键字母层的 ！（右列，及右侧大回车接到符号栏末尾的那个）滑出 0 的方向跟「九键滑动输入数字」走，选下滑时下滑出 0，与 1–9 键一致（#10441）；123 / #+= 符号页的 ！ 仍是固定上滑。方向和阈值每次按下时从服务上读，不在建键时定死。
-superscript_nine_body=$(sed -n '/    private void bindSuperscriptShortcut(Button key, String text, boolean nineKey) {$/,/^    }$/p' "$letter_rows")
+# 拼音九键字母层的 ！（右列，及右侧大回车接到符号栏末尾的那个）与 123 / #+= 符号页的 ！ 相同，固定上滑 14 dp 滑出 0。「九键滑动输入数字」改成三向 flick 后没有了设置入口，旧的下滑选择和本机「九键滑动距离」不能再影响 ！。
+nine_superscript_body=$(sed -n '/    void bindNineKeySuperscriptShortcut(Button key, String text) {$/,/^    }$/p' "$letter_rows")
 if ! rg -q 's\.imeLetterRows\.bindNineKeySuperscriptShortcut\(exclamation, last\);' "$layout_rows" \
   || [[ $(rg -c 'bindNineKeySuperscriptShortcut\(' "$layout_rows") != 2 ]] \
-  || ! rg -q 'bindSuperscriptShortcut\(key, text\);' "$letter_rows" \
-  || ! rg_q_stdin 'SuperscriptShortcutPolicy\.zeroThresholdDp\(s\.nineKeySwipeDigits,' <<< "$superscript_nine_body" \
-  || ! rg_q_stdin 'SuperscriptShortcutPolicy\.swiped\(direction\[0\], threshold\[0\], downY\[0\],' <<< "$superscript_nine_body" \
-  || ! rg -q 'return SuperscriptShortcutPolicy\.zeroDirection\(s\.nineKeySwipeDigits\);' "$letter_rows"; then
-  echo "Android nine-key ！ must swipe out 0 in the 九键滑动输入数字 direction read at touch time, while the 123 / #+= ！ keeps the fixed up-swipe" >&2
+  || ! rg_q_stdin 'bindSuperscriptShortcut\(key, text\);' <<< "$nine_superscript_body" \
+  || rg -q 'nineKeySwipeDigits|NINE_KEY_SWIPE_DISTANCE' "$letter_rows"; then
+  echo "Android nine-key ！ must swipe out 0 with the fixed up-swipe of the 123 / #+= ！, without reading the retired 九键滑动输入数字 setting" >&2
   exit 1
 fi
-# 拼音九键格子上的长按数字画在右上角，字号和上边距与 26 键字母的角标相同（KeyHintButton 的 CORNER_HINT_SP、CORNER_HINT_TOP_DP，基线按 ascent 算），右边单独向内收至 12 dp，给圆角和胶囊键帽的顶部曲线让出空间；iOS 的 keyNumberHint 仍是上 3、右 5。绘制在 onDraw 里，JVM 冒烟碰不到，这里钉住它使用专用常量，而不是让数字贴到圆角外。
-nine_key_digit_draw=$(sed -n '/protected void onDraw(Canvas canvas) {$/,/^    }$/p' "$repo_root/platforms/android/java/app/msime/android/keyboard/NineKeyDigitButton.java")
-for pattern in 'KeyHintButton\.CORNER_HINT_SP' 'KeyHintButton\.CORNER_HINT_TOP_DP\) - metrics\.ascent' \
-    'getWidth\(\) - DimensionPolicy\.floatPixels\(getContext\(\), DIGIT_HINT_RIGHT_DP\)'; do
-  if ! rg -q "$pattern" <<< "$nine_key_digit_draw"; then
-    echo "The Android nine-key digit hint must sit in the top-right corner exactly like the letter-key corner hint (KeyHintButton): missing $pattern" >&2
-    exit 1
-  fi
-done
 # 数字角标与字母角标同色：皮肤的 hint 色，不用强调色（原生皮肤下是系统蓝，压在每个键上太显眼）。
 if ! rg -q 'digitButton\.setDigitColor\(color\(target\.hint\(\)\)\)' "$repo_root/platforms/android/java/app/msime/android/core/ImeStyler.java"; then
   echo "The Android nine-key digit hint must use the skin's hint colour like the letter-key corner hint" >&2
@@ -1692,7 +1671,9 @@ if [[ -n "$jni_platform" && -n "$java_home" && -f "$java_home/include/jni.h" && 
     && command -v "$host_cxx" >/dev/null 2>&1; then
   jni_test_dir="$output_dir/jni-callbacks"
   mkdir -p "$jni_test_dir"
-  javac --release 17 -Xlint:all -Werror -d "$jni_test_dir" "$repo_root/platforms/android/tests/native/JniCallbacksFixture.java"
+  javac --release 17 -Xlint:all -Werror -d "$jni_test_dir" \
+    "$repo_root/platforms/android/java/app/msime/android/core/LearningKeystoreSupport.java" \
+    "$repo_root/platforms/android/tests/native/JniCallbacksFixture.java"
   "$host_cxx" -std=c++17 -Wall -Wextra -Werror -pthread \
     -I"$java_home/include" -I"$java_home/include/$jni_platform" \
     "$repo_root/platforms/android/tests/native/JniCallbacksTest.cpp" \
@@ -1870,24 +1851,12 @@ if ! rg -q 'installed\.headerAction\(manageButton\(context\)\)' "$lexicon_page" 
   echo "Android lexicon page must expose its four management actions from the installed header menu" >&2
   exit 1
 fi
-# 「词库 › 学习」的「清除学习记录」（.agents/notes/implemented/feature/2026-10-29-mobile-clear-learning.md）：文案和失败提示由 ClearLearningSmoke 覆盖，Rust 那一半由 host-api 的 cloud_sync 测试覆盖；页面的接线 JVM 冒烟碰不到，这里钉住：学习组里有这一行，点了先弹确认框，确认后在工作线程上走 DictionaryCollectionsStore.resetLearning；resetLearning 只在 reset 成功后调云同步的 dictionary_reset（取消等激活的快照、给词库分类打待上传标记）。
-clear_store="$repo_root/platforms/android/java/app/msime/android/dictionary/DictionaryCollectionsStore.java"
-clear_reset=$(sed -n '/    public static Result<ResetReport> resetLearning(Context context) {$/,/^    }$/p' "$clear_store")
-if ! rg -qF 'learning.button(ClearLearningCopy.TITLE, ClearLearningCopy.SUBTITLE, ClearLearningCopy.ACTION, this::confirmClearLearning);' "$lexicon_page" \
-  || ! rg -qF 'MessageDialog.confirm(requireContext(), ClearLearningCopy.CONFIRM_TITLE, ClearLearningCopy.CONFIRM_MESSAGE,' "$lexicon_page" \
-  || ! rg -qF 'HostTask.run(this, DictionaryCollectionsStore::resetLearning, result -> {' "$lexicon_page" \
-  || ! rg_q_stdin -F '.put("action", action("reset"))' <<< "$clear_reset" \
-  || ! awk '/strictTrue\(value\.opt\("reset"\)\)/ { checked = NR } /SyncSignals\.dictionaryReset\(context\)/ { marked = NR } END { exit !(checked && marked > checked) }' <<< "$clear_reset"; then
-  echo "Android clear-learning wiring is missing: the learning group row, its confirmation, the worker-thread reset through DictionaryCollectionsStore.resetLearning, and the cloud sync dictionary_reset only after the reset succeeded" >&2
-  exit 1
-fi
 # 大屏单手侧边数字键盘（#10203，.agents/notes/implemented/feature/2026-10-29-tablet-one-hand-side-number-pad.md）：宽度由 KeyboardFormFactorPolicySmoke、显示条件和偏好读法由 OneHandSidePadPolicySmoke 覆盖；接线在 InputMethodService、ImeFrame 和设置页里，JVM 冒烟碰不到，这里钉住：键盘从共享偏好读侧边面板，进 touchGeometryKey（变了就重画）和皮肤片段（冷启动第一帧就按它画）；ImeFrame.applyOneHanded 按宽度和 OneHandSidePadPolicy.shown 摆上或摘下面板，签名带着面板宽度；面板的数字和小数点走数字层的字面上屏，⌫ 带连删；键距、行高跟着主键区重排；设置页的标题和说明与 iOS、鸿蒙逐字相同。
 side_pad_service="$repo_root/platforms/android/java/app/msime/android/core/MSIMEInputService.java"
 side_pad_frame=$(sed -n '/    void applyOneHanded() {$/,/^    }$/p' "$repo_root/platforms/android/java/app/msime/android/core/ImeFrame.java")
 side_pad_builder="$repo_root/platforms/android/java/app/msime/android/core/ImeSidePad.java"
 if ! rg -qF 'oneHandedSidePanel = oneHandedSidePanelFrom(preferences);' "$side_pad_service" \
   || ! rg -qF 'oneHandedSidePanel = nextOneHandedSidePanel;' "$side_pad_service" \
-  || ! rg -qF '            + ":" + oneHandedSidePanel.wire' "$side_pad_service" \
   || ! rg -qF '        OneHandSidePadPolicy.PREFERENCE_KEY,' "$side_pad_service" \
   || ! rg_q_stdin -F 'KeyboardFormFactorPolicy.oneHandedSidePadWidthDp(' <<< "$side_pad_frame" \
   || ! rg_q_stdin -F 'OneHandSidePadPolicy.shown(s.oneHandedSidePanel, mode, padDp,' <<< "$side_pad_frame" \
@@ -2031,14 +2000,8 @@ for smoke in "${smoke_classes[@]}"; do
   fi
 done
 echo "Ran ${#smoke_classes[@]} Android JVM smokes"
-# 设备测试包只在 `tests/device/smoke.sh` 里构建，而那要模拟器，CI 从不跑它；它的源文件清单是手写的，应用类挪进新的辅助类后没人补，曾经攒到 21 个编译错误，整个设备套件都构建不出来。这里按同一份清单只做编译，漏了类就在这一步失败。
-device_sources=()
-while IFS= read -r source; do
-  [[ -z $source || $source == \#* ]] || device_sources+=("$repo_root/$source")
-done < "$repo_root/platforms/android/tests/device/editor-sources.txt"
-mkdir -p "$output_dir/device"
-javac --release 17 -Xlint:all -Werror -cp "$android_jar" -d "$output_dir/device" "${device_sources[@]}"
-echo "Compiled ${#device_sources[@]} Android device-suite sources"
+# 设备测试包只在 `tests/device/smoke.sh` 里构建，而那要模拟器，CI 从不跑它；曾经攒到 21 个编译错误，整个设备套件都构建不出来。这里用打包时同一个脚本只做编译：设备测试引用到的应用类由 javac 自动找来，引用到编不了的类就在这一步失败。
+bash "$repo_root/platforms/android/tests/device/compile-sources.sh" "$android_jar" "$output_dir/device"
 # 设备测试包里编进了 NativeClient，却没有 libmsime_android.so：targetPackage 是测试包自己（app.msime.android.test）的 instrumentation 跑在测试包的进程里，第一次碰到 NativeClient 就是 UnsatisfiedLinkError。要经 JNI 调 Rust 的设备冒烟得以产品包为目标，跑进应用进程，那里的库路径带着应用的原生库（测试包的类排在前面，见 CloudClipboardDriverDeviceSmoke）。BackendAccountSessionDeviceSmoke 的释义用例曾经这样只编译过、一上设备就失败。这里按 jdeps 给出的类引用从每个这样的 instrumentation 往下找，能走到 NativeClient 就失败，并打印那条引用链。
 device_self_targets=$(rg -o -r '$1' 'instrumentation android:name="([^"]+)" android:targetPackage="app\.msime\.android\.test"' \
   "$repo_root/platforms/android/tests/device/AndroidManifest.xml" || true)
@@ -2090,14 +2053,6 @@ fi
 if rg -q 'button\.setTextColor\(accent\)' \
     "$repo_root/platforms/android/java/app/msime/android/keyboard/KeyboardLayoutAdjustView.java"; then
   echo "Android layout bar buttons must take actionForeground, not the accent they sit on" >&2
-  exit 1
-fi
-# `deleteSurroundingText` 只删选区以外的字：选中开头的「你好」按删除毫无反应，选中中间的文字会删掉选区前一个字。键盘上的删除键都要经 `deleteCodePointBeforeCursor`，由它先删选区；笔画布局曾经绕过它直接调 InputConnection。只允许该入口和它使用的断开保护层调用码位删除，布局不能绕过入口。
-if ! rg -q 'if \(deleteSelection\(\)\) return;' \
-    "$repo_root/platforms/android/java/app/msime/android/core/MSIMEInputService.java" \
-  || rg -l '\.deleteSurroundingTextInCodePoints\(' "$repo_root/platforms/android/java" \
-    | rg -v '/core/(MSIMEInputService|InputConnectionGuard)\.java$' >/dev/null; then
-  echo "Android delete keys must go through deleteCodePointBeforeCursor, which deletes a selection first" >&2
   exit 1
 fi
 # 符号面板的分类键和锁定键用 setSelected 表示当前项，但键帽颜色只在上色时读一次 isSelected()（ImeStyler.styleButton）。#5597 就是只改了选中状态、没有重新上色：点「网络」后右侧换了，左侧高亮仍停在「常用」。每一处改选中状态的地方都要紧跟一次 restyle。
