@@ -344,7 +344,7 @@ CREATE TABLE IF NOT EXISTS learning_sync_clock(
 | `candidate_selection_state` | 调频的选中计数。`context_key` 以 `cantonese:` 开头的是粤语的计数（后接粤拼键），词库快照不收 |
 | `fixed_candidate_positions` | 固定位置显示投影（1 到 5），每个上下文的同一槽位只有一行 |
 | `fixed_candidate_position_state` | 完整固定候选，含槽位冲突的隐藏身份与真实时间；首次迁移旧投影行的时间为 1 |
-| `pick_transitions` | 连续选中的两个词，够多次就成词 |
+| `pick_transitions` | 连续选中的两个词，够多次就成词。`previous_key` 与 `previous_value` 都是 `wubi-run` 的行是五笔连续上屏的累积段计数，`key` 与 `value` 都是整段文字（2 到 12 个汉字），够三次由 `wubi_learning` 落库后删掉 |
 | `pinyin_typo_counts`、`pinyin_autocorrect_suppressions` | 全拼纠错的学习与按输入关闭纠错 |
 | `shuangpin_typo_counts`、`shuangpin_autocorrect_suppressions` | 双拼的同上，按 `profile` 区分 |
 | `pinned_candidates` | 置顶显示投影，排除仍有拼音删除记录的词 |
@@ -552,7 +552,7 @@ Rime 上游的 octagram 语法模型格式（[lotem/librime-octagram](https://gi
 
 ## 桌面离线翻译模型（宿主资源包）
 
-`resource-packs/local-translation/plamo-3-translate-0.8b-Q4_K_M.gguf` 由共享 `client-providers` 资源包安装器下载或从用户选择的文件导入，输入引擎不读写它。模型采用上游 GGUF 格式，分词器、模型元数据与量化张量在同一文件内；由 `local-translation` 的固定 llama.cpp 版本只读加载。来源、上游完整提交、文件名、长度和 SHA-256 均来自编译期的 `resources/local-translation-model.lock.json`，安装和每次冷加载都校验，不接受任意 GGUF 替换。
+`resource-packs/local-translation/plamo-3-translate-0.8b-Q4_K_M.gguf` 由共享 `client-providers` 资源包安装器下载或从用户选择的文件导入，输入引擎不读写它。模型采用上游 GGUF 格式，分词器、模型元数据与量化张量在同一文件内；由 `local-translation` 的固定 llama.cpp 版本只读加载。来源、上游完整提交、文件名、长度和 SHA-256 均来自编译期的 `resources/local-translation-model.lock.json`，安装和每次冷加载都校验，不接受任意 GGUF 替换。下载用锁文件顶层的那一版；`accepted_revisions` 列出同一文件在上游其他完整提交里的字节（上游改聊天模板时会重传 GGUF，权重不变），从文件导入和已安装的判断也接受它们，同样按长度和 SHA-256 校验。
 
 偏好为 `local_translation: { enabled, target_language }`，缺字段保持关闭，启用时的语言代码必须属于当前共享目录；旧草稿模型的八种独有语言仍可读取与关闭，但不能重新启用。文件缺失、摘要不符或运行库不可用时翻译失败，不联网回退。宿主的候选代次和取消标记与模型文件格式无关；这项资源不改变引擎词库的 `FORMAT_VERSION`。许可与分发位置见 [第三方组件清单](third-party.md#桌面本地翻译)。
 

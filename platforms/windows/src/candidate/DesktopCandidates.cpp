@@ -167,7 +167,11 @@ struct DesktopCandidates::State {
           candidates.set_typing_effect_active(active);
           if (!active && overlay) overlay->settle();
           if (first || !(settings->fonts == applied->fonts)) candidates.set_fonts(settings->fonts);
-          if (first || settings->style != applied->style) candidates.set_style(settings->style);
+          if (first || settings->style != applied->style) {
+            candidates.set_style(settings->style);
+            // 键位图跟着候选窗的整体缩放一起变（#11616）；配色和皮肤走 apply_appearance，缩放单独跟 style，某一边换了都要跟上。
+            if (keymap) keymap->set_scale(settings->style.scale());
+          }
           candidates.set_layout(settings->layout);
           candidates.set_follow_cursor(settings->follow_cursor);
           candidates.set_game_anchor_top(settings->game_anchor_top);
@@ -253,6 +257,8 @@ struct DesktopCandidates::State {
       std::shared_ptr<ClientDesktop> resolved;
       std::optional<PipeTicket> transport;
       uint64_t retry_at = 0, diagnosed_at = 0;
+      // 最近一次解析失败的阶段：路由不到任何桌面时随诊断一起写出，区分是票据认证还是桌面解析失败。
+      std::string unresolved_reason;
       // 上一轮等待是被 wake() 叫醒的：这一轮读到的快照立即交给各桌面线程，并叫醒它们绘制。
       bool woken = false;
       while (!failed.load(std::memory_order_acquire) &&
@@ -268,8 +274,18 @@ struct DesktopCandidates::State {
           if (resolved && !resolved->current()) resolved.reset();
           if (!resolved && GetTickCount64() >= retry_at) {
             retry_at = GetTickCount64() + 500;
-            if (auto desktop = ClientDesktop::resolve(view->lease.transport))
+            std::string reason;
+            auto desktop = ClientDesktop::resolve_or_server(view->lease.transport, &reason);
+            unresolved_reason = desktop ? std::string{} : reason;
+            if (desktop) {
+              // 低完整性宿主上拿不到客户端桌面归属时用的是 Server 自己所在的桌面：候选窗可能画在
+              // 别的桌面上，但同一桌面的输入至少看得到它，而不是完全没有候选窗（#11793）。
+              if (desktop->fallback() && GetTickCount64() >= diagnosed_at) {
+                diagnosed_at = GetTickCount64() + 5000;
+                diagnose("Candidate " + reason);
+              }
               resolved = std::make_shared<ClientDesktop>(std::move(*desktop));
+            }
           }
           if (resolved) {
             for (const auto &surface : surfaces)
@@ -285,7 +301,8 @@ struct DesktopCandidates::State {
           }
           if (!target && GetTickCount64() >= diagnosed_at) {
             diagnosed_at = GetTickCount64() + 5000;
-            diagnose("Candidate desktop routing unavailable");
+            diagnose(unresolved_reason.empty() ? std::string("Candidate desktop routing unavailable")
+                                               : "Candidate desktop routing unavailable: " + unresolved_reason);
           }
         }
         for (const auto &surface : surfaces) {

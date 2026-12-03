@@ -424,7 +424,7 @@ final class KeyboardSkinTests: XCTestCase {
     assertClose(try drawnFill(delete), winter, "冬雪下的 ⌫")
   }
 
-  /// 键盘再出现时皮肤和明暗都没变，`viewWillAppear` 和 `viewIsAppearing` 都不再重走整棵按键树、重设每个按键的配置；皮肤换了照样重新换装。按键不在窗口里时阴影色按默认外观解析，要由 `viewIsAppearing` 补走一遍。字母键先被涂成皮肤里没有的颜色，看换装有没有把它改回去。
+  /// 键盘再出现时皮肤和明暗都没变，`viewWillAppear` 和 `viewIsAppearing` 都不再重走整棵按键树、重设每个按键的配置；皮肤换了照样重新换装。按键在窗口外建好时阴影色按默认外观解析，进了窗口的 `viewIsAppearing` 只按窗口的 trait 重新解析阴影，也不重设按键的配置（配置里是动态色，自己跟着 trait 走）。字母键先被涂成皮肤里没有的颜色，看换装有没有把它改回去。
   @MainActor
   func testReappearingWithAnUnchangedSkinLeavesTheKeysAlone() throws {
     preserveSharedTheme()
@@ -466,12 +466,23 @@ final class KeyboardSkinTests: XCTestCase {
     detached.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
     detached.viewWillAppear(false)
     let detachedKey = try markLetterKey(detached)
-    // 真实的顺序：`viewWillAppear` 时视图还不在窗口里，trait 也没定，皮肤没变时不在这里换装（`viewDidLoad` 在窗口外走过一遍，留着标记）；进了窗口的 `viewIsAppearing` 才补走一遍。
+    // 真实的顺序：`viewWillAppear` 时视图还不在窗口里，trait 也没定，皮肤没变时不在这里换装（`viewDidLoad` 在窗口外走过一遍，留着标记）；进了窗口的 `viewIsAppearing` 才按窗口的 trait 补一遍阴影。
     detached.viewWillAppear(false)
     XCTAssertEqual(detachedKey.configuration?.background.backgroundColor, marker, "窗口外的 viewWillAppear 不换装")
+    // 浅色窗口：明暗不变，皮肤也就不变（深色下皮肤本身会按深色重载，那时整套换装是对的）。
+    let lightWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight))
+    lightWindow.overrideUserInterfaceStyle = .light
+    lightWindow.isHidden = false
+    defer { lightWindow.isHidden = true }
+    lightWindow.addSubview(detached.view)
+    detachedKey.layer.shadowColor = UIColor.red.cgColor
     detached.viewIsAppearing(false)
-    XCTAssertEqual(detachedKey.configuration?.background.backgroundColor?.resolvedColor(with: light),
-                   KeyboardTheme.current.keyBackground.resolvedColor(with: light), "不在窗口里换的装到 viewIsAppearing 要再换")
+    XCTAssertEqual(detachedKey.configuration?.background.backgroundColor, marker, "进窗口时皮肤没变，不重设按键的配置")
+    if detachedKey.layer.shadowOpacity > 0 {
+      XCTAssertEqual(detachedKey.layer.shadowColor,
+                     KeyboardTheme.current.shadowColor.resolvedColor(with: detachedKey.traitCollection).cgColor,
+                     "在窗口外解析的阴影色到 viewIsAppearing 按窗口的 trait 重新解析")
+    }
   }
 
   /// `kbHair`（ios-kb-31）：浅色键盘上是黑色 .12；深色键盘、任一模式下的深色表面内置主题，以及背景为深色的设计上是白色 .14。
@@ -1064,5 +1075,92 @@ final class KeyboardSkinTests: XCTestCase {
       XCTAssertGreaterThanOrEqual(CustomKeyboardSkin.contrast(foreground, background), 4.5,
                                   "\(style) 下选中态文字对比度不足")
     }
+  }
+
+  /// RGBA bytes of one pixel of the view rendered at 1×, through `layer.render`, the same path the skin miniature uses.
+  private func skinPixels(_ view: UIView) -> (Int, Int) -> [Int] {
+    view.layoutIfNeeded()
+    let width = Int(view.bounds.width), height = Int(view.bounds.height)
+    var bytes = [UInt8](repeating: 0, count: width * height * 4)
+    bytes.withUnsafeMutableBytes { buffer in
+      let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+      context.translateBy(x: 0, y: CGFloat(height)); context.scaleBy(x: 1, y: -1)
+      view.layer.render(in: context)
+    }
+    return { x, y in (0..<4).map { Int(bytes[(y * width + x) * 4 + $0]) } }
+  }
+
+  private func overridesDraw(_ type: UIView.Type) -> Bool {
+    class_getMethodImplementation(type, #selector(UIView.draw(_:))) != class_getMethodImplementation(UIView.self, #selector(UIView.draw(_:)))
+  }
+
+  /// #11830: a `draw(_:)` override gives every key a CPU bitmap, and a full custom-skin keyboard of them got the extension killed on iPad. The key face is composed from layers instead, and must still paint the fill, the border, the raised base and the clipped finish.
+  @MainActor
+  func testSkinKeySurfaceIsLayerBackedAndPaintsItsParts() throws {
+    XCTAssertFalse(overridesDraw(SkinKeySurfaceView.self), "按键表面不能有自己的位图")
+    let surface = SkinKeySurfaceView(frame: CGRect(x: 0, y: 0, width: 60, height: 60))
+    var design = CustomKeyboardSkin()
+    design.cornerRadius = 8
+    design.borderWidth = 2
+    design.customBorderColor = 0x0000FF
+    surface.design = design
+    surface.fillColor = .red
+    var pixel = skinPixels(surface)
+    XCTAssertNil(surface.layer.contents)
+    XCTAssertEqual(pixel(30, 30), [255, 0, 0, 255], "键面填充")
+    XCTAssertEqual(pixel(1, 30), [0, 0, 255, 255], "边框沿键面外沿描")
+    XCTAssertEqual(pixel(0, 0)[3], 0, "圆角外不画")
+
+    design.borderWidth = 0
+    design.keyMaterial = .raised
+    surface.design = design
+    pixel = skinPixels(surface)
+    // Face 1...56, base 3 points lower: the strip below the face is the fill darkened by black .28.
+    let base = pixel(30, 58)
+    XCTAssertEqual(base[0], 184, accuracy: 3, "凸起的底座：底色压暗 .28")
+    XCTAssertEqual(Array(base[1...]), [0, 0, 255])
+    let face = pixel(30, 30)
+    XCTAssertGreaterThan(face[0], 240); XCTAssertLessThan(face[1], 20)
+    let top = pixel(30, 3)
+    XCTAssertGreaterThan(top[1], 20, "凸起的高光在键面上半部")
+
+    design.keyMaterial = .glass
+    surface.design = design
+    pixel = skinPixels(surface)
+    XCTAssertEqual(pixel(1, 1)[3], 0, "玻璃的高光裁在键形里")
+    XCTAssertGreaterThan(pixel(10, 4)[1], 40, "玻璃的高光")
+
+    // Layer colours are resolved CGColors: a dynamic fill follows the appearance of the window it is in.
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 60, height: 60))
+    window.overrideUserInterfaceStyle = .light
+    window.isHidden = false
+    defer { window.isHidden = true }
+    window.addSubview(surface)
+    surface.design = CustomKeyboardSkin()
+    surface.fillColor = UIColor { $0.userInterfaceStyle == .dark ? .green : .red }
+    XCTAssertEqual(skinPixels(surface)(30, 30), [255, 0, 0, 255])
+    window.overrideUserInterfaceStyle = .dark
+    window.layoutIfNeeded()
+    XCTAssertEqual(skinPixels(surface)(30, 30), [0, 255, 0, 255], "换成深色后重新解析底色")
+  }
+
+  /// #11830: a solid skin background is only `backgroundColor`; the drawn artwork view exists only while there is a gradient, photo or pattern.
+  @MainActor
+  func testSolidSkinBackdropHasNoDrawnBitmap() throws {
+    XCTAssertFalse(overridesDraw(KeyboardSkinBackgroundView.self), "底板本身不画位图")
+    let backdrop = KeyboardSkinBackgroundView(frame: CGRect(x: 0, y: 0, width: 40, height: 40))
+    var design = CustomKeyboardSkin()
+    design.background = 0x336699
+    backdrop.skin = .designed(design)
+    XCTAssertTrue(backdrop.subviews.isEmpty, "纯色不需要画")
+    XCTAssertEqual(skinPixels(backdrop)(20, 20), [0x33, 0x66, 0x99, 255])
+    design.gradientEnd = 0x000000
+    backdrop.skin = .designed(design)
+    XCTAssertEqual(backdrop.subviews.count, 1)
+    XCTAssertLessThan(skinPixels(backdrop)(20, 38)[2], 20, "渐变画到底部接近终点色")
+    design.gradientEnd = nil
+    backdrop.skin = .designed(design)
+    XCTAssertTrue(backdrop.subviews.isEmpty, "换回纯色时去掉画出来的那层")
   }
 }

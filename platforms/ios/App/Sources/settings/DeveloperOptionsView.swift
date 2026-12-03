@@ -16,7 +16,7 @@ struct DeveloperOptionsView: View {
   @State private var logEnabled = false
   @State private var logSaveFailed = false
   @State private var exporting = false
-  @State private var exported: DiagnosticBundleFile?
+  @State private var exported: DiagnosticShareFile?
   @State private var confirmsReset = false
   @State private var resetting = false
   @State private var pending: Task<Void, Never>?
@@ -62,7 +62,7 @@ struct DeveloperOptionsView: View {
       Text("所有设置恢复为出厂设置，词库、统计和服务凭据不受影响")
     }
     .sheet(item: $exported) { file in
-      DiagnosticBundleShareView(url: file.url) { completed in
+      DiagnosticShareSheet(url: file.url) { completed in
         exported = nil
         if completed { ToastCenter.shared.show("诊断包已导出") }
       }
@@ -106,7 +106,7 @@ struct DeveloperOptionsView: View {
         ToastCenter.shared.show("诊断包生成失败，请重试")
         return
       }
-      exported = DiagnosticBundleFile(url: url)
+      exported = DiagnosticShareFile(url: url)
     }
   }
 
@@ -132,14 +132,16 @@ struct DeveloperOptionsView: View {
   }
 }
 
-/// 已写好、等待分享的诊断包；分享面板关闭时删除它所在的目录。
-private struct DiagnosticBundleFile: Identifiable {
+/// 已写进私有临时目录、等待分享的诊断文件（诊断包，或诊断日志的快照）；分享面板关闭时删除它所在的目录。
+struct DiagnosticShareFile: Identifiable {
   let url: URL
   var id: String { url.path }
 }
 
-/// 分享诊断包用的系统分享面板。`onFinish` 报告用户是否分享或保存了它。
-private struct DiagnosticBundleShareView: UIViewControllerRepresentable {
+/// 分享诊断文件用的系统分享面板，由调用方包在 `.sheet` 里弹出。`onFinish` 报告用户是否分享或保存了它。
+///
+/// 面板是 sheet 的内容，不是另行 present 的控制器，iPad 上不走 popover，也就不依赖页面里哪一行当锚点。「诊断日志」页原来用 `Form` 行里的 `ShareLink`，在 iPadOS 17.0 的 iPad 上点了没有反应、页面卡住（#11852），现在两处都用它。
+struct DiagnosticShareSheet: UIViewControllerRepresentable {
   let url: URL
   let onFinish: (Bool) -> Void
 
@@ -216,7 +218,7 @@ private enum DeveloperDiagnostics {
     return true
   }
 
-  /// 「重置所有设置」还要覆盖只存在本设备 App Group、不在 `restoreDefaults` 替换的文档里的设置，与 Android 连同共享设置一起重置本机设置一样：按键反馈、隐私模式、单手模式、工具栏的常用语 / 输入方式按钮和显示方式、键盘几何尺寸的镜像、iPad 和手势开关（滑行输入、横滑光标、滑动输入符号、显示字母键角标、长按空格语音；「九键滑动输入数字」的文档字段由 `restoreDefaults` 恢复，这里删它的镜像）、中英模式记忆、键盘每次按键都读的候选与组字开关、候选栏使用主题配色、手写和 App 主题。删掉一个键，读取方就回到它的默认值。在恢复成功之后运行；放在主 actor 上，因为其中一些类型隔离在主 actor。
+  /// 「重置所有设置」还要覆盖只存在本设备 App Group、不在 `restoreDefaults` 替换的文档里的设置，与 Android 连同共享设置一起重置本机设置一样：按键反馈、隐私模式、单手模式、工具栏的常用语 / 输入方式按钮和显示方式、键盘几何尺寸的镜像、iPad 和手势开关（滑行输入、横滑光标、滑动输入符号、显示字母键角标、显示下滑动作提示、长按空格语音；「九键滑动输入数字」的文档字段由 `restoreDefaults` 恢复，这里删它的镜像）、中英模式记忆、键盘每次按键都读的候选与组字开关、候选栏使用主题配色、手写和 App 主题。删掉一个键，读取方就回到它的默认值。在恢复成功之后运行；放在主 actor 上，因为其中一些类型隔离在主 actor。
   @MainActor static func resetLocalPreferences() {
     KeyboardLayoutPreference.resetToDefaults()
     let local: [(UserDefaults, [String])] = [
@@ -226,6 +228,9 @@ private enum DeveloperDiagnostics {
                                            KeyboardLayoutPreference.oneHandedKey,
                                            KeyboardLayoutPreference.spaceVoiceKey, KeyboardLayoutPreference.swipeSymbolsKey,
                                            KeyboardLayoutPreference.swipeSymbolsDirectionKey, KeyboardLayoutPreference.letterCornerHintsKey,
+                                           KeyboardLayoutPreference.letterSwipeHintKey,
+                                           LetterSwipePreference.key, BottomKeySwipePreference.key,
+                                           LetterHoldPreference.key, LetterHoldPreference.enabledKey,
                                            NineKeySwipeDigits.mirrorKey] + KeyboardLayoutPreference.placementKeys),
       (KeyboardFeedbackPreference.defaults, [KeyboardFeedbackPreference.soundKey, KeyboardFeedbackPreference.hapticsKey,
                                              KeyboardFeedbackPreference.strengthKey]),

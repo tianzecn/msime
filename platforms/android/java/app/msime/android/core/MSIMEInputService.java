@@ -138,6 +138,9 @@ public final class MSIMEInputService extends InputMethodService {
     ImeTouchPoints imeTouchPoints;
     ImeBottomRow imeBottomRow;
     ImeBottomBar imeBottomBar;
+    ImePanelLayout imePanelLayout;
+    /** 输入法窗口里画在面板之上的层，见 {@link ImeOverlayHost}。 */
+    ImeOverlayHost imeOverlayHost;
     ImeLayoutRows imeLayoutRows;
     ImeStyler imeStyler;
     ImeFrame imeFrame;
@@ -185,6 +188,10 @@ public final class MSIMEInputService extends InputMethodService {
     boolean candidateRenderDeferred;
     /** 候选触摸保护延续到框架排队的点击之后；每次按下用独立标记，旧松开不能清掉下一次按下。 */
     private final java.util.Map<View, Object> candidateTouches = new java.util.WeakHashMap<>();
+    /** 复用或就地换内容的候选按钮各自画的是哪一个候选；点按、长按都按它选词（#11816）。 */
+    private final java.util.Map<View, JSONObject> drawnCandidates = new java.util.WeakHashMap<>();
+    /** 数字行选词对应的、画出来的那些候选，按可见顺序；换代换了视图但还没重画时不选到新词（#11816）。 */
+    private final java.util.List<JSONObject> drawnVisibleCandidates = new java.util.ArrayList<>();
     private final java.util.List<Button> englishSuggestionButtons = new java.util.ArrayList<>(32);
     LinearLayout expandedCandidates;
     ScrollView expandedCandidateScroll;
@@ -263,6 +270,8 @@ public final class MSIMEInputService extends InputMethodService {
     private boolean candidatePronunciationPackInstalled;
     private boolean candidateTargetPronunciationPackInstalled;
     private java.util.Map<String, String> candidatePronunciations = java.util.Map.of();
+    /** 当前这一页候选要为提示多留几行，按页记下（见 {@link CandidateHintRows}）。 */
+    private final CandidateHintRows candidateHintRows = new CandidateHintRows();
     private JSONObject candidatePronunciationSourceView;
     private JSONObject candidatePronunciationSourcePanel;
     private java.util.List<String> candidatePronunciationSourceSuggestions = java.util.List.of();
@@ -350,10 +359,10 @@ public final class MSIMEInputService extends InputMethodService {
     /** 工具栏语音按钮，来自共享偏好 `touch_voice_shortcut`，缺省为关；在「键盘 → 工具栏」打开「语音」或键盘内打开「顶部语音入口」时为真（#10142）；「语音输入 → 启动方式」选「无」会关掉它，选「工具栏/长按空格」不改它（#10309）。 */
     boolean touchVoiceShortcutEnabled;
     /** 26 键双拼的字母键画不画声母/韵母提示，来自共享偏好 `touch_shuangpin_key_hints`，缺省为关。 */
-    private boolean shuangpinKeyHintsEnabled = false;
+    boolean shuangpinKeyHintsEnabled = false;
 
     /** 全拼 26 键组字时 ⇧ 保留（臂辅助码）而不换成「分词」，来自共享偏好 `touch_quanpin_shift`，缺省为开。 */
-    private boolean quanpinShiftEnabled = true;
+    boolean quanpinShiftEnabled = true;
     /** 上屏后联想时候选栏右端的按键样式，来自共享偏好 `next_word_prediction_buttons`，缺省为现有的只有展开键。 */
     private PredictionButtonsPolicy.Style predictionButtons = PredictionButtonsPolicy.Style.EXPAND_ONLY;
     /** 26 键、14/18 键与九键各自的底行样式，来自共享偏好 `touch_*_key_style`，缺省都是标准底行。 */
@@ -564,6 +573,8 @@ public final class MSIMEInputService extends InputMethodService {
     boolean splitKeyboardEnabled;
     int splitKeyboardThresholdDp;
     int splitKeyboardGapPercent;
+    /** 空隙比例是不是用户在设置页显式设过（{@code platform.android.split_keyboard_gap} 在本地设置里存在）；没设过时宽窗口上的 720 dp 键区上限照旧生效（{@link SplitKeyboardPolicy#gapFraction(int, int, boolean)}）。 */
+    boolean splitKeyboardGapExplicit;
     boolean splitKeyboardPortrait;
     /** 本地设置「手机横屏分离式键盘」（#10440）；实际画不画还要看方向、窗口和分离后的键宽，见 {@link #splitKeyboardDrawn}。 */
     boolean splitKeyboardPhoneLandscape;
@@ -582,7 +593,7 @@ public final class MSIMEInputService extends InputMethodService {
         new java.util.ArrayList<>(27);
     final java.util.List<String> shuangpinKeyInputs = new java.util.ArrayList<>(27);
     private String shuangpinHintsRequest = "";
-    private java.util.Map<String, String> shuangpinHints = java.util.Map.of();
+    java.util.Map<String, String> shuangpinHints = java.util.Map.of();
     /** 本包所属的版本：键盘只列出本版本提供的方案入口，偏好里的方案本版本没有时回退到本版本的默认方案。 */
     final AppEdition edition = AppEdition.current();
     /** 空闲时候选栏左侧显示的产品名，取自本版本的应用名（full 是「水杉输入法」，五笔版是「水杉五笔」）。 */
@@ -653,7 +664,7 @@ public final class MSIMEInputService extends InputMethodService {
     Button japaneseSpaceKey;
     Button japaneseReturnKey;
     Button japaneseSymbolsKey;
-    /** 日语 9 键左列的中英键，键面写这一下要切到的语言（{@link #japaneseLanguageKeyLabel}）。 */
+    /** 日语 9 键左列的中英键，键面写这一下要切到的语言（{@link KeyFaceSpecs#LANGUAGE}）。 */
     Button japaneseLanguageKey;
     Button japaneseVariantsButton;
     private Integer japaneseConversionIndex;
@@ -904,58 +915,6 @@ public final class MSIMEInputService extends InputMethodService {
     boolean touchGeometrySaving;
     private boolean skinSaving;
     boolean traditionalOutputSaving;
-    static final class KeyboardHeightRole {
-        final int baseHeight;
-        final int rowCount;
-        final int rowIndex;
-        final boolean includesRowSpacing;
-        /** 要加上的行距份数：一行键加一份；一个占三行的九键块加三份。 */
-        final int rowSpacings;
-        /** 底行（功能行、123 / #+= 层自带的底行）：和一行键同高、带一份行距，分到四行均分后底行的那一份调整（{@link KeyboardGeometry#bottomRowAdjustment}）。 */
-        final boolean bottomRow;
-        /** 整块里还包着底行（日语九键、注音九键没有单独的底行，四行都在块里）：`baseHeight` 已经是四行，块拿整份调整。其余的键行和键块分摊底行以外的那部分（{@link KeyboardGeometry#keyRowsAdjustment}）。 */
-        final boolean withBottomRow;
-        /** 九宫格主体；上方补充数字行仍按原字母行分摊，避免切层改变总高。 */
-        final boolean nineKeyGrid;
-
-        KeyboardHeightRole(int baseHeight, int rowCount, int rowIndex,
-                           boolean includesRowSpacing) {
-            this(baseHeight, rowCount, rowIndex, includesRowSpacing ? 1 : 0);
-        }
-
-        KeyboardHeightRole(int baseHeight, int rowCount, int rowIndex, int rowSpacings) {
-            this(baseHeight, rowCount, rowIndex, rowSpacings, false, false, false);
-        }
-
-        private KeyboardHeightRole(int baseHeight, int rowCount, int rowIndex, int rowSpacings,
-                                   boolean bottomRow, boolean withBottomRow, boolean nineKeyGrid) {
-            this.baseHeight = baseHeight;
-            this.rowCount = rowCount;
-            this.rowIndex = rowIndex;
-            this.includesRowSpacing = rowSpacings > 0;
-            this.rowSpacings = rowSpacings;
-            this.bottomRow = bottomRow;
-            this.withBottomRow = withBottomRow;
-            this.nineKeyGrid = nineKeyGrid;
-        }
-
-        /** 底行这一行。 */
-        static KeyboardHeightRole bottomRow() {
-            return new KeyboardHeightRole(KeyboardGeometry.KEY_ROW_HEIGHT_DP, 1, 0, 1, true, false, false);
-        }
-
-        /** 九宫格三行外框，单独标记以免上方的补充符号行跟着加高。 */
-        static KeyboardHeightRole nineKeyGrid() {
-            return new KeyboardHeightRole(KeyboardGeometry.KEY_ROW_HEIGHT_DP * 3,
-                1, 0, 3, false, false, true);
-        }
-
-        /** 三行键加底行的整块：四行键高、四份行距，拿整份高度调整，总高和三行键加一条底行的布局相同。 */
-        static KeyboardHeightRole threeRowsWithBottomRow() {
-            return new KeyboardHeightRole(KeyboardGeometry.KEY_ROW_HEIGHT_DP * KeyboardHeightPolicy.KEYBOARD_ROW_COUNT,
-                1, 0, KeyboardHeightPolicy.KEYBOARD_ROW_COUNT, false, true, false);
-        }
-    }
     private ScrollView voiceResultScroll;
     LinearLayout voiceResultPanel;
     private VoiceResultStore voiceResultStore;
@@ -2196,11 +2155,13 @@ public final class MSIMEInputService extends InputMethodService {
         imeOcr = new ImeOcr(this);
         imePanels = new ImePanels(this);
         imeLetterRows = new ImeLetterRows(this);
+        imeOverlayHost = new ImeOverlayHost(this);
         imeKeyFaces = new ImeKeyFaces(this);
         imeGlideTyping = new ImeGlideTyping(this);
         imeTouchPoints = new ImeTouchPoints(this);
         imeBottomRow = new ImeBottomRow(this);
         imeBottomBar = new ImeBottomBar(this);
+        imePanelLayout = new ImePanelLayout(this);
         imeLayoutRows = new ImeLayoutRows(this);
         imeStyler = new ImeStyler(this);
         imeFrame = new ImeFrame(this);
@@ -3391,6 +3352,7 @@ public final class MSIMEInputService extends InputMethodService {
         splitKeyboardEnabled = localSettings.bool(AndroidLocalSettings.SPLIT_KEYBOARD);
         splitKeyboardThresholdDp = localSettings.integer(AndroidLocalSettings.SPLIT_KEYBOARD_THRESHOLD);
         splitKeyboardGapPercent = localSettings.integer(AndroidLocalSettings.SPLIT_KEYBOARD_GAP);
+        splitKeyboardGapExplicit = localSettings.has(AndroidLocalSettings.SPLIT_KEYBOARD_GAP);
         splitKeyboardPhoneLandscape = localSettings.bool(AndroidLocalSettings.SPLIT_KEYBOARD_PHONE_LANDSCAPE);
         incognitoEnabled = localSettings.bool(AndroidLocalSettings.INCOGNITO);
         if (incognitoEnabled) clearQuickDeleteUndo();
@@ -5059,7 +5021,8 @@ public final class MSIMEInputService extends InputMethodService {
             markCandidatesLate(next);
             ImeCandidatePanelRefresh.accept(this, next);
             if (!renderingSuppressed) render();
-        }, () -> android.util.Log.w("MSIMEHost", "Pause rerank failed"), this::candidatePressed);
+        }, () -> android.util.Log.w("MSIMEHost", "Pause rerank failed"), this::candidatePressed,
+        () -> candidatePanelOpen);
 
     private PauseRerankController.Reply<JSONObject> pauseRerankReply(String response) throws JSONException {
         JSONObject result = value(response);
@@ -5093,73 +5056,120 @@ public final class MSIMEInputService extends InputMethodService {
             CandidateGlossPolicy.strictOr(next.opt("generation"), -1));
     }
 
+    /** 手指按着候选时在线结果等松手；展开面板开着时云/AI 候选还要等面板收起或点「刷新」（{@link #releaseHeldCandidates}）。 */
     private final CandidateHoldGate candidateHold = new CandidateHoldGate(
-        (task, delay) -> main.postDelayed(task, delay), this::candidatePressed);
+        (task, delay) -> main.postDelayed(task, delay), this::candidatePressed, () -> candidatePanelOpen);
+    final ImeCandidatePanelCue imeCandidatePanelCue = new ImeCandidatePanelCue(this);
+
+    /** 展开面板开着时在等的云/AI 候选的来源，按到达的先后；面板的提示据此显示。 */
+    java.util.List<Object> heldPanelSources() { return candidateHold.waitingTags(); }
+
+    /** 面板提示上的「刷新」：在等的云/AI 候选现在就用，面板换成新一代、回到顶部。之后再到的照常等。停顿重排不跟着放行，面板收起时再做。 */
+    void releaseHeldCandidates() {
+        candidateHold.release();
+        imeCandidatePanelCue.sync();
+    }
 
     private void cancelPauseRerank() { pauseRerank.cancel(); }
 
-    /** 在线 worker 执行网络请求；失败时释放仍属于本请求的签名。 */
+    /**
+     * 在线 worker 执行网络请求；失败时释放仍属于本请求的签名。
+     *
+     * <p>云候选回来后交给主线程，worker 不等它用完：手指按着候选或展开面板开着时，结果要等很久才用（{@link #candidateHold}），这段时间 worker 照常处理下一段组字。用过云候选之后，AI 那一步按用过之后的查询再排回 worker（{@link #continueOnlineRequest}）。
+     */
     private void fetchOnlineCandidates(long targetSession, String document, long epoch,
             String requestSignature) {
-        boolean cloudComplete = false;
-        boolean aiComplete = false;
-        String aiResolveDocument = null;
+        OnlineCandidateRequest request = new OnlineCandidateRequest(targetSession, document, epoch, requestSignature);
         try {
             JSONObject query = new JSONObject(document);
-            cloudComplete = !requestsCloud(query);
-            String aiDocument = document;
+            request.cloudComplete = !requestsCloud(query);
             if (requestsCloud(query)) {
                 JSONObject descriptor = query.optJSONObject("cloud_request");
                 if (descriptor != null) {
                     String body = OnlineCandidateTransport.cloud(descriptor);
                     if (OnlineCandidatePolicy.acceptsCloudBody(body)) {
-                        String refreshed = applyOnlineResult(targetSession, epoch,
-                            () -> NativeClient.applyCloudResponse(targetSession, document, body));
-                        cloudComplete = refreshed != null;
-                        if (refreshed != null) aiDocument = refreshed;
+                        applyOnlineResult(request, CandidateSourceMark.CLOUD_SOURCE,
+                            () -> NativeClient.applyCloudResponse(targetSession, document, body), refreshed -> {
+                                request.cloudComplete = refreshed != null;
+                                if (refreshed != null) request.aiDocument = refreshed;
+                                continueOnlineRequest(request);
+                            });
+                        return;
                     }
                 }
             }
-            if (epoch != onlineEpoch) return;
-            JSONObject aiQuery = new JSONObject(aiDocument);
+        } catch (JSONException | RuntimeException | LinkageError ignored) {
+            // 在线候选是可选能力，解析或服务异常交给收尾触发下一次重试。
+            finishOnlineRequest(request);
+            return;
+        }
+        fetchAiCandidates(request);
+    }
+
+    /** 主线程上用过云候选之后：请求还是当前的就把 AI 那一步排回在线 worker。 */
+    private void continueOnlineRequest(OnlineCandidateRequest request) {
+        if (request.epoch != onlineEpoch || request.session != session) return;
+        try {
+            onlineCandidateWorker.execute(() -> fetchAiCandidates(request));
+        } catch (RuntimeException rejected) {
+            finishOnlineRequest(request);
+        }
+    }
+
+    private void fetchAiCandidates(OnlineCandidateRequest request) {
+        try {
+            if (request.epoch != onlineEpoch) return;
+            JSONObject aiQuery = new JSONObject(request.aiDocument);
             JSONObject aiAssistant = aiQuery.optJSONObject("ai_assistant");
             int limit = OnlineCandidatePolicy.aiCandidateLimit(
                 aiAssistant == null ? 0 : NumberPolicy.strictInt(aiAssistant, "candidate_limit", 0));
             if (!requestsAi(aiQuery) || limit == 0) {
-                aiComplete = true;
+                request.aiComplete = true;
+                finishOnlineRequest(request);
                 return;
             }
-            final String queryDocument = aiDocument;
-            aiResolveDocument = aiDocument;
+            final String queryDocument = request.aiDocument;
+            request.aiResolveDocument = queryDocument;
             // 这个组字问过 AI 而没有结果：不再发请求。
-            if (requestSignature.equals(aiResolvedSignature)) return;
-            JSONObject descriptor = aiRequestDescriptor(onSessionThread(targetSession, epoch,
-                () -> NativeClient.aiRequestForQuery(targetSession, queryDocument)));
-            if (descriptor == null) return;
-            java.util.List<String> candidates = AiCandidateResponse.parse(
-                OnlineCandidateTransport.ai(descriptor), queryDocument, limit);
-            if (candidates.isEmpty()) return;
+            if (request.signature.equals(aiResolvedSignature)) {
+                finishOnlineRequest(request);
+                return;
+            }
+            JSONObject descriptor = aiRequestDescriptor(onSessionThread(request.session, request.epoch,
+                () -> NativeClient.aiRequestForQuery(request.session, queryDocument)));
+            java.util.List<String> candidates = descriptor == null ? java.util.List.of()
+                : AiCandidateResponse.parse(OnlineCandidateTransport.ai(descriptor), queryDocument, limit);
+            if (candidates.isEmpty()) {
+                finishOnlineRequest(request);
+                return;
+            }
             JSONArray payload = new JSONArray();
             for (String candidate : candidates) payload.put(candidate);
-            final String finalDocument = aiDocument;
-            aiComplete = applyOnlineResult(targetSession, epoch,
+            applyOnlineResult(request, CandidateSourceMark.AI_SOURCE,
                 () -> NativeClient.applyOnlineCandidates(
-                    targetSession, finalDocument, payload.toString(), 1)) != null;
+                    request.session, queryDocument, payload.toString(), 1), refreshed -> {
+                    request.aiComplete = refreshed != null;
+                    finishOnlineRequest(request);
+                });
         } catch (JSONException | RuntimeException | LinkageError ignored) {
-            // 在线候选是可选能力，解析或服务异常交给 finally 触发下一次重试。
-        } finally {
-            // AI 发问了却没有采用任何回答（请求发不出去、失败、空回答、被拒）：告诉 Host API 这次没有回答。共享内核已经不放 AI 占位行，这个调用答 applied:false、不改候选列表；调用和接口留着不变（#6888）。
-            if (!aiComplete && aiResolveDocument != null && epoch == onlineEpoch) {
-                final String resolveDocument = aiResolveDocument;
-                applyOnlineResult(targetSession, epoch,
-                    () -> NativeClient.resolveOnlineCandidates(targetSession, resolveDocument, 1));
-                // AI 这一边到此为止：只有云候选失败时才释放签名重试，重试也不再问 AI（见 aiResolvedSignature）。
-                aiResolvedSignature = requestSignature;
-                aiComplete = true;
-            }
-            if (!cloudComplete || !aiComplete)
-                releaseOnlineSignatureIfCurrent(requestSignature, epoch, targetSession);
+            // 在线候选是可选能力，解析或服务异常交给收尾触发下一次重试。
+            finishOnlineRequest(request);
         }
+    }
+
+    /** 一次请求走完（在 worker 或主线程上）：AI 发问了却没有采用任何回答时告诉 Host API，没走完的释放签名重试。 */
+    private void finishOnlineRequest(OnlineCandidateRequest request) {
+        // AI 发问了却没有采用任何回答（请求发不出去、失败、空回答、被拒）：告诉 Host API 这次没有回答。共享内核已经不放 AI 占位行，这个调用答 applied:false、不改候选列表；调用和接口留着不变（#6888）。
+        if (!request.aiComplete && request.aiResolveDocument != null && request.epoch == onlineEpoch) {
+            final String resolveDocument = request.aiResolveDocument;
+            applyOnlineResult(request, null,
+                () -> NativeClient.resolveOnlineCandidates(request.session, resolveDocument, 1), refreshed -> { });
+            // AI 这一边到此为止：只有云候选失败时才释放签名重试，重试也不再问 AI（见 aiResolvedSignature）。
+            aiResolvedSignature = request.signature;
+            request.aiComplete = true;
+        }
+        if (!request.cloudComplete || !request.aiComplete)
+            releaseOnlineSignatureIfCurrent(request.signature, request.epoch, request.session);
     }
 
     private void releaseOnlineSignatureIfCurrent(String requestSignature, long requestEpoch,
@@ -5173,50 +5183,47 @@ public final class MSIMEInputService extends InputMethodService {
     }
 
     /**
-     * Hand one provider's result back to Engine on the session thread.
+     * Hand one provider's result back to Engine on the main thread, without waiting for it.
      *
-     * <p>Returns the query document as it stands after a result was applied, so the next provider
-     * can use it, or null when nothing was applied.
+     * <p>{@code then} runs on the main thread with the query document as it stands after a result
+     * was applied, so the next provider can use it, or null when nothing was applied. A request
+     * that is no longer current is dropped without calling {@code then}.
+     *
+     * <p>{@code source} is the candidate source the result adds (cloud or AI): it waits while the
+     * expanded panel is open, and the panel's cue shows it. Null waits only for a held candidate.
      */
-    private String applyOnlineResult(long targetSession, long epoch,
-            java.util.function.Supplier<String> call) {
-        final java.util.concurrent.atomic.AtomicReference<String> refreshed =
-            new java.util.concurrent.atomic.AtomicReference<>();
-        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
-        final java.util.concurrent.atomic.AtomicBoolean abandoned =
-            new java.util.concurrent.atomic.AtomicBoolean();
-        // 在线结果会推进候选代次：手指按着候选时等松手再用，按下时画出来的那个候选才选得中。
-        main.post(() -> candidateHold.runWhenFree(() -> {
+    private void applyOnlineResult(OnlineCandidateRequest request, Integer source,
+            java.util.function.Supplier<String> call, java.util.function.Consumer<String> then) {
+        long targetSession = request.session;
+        long epoch = request.epoch;
+        Runnable apply = () -> {
+            String refreshed = null;
             try {
-                if (epoch != onlineEpoch || targetSession != session) return;
                 JSONObject applied = value(call.get());
-                if (!CandidateGlossPolicy.isApplied(applied.opt("applied"))) return;
-                JSONObject next = applied.getJSONObject("view");
-                if (CandidateGlossPolicy.strictOr(next.opt("session"), Long.MIN_VALUE)
-                        != targetSession) return;
-                // 在线结果会推进 generation：组字和高亮候选没变时义项页跟过去，不让它被这次刷新关掉。
-                imeTranslationSenses.followOnlineRefresh(next);
-                markCandidatesLate(next);
-                ImeCandidatePanelRefresh.accept(this, next);
-                render();
-                JSONObject current = onlineQuery(targetSession);
-                if (current != null) refreshed.set(current.toString());
+                JSONObject next = CandidateGlossPolicy.isApplied(applied.opt("applied"))
+                    ? applied.getJSONObject("view") : null;
+                if (next != null && CandidateGlossPolicy.strictOr(next.opt("session"), Long.MIN_VALUE)
+                        == targetSession) {
+                    // 在线结果会推进 generation：组字和高亮候选没变时义项页跟过去，不让它被这次刷新关掉。
+                    imeTranslationSenses.followOnlineRefresh(next);
+                    markCandidatesLate(next);
+                    ImeCandidatePanelRefresh.accept(this, next);
+                    render();
+                    JSONObject current = onlineQuery(targetSession);
+                    if (current != null) refreshed = current.toString();
+                }
             } catch (JSONException | RuntimeException | LinkageError error) {
                 // Online candidates are optional; keep the current Engine view.
-            } finally {
-                done.countDown();
             }
-        }, abandoned::get));
-        try {
-            if (!done.await(2, TimeUnit.SECONDS)) {
-                abandoned.set(true);
-                return null;
-            }
-        } catch (InterruptedException error) {
-            Thread.currentThread().interrupt();
-            return null;
-        }
-        return refreshed.get();
+            then.accept(refreshed);
+        };
+        java.util.function.BooleanSupplier stale = () -> epoch != onlineEpoch || targetSession != session;
+        // 在线结果会推进候选代次：手指按着候选时等松手再用，按下时画出来的那个候选才选得中；展开面板开着时云/AI 候选等面板收起或点「刷新」。
+        main.post(() -> {
+            if (source == null) candidateHold.runWhenFree(apply, stale);
+            else candidateHold.runWhenPanelFree(source, apply, stale);
+            imeCandidatePanelCue.sync();
+        });
     }
 
     /** Run a session-bound call on the session thread and return its raw result, or null. */
@@ -5252,72 +5259,16 @@ public final class MSIMEInputService extends InputMethodService {
         return candidatePronunciationVisible() ? Math.max(2, lines) : lines;
     }
 
+    /** 顶栏各行的高度由 {@link ImePanelLayout#applyTopBand} 按 {@link PanelGeometry#topBand} 写入。 */
     void updateCandidateViewportHeight() {
         if (candidateLine == null) return;
         // 只为启用的释义行预留空间，同时按实际字形保证候选不会裁切。
         int reserved = CandidateTranslationPolicy.reservedRows(
             CandidateTranslationPolicy.reservedGlossRows(candidateGlossLineCount(), koreanHanjaRows()),
-            CandidateHintRows.rows(this));
-        int line = imeCandidates.stripHeightDp(reserved);
-        ViewPolicy.setFixedHeight(candidateLine, pixels(line));
-        // 读音行至少是设计的 14 dp，读音字号放不下时按读音文字的实际高度加上和候选行之间的间距加高，见 ReadingRowPolicy。
-        int readingRow = readingRowHeight();
-        if (candidateHeader != null) ViewPolicy.setFixedHeight(candidateHeader, readingRow);
-        // 未单独设置工具栏尺寸时继续跟随读音行与候选行，「候选栏大小」调小时工具栏这一行跟着变矮，按钮在 applyShortcutSize 里随行高缩小。显式尺寸按固定基准计算，两种状态中较矮的一侧补齐顶部空白，不允许工具栏单独比候选栏矮。
-        boolean idleHeader = ViewPolicy.isVisible(candidateHeader);
-        int composingHeight = readingRow + pixels(line);
-        boolean customSize = localSettings != null && localSettings.has(AndroidLocalSettings.TOOLBAR_SIZE_PERCENT);
-        int sizePercent = customSize ? localSettings.integer(AndroidLocalSettings.TOOLBAR_SIZE_PERCENT) : 100;
-        int targetIdleHeight = customSize
-            ? pixels(ToolbarSizePolicy.heightDp(sizePercent))
-            : composingHeight;
-        int idleHeight = customSize
-            ? ToolbarSizePolicy.stableHeight(targetIdleHeight, composingHeight)
-            : targetIdleHeight;
-        int idleRowHeight = idleHeight - (idleHeader ? readingRow : 0);
-        if (shortcutToolbar != null) ViewPolicy.setFixedHeight(shortcutToolbar, idleRowHeight);
-        if (inlineAutofill != null) inlineAutofill.setHeight(idleRowHeight);
-        // 「最近复制」占的是工具栏那一行的位置，同高，出现和消失时键盘不跳。
-        if (recentClipRow != null) ViewPolicy.setFixedHeight(recentClipRow, idleRowHeight);
-        if (candidateHeightSpacer != null) {
-            boolean idleRowVisible = ViewPolicy.isVisible(shortcutToolbar)
-                || ViewPolicy.isVisible(recentClipRow)
-                || inlineAutofill != null && inlineAutofill.visible();
-            int spacer = customSize && idleRowVisible
-                ? ToolbarSizePolicy.idleSpacerPx(idleHeight, composingHeight)
-                : customSize && ViewPolicy.isVisible(candidateLine)
-                    ? ToolbarSizePolicy.composingSpacerPx(idleHeight, composingHeight) : 0;
-            ViewPolicy.setFixedHeight(candidateHeightSpacer, spacer);
-        }
-        // 同一状态下「候选栏大小」为 100% 时的设计行高：读音行可见时只取候选行，按钮和图标不因标题出现而改变比例。
-        int designLine = pixels(CandidateStripHeightPolicy.designHeightDp(reserved));
-        int designRowHeight = idleHeader ? designLine : readingRow + designLine;
-        imeToolbar.applyShortcutSize(sizePercent, customSize, idleRowHeight, designRowHeight);
-    }
-
-    private int readingRowHeight() {
-        if (!spellingHeaderReserved) return 0;
-        int design = pixels(ImeToolbar.READING_ROW_DP);
-        if (preedit == null) return design;
-        // 读音行自己的上下内边距（下边就是和候选行之间的 READING_GAP_DP）也算进去，否则字号大时间距被读音挤掉。
-        int headerPadding = candidateHeader == null ? 0
-            : candidateHeader.getPaddingTop() + candidateHeader.getPaddingBottom();
-        int height = readingLabelHeight(preedit, design, headerPadding);
-        // 「清除」等按钮的字号和字体留白可能比读音大；收起时仍预留同一行高，避免输入时键盘跳动。
-        if (candidateHeader != null) for (int index = 0; index < candidateHeader.getChildCount(); index++) {
-            View child = candidateHeader.getChildAt(index);
-            if (child instanceof TextView label)
-                height = Math.max(height, readingLabelHeight(label, design, headerPadding));
-        }
-        return height;
-    }
-
-    private int readingLabelHeight(TextView label, int design, int headerPadding) {
-        Paint.FontMetricsInt metrics = label.getPaint().getFontMetricsInt();
-        int top = label.getIncludeFontPadding() ? metrics.top : metrics.ascent;
-        int bottom = label.getIncludeFontPadding() ? metrics.bottom : metrics.descent;
-        return ReadingRowPolicy.heightPx(design, top, bottom,
-            label.getCompoundPaddingTop() + label.getCompoundPaddingBottom() + headerPadding);
+            candidateHintRows.rows(this, candidatePronunciations, (wubiCodeHint ? 1 : 0)
+                | (candidateEnglishGloss || candidateTranslationsEnabled ? 2 : 0)
+                | (candidatePronunciationVisible() ? 4 : 0) | (koreanHanjaRows() ? 8 : 0)));
+        imePanelLayout.applyTopBand(reserved, spellingHeaderReserved, inlineAutofill);
     }
 
     void fail(Throwable error) {
@@ -5635,6 +5586,9 @@ public final class MSIMEInputService extends InputMethodService {
     /** 按下 `ascii` 是否该跨过光标右边那个补好的后半个；是的话返回它，并从记录里弹出。 */
     private String pairedClosingAhead(int ascii) {
         if (pairedPunctuationStack.isEmpty()) return null;
+        // 设成保留英文的键是普通字符，照常上屏 ASCII，不跨过补出的后半个。
+        if (ascii < 0x80 && !japaneseKeyfaces()
+            && punctuationMarks().preservesEnglish(String.valueOf((char) ascii))) return null;
         // 跨过是删掉光标后的字再写回去，读不出光标后的文字时不能确定删的就是那个后半个，宁可放弃这份记录照常输入。
         CharSequence following = textAfterCursor(1);
         if (following == null) {
@@ -5951,6 +5905,9 @@ public final class MSIMEInputService extends InputMethodService {
 
     int splitKeyboardGapPercent() { return splitKeyboardGapPercent; }
 
+    /** 空隙比例是不是用户显式设过，见 {@link #splitKeyboardGapExplicit}。 */
+    boolean splitKeyboardGapExplicit() { return splitKeyboardGapExplicit; }
+
     /** 分离主开关开启、大屏，且方向符合偏好时，26 键一族或韩文键盘分离（{@link SplitKeyboardPolicy#drawn}）；手机横屏另由本机开关和分离后的键宽决定（{@link SplitKeyboardPolicy#phoneDrawn}，#10440）。每次按当前窗口配置重算。 */
     boolean splitKeyboardDrawn() {
         // 浮动键盘是一块窄面板，不分成两半。
@@ -6257,11 +6214,27 @@ public final class MSIMEInputService extends InputMethodService {
         return InputViewValuePolicy.punctuationMarks(view);
     }
 
+    /** 键面是否画日文标点：日语方案、非英文、非本地工具模式，并且中文标点开关开着（关着时引擎写 ASCII，键面也画 ASCII）。 */
+    boolean japaneseKeyfaces() {
+        return ChineseSymbolFaces.shouldUseJapaneseFaces(dedicatedEnglish,
+            view == null ? -1 : InputViewValuePolicy.scheme(view, -1),
+            view == null ? "none" : InputViewValuePolicy.textOr(view, "local_mode", "none"), chinesePunctuation);
+    }
+
+    /**
+     * 26 键符号键与底行角标的键面：日语方案走日文标点表，键面画什么 Engine 就上屏什么；其余方案按中文标点开关画中文或半角 ASCII。
+     * 判定与 {@link #numberPadPunctuation()} 同源，字母层符号键、数字九宫格和快捷标点角标画同一套写法。
+     */
+    String symbolFace(String ascii) {
+        return japaneseKeyfaces() ? ChineseSymbolFaces.japaneseFace(ascii)
+            : ChineseSymbolFaces.face(ascii, sendsChinesePunctuation(), punctuationMarks());
+    }
+
     java.util.List<QuickPunctuationPolicy.Entry> quickPunctuationEntries() {
         return QuickPunctuationPolicy.entries(dedicatedEnglish,
             view == null ? -1 : InputViewValuePolicy.scheme(view, -1),
             view == null ? "none" : InputViewValuePolicy.textOr(view, "local_mode", "none"),
-            uriPeriodPrimary());
+            uriPeriodPrimary(), punctuationMarks().preserveEnglish());
     }
 
     private boolean quickPunctuationVisible() {
@@ -6347,15 +6320,17 @@ public final class MSIMEInputService extends InputMethodService {
         ViewPolicy.setVisible(quickPunctuationButton, visible);
         if (!visible) return;
         String face = entries.get(0).face();
-        // 与句号键一样按墨迹居中放大画：全角「，」原样居中时只剩键底一个小点。
-        CenteredGlyphSpan.apply(quickPunctuationButton, face, 1.3f);
+        // 按墨迹居中放大画（全角「，」原样居中时只剩键底一个小点）：放进底行的逗号键组后由组画（KeyFaceTemplates.BOTTOM_COMMA），组外照旧套 span。
+        if (quickPunctuationButton instanceof KeyboardPressButton press && press.faceGroup() != null)
+            quickPunctuationButton.setText(face);
+        else CenteredGlyphSpan.apply(quickPunctuationButton, face, 1.3f);
         boolean question = handwritingMarksShown();
         if (quickPunctuationButton instanceof KeyHintButton hintButton) {
             int layout = imeLetterRows.drawnTouchLayout();
             hintButton.setCornerHint(uriPeriodPrimary() ? "," : commaSecondaryPeriod()
                 ? (KeyboardActionRow.commaShowsPeriodHint(layout, bottomRowStyle(layout))
-                    ? ChineseSymbolFaces.face(".", sendsChinesePunctuation(), punctuationMarks()) : "")
-                : question ? ChineseSymbolFaces.face("?", sendsChinesePunctuation(), punctuationMarks()) : "");
+                    ? symbolFace(".") : "")
+                : question ? symbolFace("?") : "");
         }
         quickPunctuationButton.setContentDescription("常用标点：" + face
             + (uriPeriodPrimary() ? "；长按输入逗号" : commaSecondaryPeriod() ? "；长按输入句号"
@@ -6363,10 +6338,8 @@ public final class MSIMEInputService extends InputMethodService {
     }
 
     private void updateSymbolKeyFaces() {
-        boolean chineseMode = sendsChinesePunctuation();
         for (int index = 0; index < symbolKeyButtons.size(); index++) {
-            String face = ChineseSymbolFaces.face(symbolKeyInputs.get(index), chineseMode,
-                punctuationMarks());
+            String face = symbolFace(symbolKeyInputs.get(index));
             Button button = symbolKeyButtons.get(index);
             button.setText(face);
             button.setContentDescription("按键 " + face);
@@ -6381,7 +6354,7 @@ public final class MSIMEInputService extends InputMethodService {
             String input = shuangpinKeyInputs.get(index);
             if (";".equals(input)) continue;
             shuangpinKeyButtons.get(index).setCornerHint(shown
-                ? LetterHintTable.face(input, dedicatedEnglish, chinese, punctuationMarks()) : null);
+                ? LetterHintTable.face(input, dedicatedEnglish, japaneseKeyfaces(), chinese, punctuationMarks()) : null);
         }
         // 角标换完之后再对一遍键组：关掉角标时组里的键已经不画角标，内容域才能把它们去掉。
         imeKeyFaces.refresh();
@@ -6448,6 +6421,8 @@ public final class MSIMEInputService extends InputMethodService {
                 }
             }
         }
+        // 提示表换了：先按新表换掉字母组的内容域（KeyFaceLayout#shuangpinHints），再画上新提示。
+        imeKeyFaces.refresh();
         for (int index = 0; index < shuangpinKeyButtons.size(); index++) {
             ShuangpinHintButton button = shuangpinKeyButtons.get(index);
             String input = shuangpinKeyInputs.get(index);
@@ -6505,11 +6480,6 @@ public final class MSIMEInputService extends InputMethodService {
         if (target.kind() == LanguageKeyCyclePolicy.Kind.BUSY) return;
         if (target.kind() == LanguageKeyCyclePolicy.Kind.SCHEME) selectKeyboardScheme(target.scheme());
         else toggleInputLanguage();
-    }
-
-    /** 日语 9 键的语言键键面与共用中英键一致，显示当前输入语言状态。 */
-    String japaneseLanguageKeyLabel() {
-        return LanguageKeyCyclePolicy.label(languageKeyCycles(), selectedScheme, dedicatedEnglish, visibleSchemes);
     }
 
     String japaneseLanguageKeyDescription() {
@@ -6728,18 +6698,18 @@ public final class MSIMEInputService extends InputMethodService {
                 || (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
         boolean composing = returnKeyConfirms();
         String title = ReturnKeyAction.title(action, disabled);
-        // The shared design turns 换行 into an accent-filled 确认 while a composition is open,
-        // because that is what the key does then: it commits the reading instead of a newline.
-        String shownTitle = composing ? (japaneseSchemeActive() ? "確定" : "确认") : title;
         // 长按「确认」能上屏译文时角上标「译」（#6792），没有实体键盘的人也看得到 Ctrl+Enter 的那条路。
         boolean translationHold = composing && returnHoldCommitsTranslation();
         boolean newlineHold = returnHoldInsertsNewline();
         if (enterButton != null) {
-            enterButton.setText(shownTitle);
+            // The shared design turns 换行 into an accent-filled 确认 while a composition is open,
+            // because that is what the key does then: it commits the reading instead of a newline.
+            // 写「确认」（日语「確定」）还是画 ↵、角标「译」「换行」由回车的键面规格定（KeyFaceSpecs.RETURN）；先设键面，画图标时节点文字是动作名（读屏、统计）。
+            imeKeyFaces.show(enterButton, KeyFaceSpecs.RETURN);
+            if (!composing) enterButton.setText(title);
+            String shownTitle = String.valueOf(enterButton.getText());
             enterButton.setContentDescription(translationHold ? shownTitle + "；长按上屏译文"
                 : newlineHold ? shownTitle + "；长按换行" : shownTitle);
-            if (enterButton instanceof KeyboardIconKey icon)
-                icon.setCornerHint(translationHold ? "译" : newlineHold ? "换行" : "");
             KeyboardKeyRole role = imeBottomRow.returnKeyRole();
             if (enterButton instanceof KeyboardPressButton press && press.keyboardRole() != role) {
                 press.setKeyboardRole(role);
@@ -6747,9 +6717,8 @@ public final class MSIMEInputService extends InputMethodService {
             }
         }
         if (japaneseReturnKey != null) {
-            String japaneseTitle = JapaneseNineKeyActions.returnTitle(composing);
-            japaneseReturnKey.setText(japaneseTitle);
-            japaneseReturnKey.setContentDescription(japaneseTitle);
+            imeKeyFaces.show(japaneseReturnKey, KeyFaceSpecs.JAPANESE_RETURN);
+            japaneseReturnKey.setContentDescription(japaneseReturnKey.getText());
             // 与其他布局底栏的回车同一个角色，配色才一致。
             KeyboardKeyRole role = imeBottomRow.returnKeyRole();
             if (japaneseReturnKey instanceof KeyboardPressButton press && press.keyboardRole() != role) {
@@ -6758,17 +6727,17 @@ public final class MSIMEInputService extends InputMethodService {
             }
         }
         if (japaneseSpaceKey != null) {
-            japaneseSpaceKey.setText(spaceKeyTitle());
+            imeKeyFaces.show(japaneseSpaceKey, KeyFaceSpecs.JAPANESE_SPACE);
             japaneseSpaceKey.setContentDescription(spaceKeyDescription());
         }
         if (japaneseLanguageKey != null) {
             // 要切到哪里取决于已启用的方案、轮换设置和最近的中文入口。换输入框时这些先回到出厂副本、再由后台读到的偏好补上；只在建键盘时写一次的话，键盘若在补上之前建好，键面就停在「英」、读屏也念切到英文，和点下去时按当前状态实际切到的地方对不上。每次重画都按当前状态重写。
-            japaneseLanguageKey.setText(japaneseLanguageKeyLabel());
+            imeKeyFaces.show(japaneseLanguageKey, KeyFaceSpecs.LANGUAGE);
             japaneseLanguageKey.setContentDescription("按键 " + japaneseLanguageKeyDescription());
         }
         if (japaneseSymbolsKey != null) {
             boolean symbols = keyboardLayer == KeyboardLayout.Layer.SYMBOLS;
-            japaneseSymbolsKey.setText(symbols ? "あいう" : "123");
+            imeKeyFaces.show(japaneseSymbolsKey, KeyFaceSpecs.JAPANESE_LAYER);
             japaneseSymbolsKey.setContentDescription(symbols
                 ? "切换到假名" : "切换到数字和符号");
         }
@@ -10102,13 +10071,13 @@ public final class MSIMEInputService extends InputMethodService {
     }
 
     /** 长按组字中的「确认」能不能上屏译文（{@link HardwareTranslationCommitPolicy#marksReturnKey}）：键角标「译」、读屏的长按动作都看它。 */
-    private boolean returnHoldCommitsTranslation() {
+    boolean returnHoldCommitsTranslation() {
         TranslationTarget target = translationTarget();
         return HardwareTranslationCommitPolicy.marksReturnKey(target.eligible(), target.senses().size());
     }
 
     /** 空闲时提供字面换行；组字中的长按仍归确认或译文上屏，不能覆盖尚未确认的组字。 */
-    private boolean returnHoldInsertsNewline() {
+    boolean returnHoldInsertsNewline() {
         return ReturnKeyHoldPolicy.insertsNewline(
             connection != null, hasEngineComposition(), returnKeyConfirms());
     }
@@ -10364,15 +10333,63 @@ public final class MSIMEInputService extends InputMethodService {
         return entries == null ? null : entries.optJSONObject(slot);
     }
 
-    void selectVisibleCandidate(Button button, int slot) {
-        finishPendingCompositionMarkerLoss();
-        JSONObject candidate = visibleCandidate(slot);
-        JSONObject id = candidate == null ? null : candidate.optJSONObject("id");
+    /** 候选身份里能当绑定用的那几项；没有身份的候选（占位行）不参与绑定。 */
+    private static CandidateBindingPolicy.Drawn drawnIdentity(JSONObject candidate) {
+        if (candidate == null) return null;
+        JSONObject id = candidate.optJSONObject("id");
+        if (id == null) return null;
+        return new CandidateBindingPolicy.Drawn(
+            CandidateGlossPolicy.strictOr(id.opt("session"), Long.MIN_VALUE),
+            CandidateGlossPolicy.strictOr(id.opt("generation"), Long.MIN_VALUE),
+            CandidateGlossPolicy.strictOr(id.opt("index"), Long.MIN_VALUE),
+            InputViewValuePolicy.textOr(candidate, "text", ""),
+            InputViewValuePolicy.integer(candidate, "source", -1));
+    }
+
+    /** 与 {@link #drawnIdentity} 一一对应的列表；解析不了的项占住位置，索引与候选数组一致。 */
+    private static java.util.List<CandidateBindingPolicy.Drawn> drawnIdentities(JSONArray candidates) {
+        if (candidates == null) return java.util.List.of();
+        java.util.List<CandidateBindingPolicy.Drawn> list =
+            new java.util.ArrayList<>(candidates.length());
+        for (int slot = 0; slot < candidates.length(); slot++)
+            list.add(drawnIdentity(candidates.optJSONObject(slot)));
+        return list;
+    }
+
+    /** 画出来的候选还在眼前这一代里，返回那一代里对应的候选；不在列表里时返回 null。 */
+    JSONObject resolveDrawnCandidate(JSONObject drawn) {
+        CandidateBindingPolicy.Drawn identity = drawnIdentity(drawn);
+        if (identity == null || session == 0 || identity.session() != session) return null;
+        if (view != null && CandidateBindingPolicy.sameGeneration(identity, session,
+                CandidateGlossPolicy.strictOr(view.opt("generation"), Long.MIN_VALUE)))
+            return drawn;
+        try {
+            // 换了一代：按同一个词和来源找回。候选条当前放出来的这一段、或展开面板的整代就是这一代的列表。
+            JSONArray entries = displayedCandidateSnapshot().optJSONArray("candidates");
+            int slot = CandidateBindingPolicy.find(drawnIdentities(entries), identity);
+            return slot == CandidateBindingPolicy.MISSING ? null : entries.optJSONObject(slot);
+        } catch (JSONException | LinkageError error) {
+            fail(error);
+            return null;
+        }
+    }
+
+    /** 画出来的候选已经不在列表里：提示用户重新选择，不静默丢弃。 */
+    void noticeCandidateStale() { notice(CandidateBindingPolicy.STALE); }
+
+    /** 这个按钮画的是哪个候选。 */
+    JSONObject drawnCandidate(View button) { return drawnCandidates.get(button); }
+
+    /** 点按候选条或竖排候选举词：按画出来的那个候选，不按按钮当时的位置（#11816）。 */
+    void selectVisibleCandidate(Button button) {
+        JSONObject candidate = resolveDrawnCandidate(drawnCandidate(button));
+        if (candidate == null) { noticeCandidateStale(); return; }
+        JSONObject id = candidate.optJSONObject("id");
         if (id == null) return;
         imeKeyFeedback.playFeedback(button);
         if (session == 0
-                || CandidateGlossPolicy.strictOr(id.opt("session"), Long.MIN_VALUE) != session)
-            return;
+                || CandidateGlossPolicy.strictOr(id.opt("session"), Long.MIN_VALUE) != session) return;
+        finishPendingCompositionMarkerLoss();
         candidatePanelOpen = false;
         try {
             apply(NativeClient.select(session, strictCandidateLong(id, "generation"),
@@ -10380,14 +10397,15 @@ public final class MSIMEInputService extends InputMethodService {
         } catch (JSONException | LinkageError error) { fail(error); }
     }
 
-    /** 触屏完整候选使用全局下标，沿用普通选词的编辑器状态收尾。 */
+    /** 触屏完整候选使用全局下标，沿用普通选词的编辑器状态收尾；按画出来的那个候选选词（#11816）。 */
     void selectStripCandidate(Button button, JSONObject candidate) {
-        JSONObject id = candidate == null ? null : candidate.optJSONObject("id");
-        if (!candidateVersionIsCurrent(id)) return;
-        finishPendingCompositionMarkerLoss();
-        int source = InputViewValuePolicy.integer(candidate, "source", -1);
-        if (!candidateVersionIsCurrent(id) || AiPendingCandidatePolicy.isPlaceholder(source)
+        JSONObject drawn = resolveDrawnCandidate(candidate);
+        if (drawn == null) { noticeCandidateStale(); return; }
+        JSONObject id = drawn.optJSONObject("id");
+        int source = InputViewValuePolicy.integer(drawn, "source", -1);
+        if (id == null || AiPendingCandidatePolicy.isPlaceholder(source)
                 || AiPendingCandidatePolicy.isCloudPending(source)) return;
+        finishPendingCompositionMarkerLoss();
         imeKeyFeedback.playFeedback(button);
         closeCandidatePanel();
         try {
@@ -10396,14 +10414,21 @@ public final class MSIMEInputService extends InputMethodService {
         } catch (JSONException | LinkageError error) { fail(error); }
     }
 
-    private boolean selectHardwareCandidate(int slot) {
-        finishPendingCompositionMarkerLoss();
-        int actualSlot = visibleCandidateSlot(slot);
-        JSONObject candidate = visibleCandidate(actualSlot);
-        JSONObject id = candidate == null ? null : candidate.optJSONObject("id");
+    /** 数字行选词：按画出来的那个候选，不按这一代视图里同一个可见位置的新词（#11816）。 */
+    private boolean selectHardwareCandidate(int visibleSlot) {
+        // 这一格没画候选（越界，或候选数组里含不显示的云占位行）：不处理，数字照常交给后面的流程。
+        if (visibleSlot < 0 || visibleSlot >= drawnVisibleCandidates.size()) return false;
+        JSONObject candidate = resolveDrawnCandidate(drawnVisibleCandidates.get(visibleSlot));
+        if (candidate == null) {
+            // 画着的那一格已经不在列表里：提示并吞掉这一下，不把数字落到编辑器里。
+            noticeCandidateStale();
+            return true;
+        }
+        JSONObject id = candidate.optJSONObject("id");
         if (id == null || session == 0
                 || CandidateGlossPolicy.strictOr(id.opt("session"), Long.MIN_VALUE) != session)
             return false;
+        finishPendingCompositionMarkerLoss();
         candidatePanelOpen = false;
         try {
             apply(NativeClient.select(session, strictCandidateLong(id, "generation"),
@@ -10432,6 +10457,8 @@ public final class MSIMEInputService extends InputMethodService {
     }
 
     void updateCandidateButton(Button button, JSONObject candidate, int slot, int visibleSlot) {
+        // 按钮会复用、内容就地换：先记下这一次画的是哪个候选，点按和长按按它选词（#11816）。
+        drawnCandidates.put(button, candidate);
         int source = InputViewValuePolicy.integer(candidate, "source", -1);
         String text = chineseCandidateOutput(InputViewValuePolicy.textOr(candidate, "text", ""), view,
             InputViewValuePolicy.integer(candidate, "source", -1));
@@ -11233,6 +11260,7 @@ public final class MSIMEInputService extends InputMethodService {
         PanelSurface surface = new PanelSurface(this);
         keyboardSurface = surface;
         keyboardRoot.addView(keyboardSurface);
+        imeOverlayHost.attach(keyboardRoot);
         keyboardSurface.addOnLayoutChangeListener((changed, left, top, right, bottom,
                 oldLeft, oldTop, oldRight, oldBottom) -> {
             if (keyboardAdjustActive && !overlayDrawn()
@@ -11268,7 +11296,7 @@ public final class MSIMEInputService extends InputMethodService {
         quickDeleteOverlay = new QuickDeleteOverlay(this);
         keyboardSurface.addView(quickDeleteOverlay, LayoutPolicy.frameMatchParentParams());
         surface.fullBleed.add(quickDeleteOverlay);
-        // 按键气泡的覆盖层：盖在整个键盘上、初始为空，空的 FrameLayout 不拦截触摸，由 ImeLetterRows 持有。
+        // 按键反馈的覆盖层：盖在整个键盘上、初始为空，空的 FrameLayout 不拦截触摸，由 ImeLetterRows 持有。滑行轨迹和按下的抬起效果画在这里；按键气泡量位置时以它为准，画在面板之上的 KEY_PREVIEW 层里（ImeOverlayHost）。
         surface.fullBleed.add(japaneseFlickPreview);
         imeLetterRows.keyPreviewLayer = new FrameLayout(this);
         surface.fullBleed.add(imeLetterRows.keyPreviewLayer);
@@ -11386,7 +11414,8 @@ public final class MSIMEInputService extends InputMethodService {
         });
         shiftButton.setContentDescription("切换到英文大写");
         keyId(shiftButton, "ShiftLeft");
-        languageButton = keyId(button(controls, "中/英", this::toggleInputLanguage), "SoftLanguage");
+        // 键面在第一次渲染时换成「中」「英」或轮换到的语言；先画「中」，不把「中/英」带进键组的内容域（键组会按它缩小）。
+        languageButton = keyId(button(controls, "中", this::toggleInputLanguage), "SoftLanguage");
         languageButton.setContentDescription("切换中英文");
         // 没有会话、也没有会话在建时（密码框、数字框、启动失败）这个键仍可用（长按要能打开输入法选择框），但点按切不了中英：不给按键反馈、也不记一次按键，免得点上去有声有振动却什么也没发生。会话还在建时点按照常生效（#10086），见 ToolbarReadinessPolicy.languageTap。
         languageButton.setOnClickListener(ignored -> {
@@ -11506,6 +11535,8 @@ public final class MSIMEInputService extends InputMethodService {
         ViewPolicy.hide(expandedCandidateCanvas);
         keyboardSurface.addView(expandedCandidateCanvas, LayoutPolicy.frameMatchParentParams());
         keyboardSurface.addView(imeNineKeyPanel.build(), LayoutPolicy.frameMatchParentParams());
+        // 两个候选面板之后加，画在它们上面。
+        keyboardSurface.addView(imeCandidatePanelCue.build(), imeCandidatePanelCue.layoutParams());
         clipboardSurface = new FrameLayout(this);
         ViewPolicy.setBackgroundColor(clipboardSurface, Color.parseColor(skin.background()));
         clipboardSurface.setContentDescription("剪贴板历史");
@@ -11740,6 +11771,7 @@ public final class MSIMEInputService extends InputMethodService {
             textEditPanel.post(() -> textEditPanel.setLayoutParams(params));
         }
         imeGlossCard.alignBelow(top);
+        imeCandidatePanelCue.alignBelow(top);
     }
 
     void showSpaceCopyFailure(String label) {
@@ -12159,6 +12191,13 @@ public final class MSIMEInputService extends InputMethodService {
         return android.os.Build.VERSION.SDK_INT == 28;
     }
 
+    /**
+     * 输入法窗口此刻按内容包裹高度：停靠在 API 29+，不在编辑预览和「键盘调整」里。这时面板上方多留 {@link PanelGeometry#HEADROOM_DP} 的透明高度，按键气泡这类画在面板之上的层才不被窗口上沿截掉；{@link #onComputeInsets} 把应用的内容区和可触摸区域的上沿都放在面板上沿，这段不占应用的空间，点上去落到应用。与 {@link #applyFloatingLayout} 里铺满窗口的条件互补。
+     */
+    boolean headroomWindow() {
+        return !stableDockedWindow() && !overlayDrawn() && !editorPreviewExpanded() && !keyboardAdjustActive;
+    }
+
     /** 两种编辑预览各自持有透明父窗口，只有最后一个结束时才恢复停靠窗口。 */
     boolean editorPreviewExpanded() {
         return clipboardPreviewExpanded || textTrackpadPreviewExpanded;
@@ -12265,6 +12304,13 @@ public final class MSIMEInputService extends InputMethodService {
      */
     @Override public void onComputeInsets(InputMethodService.Insets outInsets) {
         super.onComputeInsets(outInsets);
+        // 停靠在 29+：窗口在面板上方多了一段透明高度。应用的边界和可见区上沿都放在面板上沿，可触摸区域沿用系统默认的「可见区上沿以下」，所以和没有这段时一样：面板这一横条整宽可点，上方那段点上去落到应用。
+        if (headroomWindow() && keyboardSurface != null) {
+            keyboardSurface.getLocationInWindow(floatingLocation);
+            outInsets.contentTopInsets = floatingLocation[1];
+            outInsets.visibleTopInsets = floatingLocation[1];
+            return;
+        }
         // 浮动时 inputArea 铺满窗口，系统默认的算法会把整个窗口算成键盘、把应用压没，所以这里总要覆盖；面板还没布局时可触摸区域为空。
         // 候选栏、剪贴板预览和文本编辑放大条共用同一块输入区；停靠键盘只在稳定布局后参与 inset 计算。
         if ((!overlayDrawn() && !clipboardPreviewExpanded && !editorPreviewExpanded()
@@ -12667,6 +12713,12 @@ public final class MSIMEInputService extends InputMethodService {
             return;
         }
         renderViews();
+        // 面板收起了（收起键、选词、打字，各条路径都会画一次）：面板开着时在等的停顿重排和云/AI 候选接着做。
+        if (!candidatePanelOpen) {
+            candidateHold.release();
+            pauseRerank.resume();
+        }
+        imeCandidatePanelCue.sync();
         // 手指按着候选时候选条推迟重画（candidateRenderDeferred），这次不算画完，等松手后补的那次 render 再记。
         if (!candidateRenderDeferred) imeDebugOverlay.onRendered();
     }
@@ -13033,13 +13085,9 @@ public final class MSIMEInputService extends InputMethodService {
         }
         if (layerButton != null) {
             boolean symbols = keyboardLayer == KeyboardLayout.Layer.SYMBOLS;
-            int layerLayout = displayedTouchLayout(view);
-            // 数字九宫格上的返回键印进来之前那块键面的名字；中文键面借来时印「返回」。注音的共享符号行（#+= 页）上它回到数字九宫格，印 123、描述与设计稿 #+= 层的 123 相同。
+            // 数字九宫格上的返回键印进来之前那块键面的名字；中文键面借来时印「返回」。注音的共享符号行（#+= 页）上它回到数字九宫格，印 123、描述与设计稿 #+= 层的 123 相同。印什么由 123 键的键面规格定（KeyFaceSpecs.LAYER）。
             boolean sharedSymbolRows = imeLetterRows.sharedSymbolRowsDrawn();
-            layerButton.setText(sharedSymbolRows ? KeyboardActionRow.layerTitle(layerLayout, false)
-                : KeyboardActionRow.layerTitle(layerLayout, symbols,
-                    symbols && imeLetterRows.numberPadDrawn() && KeyboardLayout.chineseFace(
-                        view == null ? -1 : InputViewValuePolicy.scheme(view, -1), dedicatedEnglish)));
+            imeKeyFaces.show(layerButton, KeyFaceSpecs.LAYER);
             layerButton.setContentDescription(KeyboardActionRow.layerDescription(symbols && !sharedSymbolRows));
         }
         if (symbolPanelButton != null) {
@@ -13063,7 +13111,9 @@ public final class MSIMEInputService extends InputMethodService {
                 || (!keepsOwnGrid && keyboardLayer != KeyboardLayout.Layer.LETTERS));
             boolean separator = usesQuanpinSeparator();
             imeLetterRows.updateShiftKeyIdentity(separator);
-            shiftButton.setText(separator ? "分词" : letterCase.keyText());
+            // 画 ⇧ 的图标还是「分词」由键面规格定（KeyFaceSpecs.SHIFT）；画图标时节点文字是读屏和统计用的大小写符号，先换回图标再设，免得把它当成键面的字。
+            imeKeyFaces.show(shiftButton, KeyFaceSpecs.SHIFT);
+            if (!separator) shiftButton.setText(letterCase.keyText());
             ViewPolicy.setSelected(shiftButton, !separator && letterCase.usesUppercase());
             shiftButton.setActivated(!separator && letterCase.mode() == EnglishLetterCaseState.Mode.CAPS_LOCK);
             // The final applySkin() traversal styles this attached button once.
@@ -13078,7 +13128,7 @@ public final class MSIMEInputService extends InputMethodService {
         }
         if (languageButton != null) {
             boolean cycles = languageKeyCycles();
-            languageButton.setText(LanguageKeyCyclePolicy.label(cycles, selectedScheme, dedicatedEnglish, visibleSchemes));
+            imeKeyFaces.show(languageButton, KeyFaceSpecs.LANGUAGE);
             // 没有会话也没有会话在建（密码框、数字框）时点按切不了中英，但长按仍要能打开输入法选择框：换到密码管理器的键盘正是在密码框里最常用。禁用的按钮收不到长按，所以这个键始终可用，只把它画淡、读屏念成「暂不可用」，点按在点击监听里直接忽略。会话还在建时点按照常生效，不画淡（#10086）。
             boolean canToggle = ToolbarReadinessPolicy.languageKeyActive(toolbarSession());
             ViewPolicy.setEnabled(languageButton, true);
@@ -13263,6 +13313,14 @@ public final class MSIMEInputService extends InputMethodService {
             for (Button button : candidateButtons) ViewPolicy.hide(button);
         }
         if (hasDiagnostic) closeCandidatePanel();
+        // 数字行选词绑定画出来的这一批：换代换了视图但还没有重画时，数字键不选到那一格的新词（#11816）。
+        drawnVisibleCandidates.clear();
+        if (entries != null) for (int slot = 0; slot < entries.length(); slot++) {
+            JSONObject candidate = entries.optJSONObject(slot);
+            if (candidate == null || !AiPendingCandidatePolicy.isVisible(
+                    InputViewValuePolicy.integer(candidate, "source", -1))) continue;
+            drawnVisibleCandidates.add(candidate);
+        }
         resetCandidateScrollIfViewChanged();
         imeCandidates.renderExpandedCandidates();
         if (ViewPolicy.isVisible(moreToolsScroll))

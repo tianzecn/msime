@@ -5479,8 +5479,15 @@ group("applies Windows toolbar scale and font-size bounds to Harmony geometry", 
   check(FloatingToolbarLayout.heightVp(0.75) === 33, "toolbar height follows toolbar scale");
   for (const scale of [0.75, 1, 1.25, 1.5]) {
     for (const count of [1, 2, 9]) {
-      const row = FloatingToolbarLayout.dragHandleWidthVp(scale) + 1.2 * scale + count * 42 * scale + (count + 1) * 10.5 * scale;
-      check(FloatingToolbarLayout.widthVp(count) * scale >= row, "window fits the handle, divider, buttons, and gaps");
+      const row =
+        FloatingToolbarLayout.dragHandleWidthVp(scale) +
+        1.2 * scale +
+        count * 42 * scale +
+        (count + 1) * 10.5 * scale;
+      check(
+        FloatingToolbarLayout.widthVp(count) * scale >= row,
+        "window fits the handle, divider, buttons, and gaps",
+      );
     }
   }
 });
@@ -5890,6 +5897,27 @@ group("keeps candidate source badges bounded to known Engine sources", () => {
     JSON.stringify(CandidatePresentationPolicy.visibleIndices([15, 0, 2, 15, 3])) ===
       JSON.stringify([1, 2, 4]),
     "visible positions map back to Engine indexes",
+  );
+  const rows = [
+    { id: { session: 7, generation: 42, index: 10 }, source: 15 },
+    { id: { session: 7, generation: 42, index: 11 }, source: 0 },
+    { id: { session: 7, generation: 42, index: 12 }, source: 2 },
+  ];
+  const visible = CandidatePresentationPolicy.visibleIndices(rows.map((row) => row.source));
+  check(
+    CandidatePresentationPolicy.identityAt(rows, visible, 0, 7)?.index === 11,
+    "隐藏行之后的第二页首个候选仍使用全列表序号",
+  );
+  check(
+    CandidatePresentationPolicy.identityAt(rows, visible, 1, 7)?.generation === 42 &&
+      CandidatePresentationPolicy.identityAt(rows, visible, 1, 7)?.index === 12,
+    "每次操作带上选中行的代次和全列表序号",
+  );
+  check(
+    CandidatePresentationPolicy.identityAt(rows, visible, 2, 7) === null &&
+      CandidatePresentationPolicy.identityAt(rows, visible, 0, 8) === null &&
+      CandidatePresentationPolicy.identityAt(rows, visible, -1, 7) === null,
+    "越界和不属于当前会话的候选不能提交",
   );
 });
 
@@ -7052,7 +7080,7 @@ group("maps hardware composition editing commands like Windows", () => {
       HardwareKeyAction.COMPOSE,
     "Japanese minus remains a long-vowel composition key",
   );
-  // Japanese '=' and '_' never page (`IsJapaneseDisabledPagingKey`), even with minus/equals paging on; mid-composition they commit the highlighted candidate and then the mark, as the source's commit-with-highlighted-candidate list does.
+  // Japanese '_' and '+' never page, and '=' pages only while minus/equals paging is on (#12004); otherwise mid-composition they commit the highlighted candidate and then the mark, as the source's commit-with-highlighted-candidate list does.
   const japaneseMark = (keyCode: number, character: string, shiftKey: boolean): HardwareKey => ({
     keyCode,
     unicodeChar: character.charCodeAt(0),
@@ -7062,11 +7090,23 @@ group("maps hardware composition editing commands like Windows", () => {
     shiftKey,
   });
   const equals: HardwareKey = japaneseMark(2058, "=", false);
+  const plus: HardwareKey = japaneseMark(2058, "+", true);
   const underscore: HardwareKey = japaneseMark(2057, "_", true);
+  const noMinusEqualPaging = { ...navigation, minusEqual: false };
   check(
     HardwareKeyRouter.route(equals, true, true, true, navigation, false, true).action ===
+      HardwareKeyAction.NEXT_PAGE,
+    "Japanese equals pages forward with minus/equals paging on",
+  );
+  check(
+    HardwareKeyRouter.route(equals, true, true, true, noMinusEqualPaging, false, true).action ===
       HardwareKeyAction.PUNCTUATION,
-    "Japanese equals mid-composition commits and then types the mark",
+    "with minus/equals paging off Japanese equals mid-composition commits and then types the mark",
+  );
+  check(
+    HardwareKeyRouter.route(plus, true, true, true, navigation, false, true).action ===
+      HardwareKeyAction.PUNCTUATION,
+    "Shift+equals stays punctuation with paging on",
   );
   check(
     HardwareKeyRouter.route(underscore, true, true, true, navigation, false, true).action ===
@@ -7494,6 +7534,27 @@ group("quick punctuation prints one glyph and sends another", () => {
   check(
     QuickPunctuationPolicy.entries(false, 0, "emoji")[0].face === ",",
     "a local mode falls back to ASCII",
+  );
+  // 保留英文的键（#11890）在中文表里画 ASCII，与 Engine 原样写出的字一致；日文表和注音不看这个集合。
+  const preserved: PunctuationEntry[] = QuickPunctuationPolicy.entries(false, 0, "none", ",\\");
+  check(
+    preserved[0].face === "," &&
+      preserved[0].input === "," &&
+      preserved[4].face === "\\" &&
+      preserved[1].face === "。",
+    "a preserved key shows the ASCII it types",
+  );
+  check(
+    QuickPunctuationPolicy.entries(false, 0, "none", "") === chinese,
+    "an empty set keeps the Chinese menu",
+  );
+  check(
+    QuickPunctuationPolicy.entries(false, 3, "none", "\\") === japanese,
+    "Japanese ignores the set",
+  );
+  check(
+    QuickPunctuationPolicy.entries(false, 6, "none", ",")[0].face === "，",
+    "Zhuyin ignores the set",
   );
 });
 
@@ -17509,6 +17570,12 @@ group("LocalVoiceModelPolicy", () => {
       "local_model_checksum_mismatch",
     "a size mismatch reads as a failed verification, as on desktop",
   );
+  // 编进应用包的资源对不上是新码，不并进校验不符：责任在应用包，页面要说「请更新输入法」。
+  check(
+    LocalVoiceModelPolicy.errorCode("local_model_embedded_mismatch: x-asr-zh-en-bpe.vocab") ===
+      "local_model_embedded_mismatch",
+    "an embedded-resource mismatch keeps its own code",
+  );
   check(
     LocalVoiceModelPolicy.errorCode("local_model_unsafe_archive: ../x") ===
       "local_model_invalid_archive" &&
@@ -19936,6 +20003,42 @@ group("notices are shown from client-core's answer and their links leave the app
   check(NoticePolicy.ownPage("data:text/html;base64,AAAA"), "the card's own page loads in place");
   check(NoticePolicy.ownPage("about:blank"), "as does its blank start");
   check(!NoticePolicy.ownPage("https://msime.app"), "a link does not");
+});
+
+group("preserved English keys keep their ASCII faces (contract v7, #11890)", () => {
+  const preserved: string = ChineseSymbolFaces.preserveEnglish({
+    preserve_english_punctuation: ["`", "\\", "'", "/", "ab", "`"],
+  });
+  check(preserved === "`\\'/", "single-character keys are joined once each");
+  check(ChineseSymbolFaces.preserveEnglish(undefined) === "", "a missing set preserves nothing");
+  check(
+    ChineseSymbolFaces.preserveEnglish({ quotes: "curly" }) === "",
+    "nor does a View without the field",
+  );
+  check(
+    ChineseSymbolFaces.face("\\", false, false, true, false, preserved) === undefined,
+    "a preserved backslash has no Chinese face",
+  );
+  check(
+    ChineseSymbolFaces.face("'", true, false, true, false, preserved) === undefined,
+    "a preserved quote ignores the quote style",
+  );
+  check(
+    ChineseSymbolFaces.face('"', true, false, true, false, preserved) === "『",
+    "other keys keep their faces",
+  );
+  check(
+    ChineseSymbolFaces.face(",", false, false, true, false, preserved) === "，",
+    "and the comma too",
+  );
+  check(
+    GridLetterHintTable.face("ui", false, true, false, false, preserved + "(") === "(",
+    "a preserved key keeps its ASCII corner hint on the 14-key grid",
+  );
+  check(
+    GridLetterHintTable.face("op", false, true, false, false, preserved + "(") === "）",
+    "the other grid hints keep their Chinese faces",
+  );
 });
 
 group("quote and bracket styles change only the faces and pairs of their own keys", () => {

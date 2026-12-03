@@ -111,6 +111,17 @@ int main()
     const auto traitsOldClient = FanyImeProtocol::Negotiate(hello, traitsCapabilities);
     CHECK(traitsOldClient.accepted);
     CHECK((traitsOldClient.capabilities & FanyImeProtocol::FieldTraits) == 0);
+    // CloudClipboardShortcut（#11677）也是可选能力，有自己的位；事件号 18 紧接着 FieldTraits。
+    static_assert((FanyImeProtocol::Capabilities & FanyImeProtocol::CloudClipboardShortcut) == 0);
+    static_assert((FanyImeProtocol::RequiredCapabilities & FanyImeProtocol::CloudClipboardShortcut) == 0);
+    static_assert((FanyImeProtocol::CloudClipboardShortcut &
+                   (FanyImeProtocol::CharacterSetShortcut | FanyImeProtocol::KeyboardCompositionCancel |
+                    FanyImeProtocol::GameHostCandidate | FanyImeProtocol::FieldTraits |
+                    FanyImeProtocol::JapaneseToggleShortcut | FanyImeProtocol::CandidateContinuation |
+                    FanyImeProtocol::UiLessCandidates | FanyImeProtocol::HostOnlineCandidates |
+                    FanyImeProtocol::GroupedPanelKeys | FanyImeProtocol::OrderedPreferences |
+                    FanyImeProtocol::QuickPhraseCursor | FanyImeProtocol::TrilingualCycle)) == 0);
+    static_assert(FanyImePipeEventType::OpenCloudClipboard == 18);
     // JapaneseToggleShortcut 同样是可选能力，不和已有的能力位重叠。
     static_assert((FanyImeProtocol::Capabilities & FanyImeProtocol::JapaneseToggleShortcut) == 0);
     static_assert((FanyImeProtocol::RequiredCapabilities & FanyImeProtocol::JapaneseToggleShortcut) == 0);
@@ -193,7 +204,8 @@ int main()
     static_assert(FanyImeWorkerReplyType::UiLessCandidatesChanged == 35);
     static_assert(FanyImeWorkerReplyType::HostOnlineCandidates == 36);
     static_assert(FanyImeWorkerReplyType::PreferenceTransition == 37);
-    static_assert(FanyImeWorkerReplyType::MaxKnown == FanyImeWorkerReplyType::PreferenceTransition);
+    static_assert(FanyImeWorkerReplyType::PreserveEnglishPunctuationChanged == 38);
+    static_assert(FanyImeWorkerReplyType::MaxKnown == FanyImeWorkerReplyType::PreserveEnglishPunctuationChanged);
     static_assert(FanyImeVoiceControl::Start == 1);
     static_assert(FanyImeVoiceControl::Stop == 2);
     static_assert(FanyImeVoiceControl::Cancel == 3);

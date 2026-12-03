@@ -1,4 +1,6 @@
+#include "../src/candidates/CandidateActionPolicy.h"
 #include "../src/core/ClientEngine.h"
+#include "../src/core/LinuxEdition.h"
 #include "../src/core/NextWordPrediction.h"
 #include "../../../common/HostApiString.h"
 #include "../../../common/VocabularyDueMenu.h"
@@ -376,6 +378,8 @@ GVariant *call(GDBusConnection *connection, const char *destination,
 int main(int argc, char **argv) {
   if (argc != 2 && !(argc == 3 && (std::string(argv[2]) == "--helpcode-trigger" ||
                                   std::string(argv[2]) == "--voice-hotkey" ||
+                                  std::string(argv[2]) == "--add-word-hotkey" ||
+                                  std::string(argv[2]) == "--cloud-clipboard-hotkey" ||
                                   std::string(argv[2]) == "--page-number" ||
                                   std::string(argv[2]) == "--ctrl-space" ||
                                   std::string(argv[2]) == "--empty-translation" ||
@@ -383,6 +387,7 @@ int main(int argc, char **argv) {
                                   std::string(argv[2]) == "--caps-lock" ||
                                   std::string(argv[2]) == "--app-rules" ||
                                   std::string(argv[2]) == "--japanese-toggle" ||
+                                  std::string(argv[2]) == "--japanese-paired" ||
                                   std::string(argv[2]) == "--chaizi" ||
                                   std::string(argv[2]) == "--online-socket-switch" ||
                                   std::string(argv[2]) == "--stale-candidate-click" ||
@@ -600,6 +605,85 @@ int main(int argc, char **argv) {
       g_test_dbus_down(bus);
       g_object_unref(bus);
     };
+    if (argc == 3 && std::string(argv[2]) == "--add-word-hotkey") {
+      // 选中文字造词（#11949）：快捷键走真实 IBus 入口，把状态目录和方案经参数、选区经 MSIME_ADD_WORD_TEXT 交给添加词条窗口。PATH 最前面放一个只记录参数的假窗口程序，样例文字都是合成的。
+      const auto bin = root / "bin";
+      std::filesystem::create_directory(bin);
+      const auto marker = root / "add-word-launches.log";
+      const auto program = bin / (MSIME_EDITION_PACKAGE "-add-word");
+      std::ofstream(program) << "#!/bin/sh\nprintf '%s|' \"$@\" >> \"" << marker.string()
+                             << "\"\nif [ \"${MSIME_ADD_WORD_TEXT+set}\" = set ]; then printf 'text=%s|' \"$MSIME_ADD_WORD_TEXT\" >> \""
+                             << marker.string() << "\"; fi\nprintf '\\n' >> \"" << marker.string() << "\"\n";
+      std::filesystem::permissions(program,
+                                   std::filesystem::perms::owner_read | std::filesystem::perms::owner_write |
+                                       std::filesystem::perms::owner_exec,
+                                   std::filesystem::perm_options::replace);
+      const char *search = g_getenv("PATH");
+      g_unsetenv("MSIME_ADD_WORD_TEXT");
+      g_setenv("PATH", (bin.string() + ":" + (search && *search ? search : "/usr/bin:/bin")).c_str(), TRUE);
+      ibus_object_destroy(IBUS_OBJECT(engine));
+      g_object_unref(engine);
+      auto add_word_options = options;
+      add_word_options["preferences"]["scheme"] = "quanpin";
+      add_word_options["preferences"]["default_ime_mode"] = "chinese";
+      add_word_options["preferences"]["keybindings"]["add_selected_word"] = "Ctrl+Alt+F7";
+      // 有 preferences_directory 时引擎每秒重读一次偏好存储，并以存储为准（reload_preferences）。夹具开头存进去的是主用例的偏好，里面没有这个快捷键：只改内存里的选项，第一次重读就把快捷键换回未绑定，之后的按键漏给应用。重读落在哪两次按键之间取决于 runner 的快慢，测试因此时过时不过。把这里的偏好也存进去，什么时候重读都读到同一份。
+      const std::filesystem::path store = add_word_options.at("preferences_directory").get<std::string>();
+      std::ofstream(store / "next.json") << nlohmann::json{
+          {"format_version", 1}, {"revision", 1}, {"preferences", add_word_options.at("preferences")}}.dump();
+      std::filesystem::rename(store / "next.json", store / "preferences.json");
+      msime_ibus_configure(add_word_options.dump());
+      engine = create_engine();
+      seen = Observation{};
+      invoke("FocusIn");
+      // 假窗口程序分三次追加参数、文字和换行，只数已经写到换行的行：半行也算一次的话，wait_until 会在文字写进去之前就拿最后一行去比。
+      const auto launches = [&] {
+        std::vector<std::string> lines;
+        std::ifstream input(marker);
+        const std::string content{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+        for (std::size_t start = 0, end; (end = content.find('\n', start)) != std::string::npos; start = end + 1)
+          lines.push_back(content.substr(start, end - start));
+        return lines;
+      };
+      const auto expected = "--state-root|" + add_word_options.at("preferences_directory").get<std::string>() + "|";
+      const auto select = [&](const char *value, guint cursor, guint anchor) {
+        auto text = ibus_text_new_from_string(value);
+        g_object_ref_sink(text);
+        invoke("SetSurroundingText", g_variant_new("(vuu)", ibus_serializable_serialize(IBUS_SERIALIZABLE(text)),
+                                                   cursor, anchor));
+        g_object_unref(text);
+      };
+      const guint chord = IBUS_CONTROL_MASK | IBUS_MOD1_MASK;
+      const auto press = [&](const std::string &arguments, const char *message) {
+        const auto before = launches().size();
+        require(key(IBUS_F7, chord), message);
+        require(key(IBUS_F7, chord), "add word shortcut repeat leaked to the application");
+        require(key(IBUS_F7, IBUS_RELEASE_MASK), "add word shortcut release leaked to the application");
+        require(wait_until([&] { return launches().size() == before + 1; }) &&
+                    launches().back() == expected + arguments,
+                message);
+      };
+      require(!key(IBUS_F7, chord | IBUS_SHIFT_MASK), "add word shortcut accepted extra Shift");
+      press("--scheme|quanpin|", "no surrounding text did not leave the selection to PRIMARY");
+      select("甲乙丙丁", 1, 3);
+      press("--scheme|quanpin|text=乙丙|", "selected text was not passed to the window");
+      select("甲乙丙丁", 3, 1);
+      press("--scheme|quanpin|text=乙丙|", "selection with the anchor after the cursor was not passed");
+      select("甲乙", 2, 2);
+      press("--scheme|quanpin|", "a collapsed selection did not leave the selection to PRIMARY");
+      // 组字中快捷键交给组字，不打开窗口。
+      const auto before = launches().size();
+      require(key(IBUS_n), "composition key was not consumed");
+      key(IBUS_F7, chord);
+      key(IBUS_F7, IBUS_RELEASE_MASK);
+      g_usleep(300000);
+      require(launches().size() == before, "add word shortcut opened the window while composing");
+      key(IBUS_Escape);
+      invoke("FocusOut");
+      finish();
+      std::cout << "IBus 选中文字造词快捷键、选区、方案与组字中放行通过\n";
+      return 0;
+    }
     if (argc == 3 && std::string(argv[2]) == "--voice-hotkey") {
       // 专项直接建立语音上下文；完整验收的候选面板断言仍由原入口执行。
       ibus_object_destroy(IBUS_OBJECT(engine));
@@ -617,6 +701,81 @@ int main(int argc, char **argv) {
       invoke("FocusOut");
       finish();
       std::cout << "IBus 自定义语音切换、修饰键、重复、松键与合成结果上屏通过\n";
+      return 0;
+    }
+    if (argc == 3 && std::string(argv[2]) == "--cloud-clipboard-hotkey") {
+      // #11677：打开云剪贴板的快捷键走真实 IBus 入口，面板由替身启动器记下路由；英文态同样生效，密码框里交给应用。
+      ibus_object_destroy(IBUS_OBJECT(engine));
+      g_object_unref(engine);
+      const auto panel_marker = root / "cloud-clipboard-launches.log";
+      const auto panel_launcher = root / "cloud-clipboard-launcher";
+      std::ofstream(panel_launcher)
+          << "#!/bin/sh\ncase \"$1\" in --route=*) route=${1#--route=} ;; *) route=\"unexpected: $*\" ;; esac\nprintf '%s\\n' \"$route\" >> \""
+          << panel_marker.string() << "\"\n";
+      std::filesystem::permissions(panel_launcher,
+                                   std::filesystem::perms::owner_read |
+                                       std::filesystem::perms::owner_write |
+                                       std::filesystem::perms::owner_exec,
+                                   std::filesystem::perm_options::replace);
+      g_setenv("MSIME_CLIENT_SETTINGS_COMMAND", panel_launcher.c_str(), TRUE);
+      const auto routes = [&] {
+        std::vector<std::string> found;
+        std::ifstream input(panel_marker);
+        for (std::string route; std::getline(input, route);) found.push_back(std::move(route));
+        return found;
+      };
+      const auto settle = [&] {
+        g_usleep(200000);
+        while (g_main_context_iteration(nullptr, FALSE)) {}
+      };
+      auto clipboard_options = options;
+      clipboard_options.erase("preferences_directory");
+      clipboard_options["preferences"]["ime_mode_scope"] = "app";
+      clipboard_options["preferences"]["default_ime_mode"] = "english";
+      clipboard_options["preferences"]["keybindings"]["open_cloud_clipboard"] = "Ctrl+Alt+KeyV";
+      msime_ibus_configure(clipboard_options.dump());
+      engine = create_engine();
+      seen = Observation{};
+      invoke("FocusIn");
+      const guint chord = IBUS_CONTROL_MASK | IBUS_MOD1_MASK;
+      require(!key(IBUS_v, chord | IBUS_SHIFT_MASK), "cloud clipboard shortcut accepted extra Shift");
+      require(!key(IBUS_v, IBUS_CONTROL_MASK), "cloud clipboard shortcut accepted a missing Alt");
+      require(key(IBUS_v, chord), "cloud clipboard shortcut was not consumed");
+      require(wait_until([&] { return routes().size() == 1; }) && routes().front() == "cloud-clipboard",
+              "cloud clipboard shortcut did not launch the cloud clipboard panel");
+      require(key(IBUS_v, chord), "cloud clipboard repeat was not consumed");
+      require(key(IBUS_v, chord | IBUS_RELEASE_MASK), "cloud clipboard release was not consumed");
+      settle();
+      require(routes().size() == 1, "cloud clipboard repeat launched the panel again");
+      require(key(IBUS_v, chord) && key(IBUS_v, chord | IBUS_RELEASE_MASK),
+              "a fresh cloud clipboard stroke was not consumed");
+      require(wait_until([&] { return routes().size() == 2; }), "a fresh stroke did not launch the panel");
+      invoke("Set", g_variant_new("(ssv)", "org.freedesktop.IBus.Engine", "ContentType",
+                                  g_variant_new("(uu)", IBUS_INPUT_PURPOSE_PASSWORD, 0)));
+      require(!key(IBUS_v, chord), "cloud clipboard shortcut was taken in a password field");
+      key(IBUS_v, chord | IBUS_RELEASE_MASK);
+      settle();
+      require(routes().size() == 2, "cloud clipboard panel launched from a password field");
+      invoke("FocusOut");
+      // 中文态正在输入时，和 macOS 一样先把组字上屏，再打开面板。
+      ibus_object_destroy(IBUS_OBJECT(engine));
+      g_object_unref(engine);
+      clipboard_options["preferences"]["default_ime_mode"] = "chinese";
+      msime_ibus_configure(clipboard_options.dump());
+      engine = create_engine();
+      seen = Observation{};
+      invoke("FocusIn");
+      phrase();
+      require(wait_until([&] { return !seen.preedit.empty(); }), "the phrase did not compose before the shortcut");
+      require(key(IBUS_v, chord) && key(IBUS_v, chord | IBUS_RELEASE_MASK),
+              "cloud clipboard shortcut was not consumed while composing");
+      require(wait_until([&] { return !seen.committed.empty() && seen.preedit.empty(); }),
+              "cloud clipboard shortcut did not commit the composition first");
+      require(wait_until([&] { return routes().size() == 3; }), "cloud clipboard shortcut did not open the panel while composing");
+      invoke("FocusOut");
+      g_unsetenv("MSIME_CLIENT_SETTINGS_COMMAND");
+      finish();
+      std::cout << "IBus 打开云剪贴板快捷键、修饰键、重复、松键、密码框与先上屏组字通过\n";
       return 0;
     }
 #if IBUS_CHECK_VERSION(1, 5, 27)
@@ -1427,6 +1586,83 @@ int main(int argc, char **argv) {
       invoke("Disable");
       finish();
       std::cout << "IBus Ctrl+Shift+J Japanese toggle, repeat, English modes and hot-reload passed\n";
+      return 0;
+    }
+    // 日语方案的成对标点：`[` `{` 按日文表出「」/『』，宿主补另一半后才退光标；`<` 不在日文表里，全角回退只上屏 ＜，不能把光标退到它前面。
+    if (argc == 3 && std::string(argv[2]) == "--japanese-paired") {
+      auto japanese_options = options;
+      japanese_options["preferences"]["scheme"] = "japanese";
+      japanese_options["preferences"]["character_width"] = "fullwidth";
+      ibus_object_destroy(IBUS_OBJECT(engine));
+      g_object_unref(engine);
+      msime_ibus_configure(japanese_options.dump());
+      engine = create_engine();
+      seen = Observation{};
+      invoke("FocusIn");
+      require(wait_until([&] { return seen.input_enabled; }), "Japanese paired test does not start enabled");
+      const auto caret_pair = [&](guint keyval) {
+        int press = 0;
+        int release = 0;
+        for (const auto &forwarded : seen.forwarded) {
+          if (forwarded.keyval != keyval) continue;
+          if ((forwarded.state & IBUS_RELEASE_MASK) != 0)
+            ++release;
+          else
+            ++press;
+        }
+        return press == 1 && release == 1;
+      };
+      for (const auto &[keyval, expected] : {
+               std::pair<guint, const char *>{'[', "「」"},
+               std::pair<guint, const char *>{'{', "『』"}}) {
+        invoke("Reset");
+        seen.committed.clear();
+        seen.forwarded.clear();
+        require(key(keyval), "Japanese paired key was not consumed");
+        require(wait_until([&] {
+                  return seen.committed == expected && caret_pair(IBUS_Left);
+                }),
+                ("Japanese pair or caret mismatch: committed=[" + seen.committed + "]").c_str());
+      }
+      const auto editor_holds = [&](const char *value, guint cursor) {
+        auto text = ibus_text_new_from_string(value);
+        g_object_ref_sink(text);
+        invoke("SetSurroundingText",
+               g_variant_new("(vuu)", ibus_serializable_serialize(IBUS_SERIALIZABLE(text)),
+                             cursor, cursor));
+        g_object_unref(text);
+      };
+      for (const auto &[open_key, close_key] : {
+               std::pair<guint, guint>{'[', ']'}, std::pair<guint, guint>{'{', '}'}}) {
+        invoke("Reset");
+        seen.committed.clear();
+        seen.forwarded.clear();
+        require(key(open_key) && wait_until([&] { return caret_pair(IBUS_Left); }),
+                "Japanese pair was not inserted before the closing key");
+        const auto committed_pair = seen.committed;
+        // 宿主退光标后文档里是完整一对，光标夹在中间；跨过右半要先看到文档里的右半。
+        editor_holds(committed_pair.c_str(), 1);
+        seen.forwarded.clear();
+        require(key(close_key) && wait_until([&] { return caret_pair(IBUS_Right); }),
+                "Japanese closing key did not step over the paired mark");
+        require(seen.committed == committed_pair,
+                "Japanese closing key inserted another mark instead of stepping over");
+      }
+      invoke("Reset");
+      seen.committed.clear();
+      seen.forwarded.clear();
+      require(key('<'), "Unmapped Japanese punctuation key was not consumed");
+      require(wait_until([&] { return seen.committed == "＜"; }),
+              ("Fullwidth fallback did not commit ＜: committed=[" + seen.committed + "]").c_str());
+      for (int attempt = 0; attempt < 20; ++attempt) {
+        while (g_main_context_iteration(nullptr, FALSE)) {}
+        g_usleep(1000);
+      }
+      require(seen.forwarded.empty(),
+              "Unpaired fullwidth punctuation moved the caret before the committed mark");
+      invoke("Disable");
+      finish();
+      std::cout << "IBus Japanese paired punctuation and caret forwarding passed\n";
       return 0;
     }
     // 拆字反查在桌面默认关：偏好里没有这个键时 Shift+C 留给应用。从快捷模式菜单打开后 Shift+C 进入，跟在部件后面的 ' 由 Engine 列进 spelling_symbols，IBus 把它当字符交给 Engine 当部件分隔符；空格上屏首行。再关掉又交给应用。
@@ -4271,12 +4507,18 @@ int main(int argc, char **argv) {
         key(IBUS_minus) && seen.preedit == "ー" && seen.candidates.size() == 2 &&
             seen.candidates[0] == "ー" && seen.candidates[1] == "-",
         "Bare Japanese minus did not offer long-vowel and hyphen candidates");
-    const bool settled_commit_8 = key(IBUS_equal);
+    invoke("Reset");
+    // 日语只把 - 留给长音；开着「减号/等号翻页」（默认）时 = 翻到下一页，不提交候选（#12004）。
+    require(key('k') && key('o') && key('u') && seen.lookup_visible,
+            "Japanese kou did not open candidates");
+    const auto japanese_first_page = seen.candidates;
+    const auto japanese_reading = seen.preedit;
+    const bool settled_equal_page = key(IBUS_equal);
     settle_lookup();
-    require(settled_commit_8 && seen.committed == japanese_commit + "ー=" &&
-                !seen.preedit_visible && !seen.lookup_visible,
-            "Japanese equal key paged candidates instead of committing "
-            "punctuation");
+    require(settled_equal_page && seen.candidates != japanese_first_page &&
+                seen.preedit == japanese_reading && seen.lookup_visible &&
+                seen.committed == japanese_commit,
+            "Japanese equal key did not page candidates with minus/equal paging on");
     invoke("Reset");
     invoke("PropertyActivate",
            g_variant_new("(su)", "Scheme/Chinese", PROP_STATE_CHECKED));
@@ -4705,7 +4947,7 @@ int main(int argc, char **argv) {
                   .c_str());
     }
     invoke("Reset");
-    // Right-click is the Windows context menu, which changes nothing until an action is picked. IBus has no per-candidate menu, so the click leaves the user dictionary alone and points at the 候选操作 menu instead of pinning. The old pin raised the row's weight, so a dictionary row paged past the top would have come first on the retyped page.
+    // Right-click is the Windows context menu, which changes nothing until an action is picked. IBus has no per-candidate menu; without the GNOME extension or an X connection (as here) the menu cannot open, so the click leaves the user dictionary alone and the auxiliary line lists the candidate maintenance shortcuts instead of pinning. The old pin raised the row's weight, so a dictionary row paged past the top would have come first on the retyped page.
     {
       phrase();
       const auto baseline = seen.candidates;
@@ -4717,7 +4959,7 @@ int main(int argc, char **argv) {
       invoke("CandidateClicked", g_variant_new("(uuu)", static_cast<guint>(target), 3, 0));
       require(seen.candidates == page_before && seen.committed == committed_before &&
                   seen.preedit == "nihao" && seen.lookup_visible &&
-                  seen.auxiliary.find("候选操作") != std::string::npos,
+                  seen.auxiliary == msime::linux_host::candidate_maintenance_shortcut_hint,
               ("Right-click changed the composition or showed no menu hint: aux=[" +
                seen.auxiliary + "]")
                   .c_str());

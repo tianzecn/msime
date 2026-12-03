@@ -378,10 +378,10 @@ fn capabilities_describe_each_host() {
     ] {
         assert!(!HostCapabilities::for_platform(platform).japanese_toggle_shortcut);
     }
-    // 中日英循环目前只有 macOS 接上：Windows 的 TIP 和 Server 之间还要新开一条协议，Linux 的两个引擎各自处理切换。
+    // 中日英循环接上了 macOS 和 Windows（Windows 经 TIP 与 Server 之间的 TrilingualCycle 请求换方案）；Linux 的两个引擎各自处理切换，还没接。
     assert!(HostCapabilities::for_platform(HostPlatform::Macos).trilingual_cycle);
+    assert!(HostCapabilities::for_platform(HostPlatform::Windows).trilingual_cycle);
     for platform in [
-        HostPlatform::Windows,
         HostPlatform::Linux,
         HostPlatform::Android,
         HostPlatform::Ios,
@@ -1336,4 +1336,46 @@ fn custom_helpcode_trigger_is_offered_by_hosts_that_route_spelling_symbols() {
             "{platform:?}"
         );
     }
+}
+
+#[test]
+fn candidate_maintenance_shortcuts_follow_the_ibus_host_report() {
+    // 只有 Linux 的 iBus 宿主实现了这四键；平台本身不声明，Fcitx5 宿主的报告也不打开它。
+    for platform in [
+        HostPlatform::Linux,
+        HostPlatform::Macos,
+        HostPlatform::Windows,
+        HostPlatform::Android,
+        HostPlatform::Ios,
+        HostPlatform::Harmony,
+    ] {
+        assert!(
+            !HostCapabilities::for_platform(platform).candidate_maintenance_shortcuts,
+            "{platform:?}"
+        );
+    }
+    // platforms/linux 的 candidate_panel_status_document("ibus", ...) 写出的两种行。
+    for document in [
+        "{\"host\":\"ibus\",\"limit\":\"gnome_shell\"}\n",
+        "{\"host\":\"ibus\",\"limit\":null}\n",
+    ] {
+        assert!(linux_ibus_host(document), "{document}");
+    }
+    for document in [
+        "{\"host\":\"fcitx5\",\"limit\":null,\"renderer\":\"native_canvas\"}\n",
+        r#"{"host":"fcitx5","limit":"kimpanel"}"#,
+        r#"{"limit":null}"#,
+        r#"{"host":7}"#,
+        "not json",
+        "",
+    ] {
+        assert!(!linux_ibus_host(document), "{document}");
+    }
+    let mut linux = HostCapabilities::for_platform(HostPlatform::Linux);
+    linux.apply_linux_ibus_host();
+    assert!(linux.candidate_maintenance_shortcuts);
+    let mut windows = HostCapabilities::for_platform(HostPlatform::Windows);
+    let before = windows.clone();
+    windows.apply_linux_ibus_host();
+    assert_eq!(windows, before);
 }

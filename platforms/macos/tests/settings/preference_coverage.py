@@ -20,6 +20,8 @@ name, because macOS reads a nested item through an Objective-C accessor or the s
 (`AppearancePreferences.mm`'s `merged[@"voice_input"]`) and never spells the Rust `struct.field` path. An
 exempt top-level struct is not descended into: the entry already explains the whole block.
 
+原生设置窗口（`shared/settings-ui`，输入菜单的「更多设置…」）不在扫描范围内：它只替输入法写偏好，设置页能存一个字段，正是这道检查不能当成宿主在读它的情形。
+
 Two deliberate limits, both narrower than "the name appears somewhere":
 
 - 文档注释提到偏好不等于实际读取。`ffi/host.rs` 曾只在说明中提到
@@ -45,6 +47,7 @@ NOT_APPLICABLE = {
     "input_mode_corner_hud": "仅 Linux 的 IBus 与 Fcitx5 在无法定位光标时使用屏幕角落徽章；共享设置页只在 Linux 显示此项，macOS 没有对应角落提示",
     "input_mode_focus_hud": "仅 Linux 的 IBus 与 Fcitx5 在聚焦输入框时显示模式提示；共享设置页只在 Linux 显示此项，macOS 没有聚焦提示入口",
     "settings_theme": "the settings application's own appearance; the input method has no window to theme",
+    "update_auto_download": "设置应用自己的后台更新开关：开关在原生设置窗口的「更新」组（`shared/settings-ui/pages/UpdatesPage.swift`，不在扫描范围内），由 `apps/desktop/src-tauri/src/update_check.rs` 的 `sync_macos_background_updates` 交给 `crates/host-macos` 里设置进程的 Sparkle 更新器；输入法进程不检查也不下载更新，所以宿主源码里读不到它",
     # macOS 的这些界面一律跟随颜色模式（HostCapabilities 的 surface_themes_follow），设置页不给这几行；固定明暗的主题由 InputController 钉住传给面板的 `theme`。
     "toolbar_theme": "the floating toolbar and the mode badge follow the colour mode on macOS (surface_themes_follow)",
     "menu_theme": "the input menu and the candidate context menu follow the colour mode on macOS (surface_themes_follow)",
@@ -64,6 +67,7 @@ NOT_APPLICABLE = {
     "android_text_trackpad": "仅 Android 原生文本编辑页提供触控板、长按打开、点击选区和放大镜；macOS 使用系统文本编辑与物理键盘，共享设置页不提供此项",
     "touch_japanese_toggle_input": "仅 Android 原生日语九键支持连点循环；macOS 使用物理键盘罗马字输入，共享设置页不提供此开关",
     "touch_quick_punctuation_symbols": "仅 iOS 原生触屏键盘提供自定义快捷符号；macOS 屏幕键盘不读取此列表，共享设置页不提供此项",
+    "touch_return_to_letters_symbols": "仅 iOS 原生触屏键盘在「符」「#+=」页上读它（输入这些符号后回到字母键盘）；macOS 屏幕键盘没有这些符号页，共享设置页不提供此项",
     "touch_number_keypad_order": "the touch keyboard's nine-key digit layer",
     "touch_text_edit_button_order": "仅 Android 原生文本编辑面板读取侧边动作的排序；macOS 不提供此面板，共享设置页也不显示排序入口",
     "touch_twenty_six_key_number_layout": "the touch keyboard's 26-key digit layer",
@@ -91,6 +95,7 @@ NOT_APPLICABLE = {
     "next_word_prediction_buttons": "只有触屏键盘在上屏后联想的候选栏右端画关闭键与展开键；macOS 的联想画在普通候选窗里，Esc 关闭、点选上屏，没有这两个键可放，共享设置页桌面输入页的「上屏后联想」不列出这一行（`showButtons={false}`）",
     "game_compatibility": "Windows TSF only: whether the TIP skips ITfUIElementMgr for games that declare UI-less and draw nothing; macOS has no UI-less host contract",
     "candidate_cloud_badge": "仅 Windows 原生候选窗消费云候选来源角标开关；macOS 候选窗在本 issue 范围内继续固定显示云来源徽标，macOS 设置页不提供这一项",
+    "inline_preedit_fallback": "仅 Linux Fcitx5 在应用不支持行内预编辑时把编码代画到候选面板；macOS 的 IMK 客户端都接受标记文本，没有这种回退，共享设置页只在 Linux 显示此项",
     "show_candidate_preedit_area": "仅 Windows 候选窗使用的首行区域开关；macOS 候选窗的预编辑区域版式固定，不提供此设置入口，也不读取该字段",
     # 下面几条是嵌套子字段。父结构整体不适用时门禁不下降，所以这里列出的是父结构仍在 macOS 被读、但这一项本身不读的字段。
     "keybindings.switch_language_ctrl_space": "Ctrl+Space 换语言只在 Linux 提供：共享设置页按 `linux` 决定是否写这个字段（`packages/ui/src/settings/input-mode-shortcuts-model.ts` 的 `languageSwitchPatch`），macOS 走 Ctrl+Alt+Space 与 Caps Lock，不读这一项",

@@ -26,6 +26,7 @@
 #import "../core/ClientDictionaryRuntime.h"
 #import "../settings/AppearancePreferences.h"
 #import "InputMenu.h"
+#import "../core/NativeSettingsLauncher.h"
 #import "../settings/PreferencesWindowController.h"
 #import "../core/DesktopSettingsLauncher.h"
 #import "../core/DesktopInputSession.h"
@@ -37,6 +38,7 @@
 #import "../voice/VoiceDeactivation.h"
 #import "../voice/HTTPVoiceRequest.h"
 #import "../voice/VoiceHoldShortcut.h"
+#import "../core/LeftOptionHold.h"
 #import "../voice/GlobalVoiceCoordinator.h"
 #import "../voice/GlobalVoiceScopeMenu.h"
 #import "../voice/DoubaoVoiceRequest.h"
@@ -1459,9 +1461,22 @@ static msime::input::PunctuationMarks MSIMEViewPunctuationMarks(NSDictionary *vi
     if (![marks isKindOfClass:NSDictionary.class]) return {};
     NSString *quotes = [marks[@"quotes"] isKindOfClass:NSString.class] ? marks[@"quotes"] : @"";
     NSString *brackets = [marks[@"brackets"] isKindOfClass:NSString.class] ? marks[@"brackets"] : @"";
+    std::string preserved;
+    NSArray *keys = [marks[@"preserve_english_punctuation"] isKindOfClass:NSArray.class] ? marks[@"preserve_english_punctuation"] : nil;
+    for (id key in keys)
+        if ([key isKindOfClass:NSString.class] && [key length] == 1 && [key characterAtIndex:0] < 0x80)
+            preserved.push_back((char)[key characterAtIndex:0]);
     return msime::input::punctuation_marks_from_view(quotes.UTF8String, brackets.UTF8String,
         ![marks[@"enumeration_comma_backslash"] isEqual:@NO],
-        [marks[@"enumeration_comma_slash"] isEqual:@YES]);
+        [marks[@"enumeration_comma_slash"] isEqual:@YES], preserved);
+}
+// 设成保留英文的键（View 的 preserve_english_punctuation，契约第 7 版）在中文标点下是普通字符：宿主不把 `{` `}` 拦成「」，不补全、不跨过，智能标点也不碰它。日文标点表不看这个集合。
+static BOOL MSIMEPreservesEnglishKey(NSDictionary *view, unichar key) {
+    if (key >= 0x80) return NO;
+    if ([view isKindOfClass:NSDictionary.class] &&
+        (MSIMEViewScheme(view) == msime::mac::scheme::Japanese || [view[@"local_mode"] isEqual:@"temporary_japanese"]))
+        return NO;
+    return MSIMEViewPunctuationMarks(view).preserves_english((char)key);
 }
 // `、` 的 ASCII 孪生按出的键算：`/` 出的顿号转回 `/`，`\` 出的转回 `\`——哪个键开着才算数，与直角引号 `MSIMEKeyProducesCornerQuote` 同一条「按出的键算」规则。
 static BOOL MSIMEKeyProducesEnumerationComma(unichar key, unichar mark,
@@ -2011,7 +2026,7 @@ static NSImage *MSIMECandidateLogoImage() {
     NSTimer *_editableShiftMouseTimer;
     // 上屏后联想显示期间的全局鼠标监视器。IMK 在没有预编辑时不报告光标移动，用户在文档里点到别处只能从这里发现。
     id _predictionMouseMonitor;
-    // 联想出现时客户端报告的选区，_predictionSelectionKnown 为 NO 表示应用不报告或还没记下。之后对不上就是光标被挪走了，见 predictionCaretMoved。
+    // 联想出现时客户端报告的选区，_predictionSelectionKnown 为 NO 表示应用不报告或还没记下。之后对不上就是光标被挪走了，见 predictionCaretMoved；只在按键之外比较（点击、松开 Command），按键时不读客户端。
     NSRange _predictionSelection;
     BOOL _predictionSelectionKnown;
     // 单按 Caps Lock 切换中英文：大写锁定打开的那一刻布防，轮询到松开时认定是轻点还是长按。
@@ -2028,6 +2043,13 @@ static NSImage *MSIMECandidateLogoImage() {
     BOOL _capsLockTapReleasedSawStaleCapsLock;
     // 收到关闭边沿后，下一次打开边沿是新的物理按键；关闭边沿本身仍需把旧标记留给紧随其后的字母事件。
     BOOL _capsLockTapReleasedSawExplicitOff;
+    // 打开 `keybindings.shift_tap_uppercase_english` 后单按 Shift 从中文切到英文时为真，英文状态下的 a–z 输出大写；任何其它改变中英文的入口都清掉它。
+    BOOL _uppercaseEnglishMode;
+    // 长按左 Option 打开表情与符号面板（#11859）：手势判定、到期计时器和按住期间的鼠标监视器。
+    MSIMELeftOptionHold _leftOptionHold;
+    NSTimer *_leftOptionHoldTimer;
+    id _leftOptionHoldLocalMouseMonitor;
+    id _leftOptionHoldGlobalMouseMonitor;
     MSIMEVoiceHoldShortcut _voiceHoldShortcut;
     // 按住期间轮询修饰键状态的计时器（syncVoiceHoldPoll）；按住结束就停。
     NSTimer *_voiceHoldPollTimer;
@@ -2376,6 +2398,11 @@ static const char *MSIMESmartPunctuationScalarClass(uint32_t scalar) {
     }
     const BOOL gestures = [self schemeAllowsSmartPunctuationGestures];
     if (!MSIMESmartPunctuationKey(character)) return NO;
+    // 保留英文的 , . : 本来就是 ASCII：不经智能标点路线，也不武装连按转中文。
+    if (MSIMEPreservesEnglishKey(_view, character)) {
+        [self resetSmartPunctuationState];
+        return NO;
+    }
     // Expression mode's decimal point is part of the number being typed, not a mark to convert.
     if (MSIMESpellingSymbol(_view, character)) {
         [self logSmartPunctuationComposing:hasComposition source:"unread" preceding:0 decision:"spelling"];
@@ -2782,12 +2809,9 @@ void MSIMERecordGlobalVoiceCommit(NSString *text) {
     if (_appearance.traditionalOutput && MSIMEScriptConversionApplies(_view))
         sense = MSIMEChineseOutputString(sense, YES, _appearance.traditionalChineseVariant);
     [self discardGlossSensePage];
-    [(id<MSIMETextClient>)sender insertText:sense replacementRange:NSMakeRange(NSNotFound, NSNotFound)];
     // The sense is the output; what was being composed goes away rather than following it out.
     // 文字是宿主自己写进文档的，用 MSIME_CANCEL_AFTER_HOST_COMMIT 丢弃组字：对会话同 MSIME_CANCEL，生命周期里结束原因记 HostCommit。
-    NSDictionary *cancelled = _session ? [_session command:MSIME_CANCEL_AFTER_HOST_COMMIT error:nil] : nil;
-    if (cancelled) [self apply:cancelled];
-    else [self renderCandidates];
+    [self insertHostCommit:sense discardingCompositionForClient:sender];
     return YES;
 }
 
@@ -3095,14 +3119,14 @@ void MSIMERecordGlobalVoiceCommit(NSString *text) {
                 [self closeExpandedCandidates];
                 return YES;
             default: {
-                // 字符翻页键（- =、[ ]、, .）按「翻页方式」里打开的那几组；它们是拼写输入（表达式模式）、临时日文的 - =，或被以词定字占用时不算翻页，和普通候选窗的判断一致。
+                // 字符翻页键（- =、[ ]、, .）按「翻页方式」里打开的那几组；它们是拼写输入（表达式模式）、日语的长音 -，或被以词定字占用时不算翻页，和普通候选窗的判断一致。
                 const int direction = msime::mac::PhysicalCandidatePageDirection(event.keyCode);
                 NSString *binding = event.keyCode == 27 || event.keyCode == 24 ? @"minus_equal"
                                   : event.keyCode == 33 || event.keyCode == 30 ? @"brackets"
                                   : event.keyCode == 43 || event.keyCode == 47 ? @"comma_period" : nil;
-                const BOOL japaneseMinusEqual = msime::mac::IsJapaneseMinusEqualKey(
+                const BOOL japaneseLongVowel = msime::mac::IsJapaneseLongVowelKey(
                     MSIMEViewScheme(_view), [_view[@"local_mode"] isEqual:@"temporary_japanese"], event.keyCode, 0);
-                if (direction != 0 && binding && [_appearance navigationEnabled:binding] && !japaneseMinusEqual &&
+                if (direction != 0 && binding && [_appearance navigationEnabled:binding] && !japaneseLongVowel &&
                     !MSIMESpellingSymbolString(_view, event.charactersIgnoringModifiers) && ![self wordCharacterClaimsEvent:event])
                     move = direction < 0 ? msime::candidate::ExpandedGridMove::PageUp : msime::candidate::ExpandedGridMove::PageDown;
                 break;
@@ -3153,7 +3177,6 @@ void MSIMERecordGlobalVoiceCommit(NSString *text) {
     // Inserted text follows the traditional-output switch like every other commit (the reference's CandidateTextForOutput); Latin and kana glosses pass through unchanged.
     if (_appearance.traditionalOutput && MSIMEScriptConversionApplies(_view))
         gloss = MSIMEChineseOutputString(gloss, YES, _appearance.traditionalChineseVariant);
-    [(id<MSIMETextClient>)sender insertText:gloss replacementRange:NSMakeRange(NSNotFound, NSNotFound)];
     _armedGlossColumn = 0;
     // The gloss is what the user asked for, so the composition goes away rather than being
     // committed after it: finishing commits the highlighted candidate too, which put the Chinese
@@ -3163,9 +3186,25 @@ void MSIMERecordGlobalVoiceCommit(NSString *text) {
     // The reference commits the sense and clears its state, and the Linux hosts follow it with an
     // explicit MSIME_CANCEL after committing the text.
     // 这里用 MSIME_CANCEL_AFTER_HOST_COMMIT：对会话同 MSIME_CANCEL，生命周期里结束原因记 HostCommit，而不是用户取消。
-    NSDictionary *cancelled = [_session command:MSIME_CANCEL_AFTER_HOST_COMMIT error:nil];
-    if (cancelled) [self apply:cancelled];
+    [self insertHostCommit:gloss discardingCompositionForClient:sender];
     return YES;
+}
+
+// 宿主自己把 `text` 写进文档、丢掉组字（释义列、释义页），会话的结束原因记 HostCommit。
+//
+// 先让会话丢掉组字、收起候选窗，再写文档（#11517）。insertText: 是对客户端的同步调用，IMK 会在里面处理已经排着的下一个键；以前写文档时会话还留着这段组字，下一个字母接进了它，随后的取消又把它连同这个字母一起丢掉，空格则把旧组字的首选也上屏。现在下一个键到的是空着的会话和收起的候选窗；它在回调里写下的组字比这次取消新，取消的视图不再写回。
+- (void)insertHostCommit:(NSString *)text discardingCompositionForClient:(id)sender {
+    NSDictionary *cancelled = _session ? [_session command:MSIME_CANCEL_AFTER_HOST_COMMIT error:nil] : nil;
+    if ([cancelled[@"view"] isKindOfClass:NSDictionary.class]) {
+        _view = cancelled[@"view"];
+        [self renderCandidates];
+    }
+    // _clientHasMarkedText 留着不清：有的客户端在 insertText: 返回后仍保留原来的标记文字，随后 apply: 取消的视图要靠它再写一次空的标记文字把旧组字擦掉，和以前先写文档、再取消时一样。回调里的新组字写标记文字前自己记下这个标志。
+    const uint64_t sequence = _applySequence;
+    [(id<MSIMETextClient>)sender insertText:text replacementRange:NSMakeRange(NSNotFound, NSNotFound)];
+    if (sequence != _applySequence || sender != _activeClient) return;
+    if (cancelled) [self apply:cancelled];
+    else [self renderCandidates];
 }
 
 - (BOOL)commitHighlightedGlossColumn:(NSInteger)column client:(id)sender {
@@ -4421,7 +4460,7 @@ static const NSTimeInterval kPauseRerankSliceGap = 0.001;
         }
         // Same shape the cloud path applies — a transition carrying the refreshed view — so it
         // goes through the same method rather than a second way of updating the window.
-        // 延后的模型每一片都推进候选代次，文字没换位置（moved 为假）时也带着新 view：不收的话候选窗上画的还是旧代次的身份，空格和数字键照它选词时会被会话当成过期而吞掉。
+        // 延后的模型改变了候选视图时推进候选代次，文字没换位置（moved 为假）时也可能带着新 view：不收的话候选窗上画的还是旧代次的身份，空格和数字键照它选词时会被会话当成过期而吞掉。候选什么都没变时不带 view，画着的身份照旧有效。
         if (MSIMEStrictBoolean(started[@"moved"]) || [started[@"view"] isKindOfClass:NSDictionary.class]) [controller apply:started];
         // apply: 会重新排一次停顿计时；没解完的那一片要接着跑，用短间隔覆盖它。
         if ([started[@"status"] isEqual:@"continue"]) [controller scheduleSettledRerankAfter:kPauseRerankSliceGap];
@@ -4429,12 +4468,17 @@ static const NSTimeInterval kPauseRerankSliceGap = 0.001;
     [NSRunLoop.mainRunLoop addTimer:_settledTimer forMode:NSRunLoopCommonModes];
 }
 
-/// 上屏高亮项的键（空格、组字中的标点）交给会话之前调用：延后到停顿的逐键模型对当前组字的重解还没做完时，先当场做完、重画，再照新画出的高亮项上屏（host-api 的 `msime_client_finish_pause_rerank`）。不做的话，打完拼音马上按空格的人上屏的是不带模型的首选：2026-11-16 照这个宿主的空格回放 typing-chat-v1 test 的 220 段，打完立刻上屏只对 140 段，等重解完再上屏对 186 段。已经解完、没挂延后的模型或没有组字时立即返回。数字键和点选照用户看到的那一行上屏，不走这里。
-- (void)finishPauseRerankBeforeCommit {
-    if (!_session || !_activeClient || _focusPending || ![_view[@"editing_text"] length]) return;
+/// 上屏高亮项的键（空格、组字中的标点）交给会话之前调用：延后到停顿的逐键模型对当前组字的重解还没做完时，先当场做完，再照会话里新的高亮项上屏（host-api 的 `msime_client_finish_pause_rerank`）。不做的话，打完拼音马上按空格的人上屏的是不带模型的首选：2026-11-16 照这个宿主的空格回放 typing-chat-v1 test 的 220 段，打完立刻上屏只对 140 段，等重解完再上屏对 186 段。已经解完、没挂延后的模型或没有组字时立即返回 NO。数字键和点选照用户看到的那一行上屏，不走这里。
+///
+/// 做完的视图只记进 `_view`，不写标记文字、不重画候选窗，返回 YES 表示记了新视图，调用方随后的上屏会把文档和候选窗一起更新。写标记文字和重画时读光标都是对客户端的同步调用，IMK 会在里面处理下一个已经排着的键：先打 `nihao`、紧接着按空格和 `w`，`w` 会在空格交给会话之前进到组字里，上屏的是 `nihaow` 的首选，顺序颠倒（#11517）。
+- (BOOL)finishPauseRerankBeforeCommit {
+    if (!_session || !_activeClient || _focusPending || ![_view[@"editing_text"] length]) return NO;
     NSDictionary *finished = [_session finishPauseRerankWithError:nil];
     [self notePauseRerankReply:finished session:_session];
-    if ([finished[@"view"] isKindOfClass:NSDictionary.class]) [self apply:finished];
+    NSDictionary *view = finished[@"view"];
+    if (![view isKindOfClass:NSDictionary.class]) return NO;
+    _view = view;
+    return YES;
 }
 
 - (void)synchronizeCloudCandidates {
@@ -5161,6 +5205,7 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
     translations.target = self;
     translations.state = _appearance.candidateTranslations ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:translations];
+    [self addQuickPhrasePriorityToMenu:menu];
     [menu addItem:NSMenuItem.separatorItem];
     // The scheme and the theme are each one choice out of several, so each is a submenu whose row names the current one, the way the system lists an input source's modes. As a radio list under a header the scheme alone took six rows.
     NSString *currentSchemeTitle = nil;
@@ -5233,6 +5278,10 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
     NSMenuItem *settings = [[NSMenuItem alloc] initWithTitle:[MSIMEEditionDisplayName() stringByAppendingString:@"设置…"] action:@selector(showAppearance:) keyEquivalent:@""];
     settings.target = self;
     [menu addItem:settings];
+    // 原生设置窗口（shared/settings-ui）放着设置应用里还没有的设置，迁移期两个设置界面并存；它在独立进程里，见 NativeSettingsLauncher.h。
+    NSMenuItem *nativeSettings = [[NSMenuItem alloc] initWithTitle:@"更多设置…" action:@selector(showNativeSettings:) keyEquivalent:@""];
+    nativeSettings.target = self;
+    [menu addItem:nativeSettings];
     // The reference tray menu ends with 关于, which opens the settings window on its about page. One row does not make the menu too tall, and without it the version and licence notices are only reachable by knowing to open settings and scroll to the last page.
     NSMenuItem *about = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"关于%@…", MSIMEEditionDisplayName()] action:@selector(showAbout:) keyEquivalent:@""];
     about.target = self;
@@ -5318,6 +5367,10 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
 }
 - (void)showEmoji:(id)sender {
     (void)sender;
+    [self presentEmojiPanelCommittingComposition:NO];
+}
+// Returns whether the panel started opening. With commit, the composition is committed once the panel is known to have a target and before it opens, so the long-press gesture (#11859) never strands a preedit behind the panel nor commits it for a panel that does not open.
+- (BOOL)presentEmojiPanelCommittingComposition:(BOOL)commit {
     Class bridge = NSClassFromString(@"MSIMEBackendWindowBridge");
     id shared = [bridge respondsToSelector:@selector(shared)] ? [bridge performSelector:@selector(shared)] : nil;
     NSDictionary *options = [self runtimeOptions];
@@ -5325,11 +5378,18 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
     // can be alive before that bridge is loaded (or while the desktop bundle
     // is being repaired). Keep the macOS character viewer as a useful,
     // platform-native fallback instead of silently dropping the menu action.
-    if (![shared respondsToSelector:@selector(showEmojiWithOptions:selectionAttempt:)]) {
-        [self showSystemCharacterPalette];
-        return;
+    const BOOL sharedPanel = [shared respondsToSelector:@selector(showEmojiWithOptions:selectionAttempt:)];
+    if (sharedPanel && ![self sharedTextToolApplication]) return NO;
+    if (commit && _session && _activeClient) {
+        NSDictionary *finished = [_session command:MSIME_FINISH_COMPOSITION error:nil];
+        if (!finished) return NO;
+        [self apply:finished];
     }
-    [self showSharedTextTool:@"emoji" options:options bridge:shared];
+    if (!sharedPanel) {
+        [self showSystemCharacterPalette];
+        return YES;
+    }
+    return [self showSharedTextTool:@"emoji" options:options bridge:shared];
 }
 - (void)showVoicePanel {
     if (MSIMEGlobalVoiceHost().toggleCurrent && MSIMEGlobalVoiceHost().toggleCurrent()) return;
@@ -5421,10 +5481,17 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
             [session authorizePID:peer.processIdentifier stillValid:^BOOL { return !peer.terminated; }];
         }, fallback);
 }
-- (void)showSharedTextTool:(NSString *)route options:(NSDictionary *)options bridge:(id)shared {
+// The frontmost application a shared text tool would type into, or nil when the focused client is not in front (our own window, or a client left behind by an activation).
+- (NSRunningApplication *)sharedTextToolApplication {
     NSRunningApplication *application = NSWorkspace.sharedWorkspace.frontmostApplication;
-    if (!_activeClient || !application || application.processIdentifier == NSProcessInfo.processInfo.processIdentifier) return;
-    if (!MSIMEToolApplicationMatches([(id<IMKTextInput>)_activeClient bundleIdentifier], application.bundleIdentifier)) return;
+    if (!_activeClient || !application || application.processIdentifier == NSProcessInfo.processInfo.processIdentifier) return nil;
+    if (!MSIMEToolApplicationMatches([(id<IMKTextInput>)_activeClient bundleIdentifier], application.bundleIdentifier)) return nil;
+    return application;
+}
+// Returns whether the tool started opening; NO when there is no client in front to type into.
+- (BOOL)showSharedTextTool:(NSString *)route options:(NSDictionary *)options bridge:(id)shared {
+    NSRunningApplication *application = [self sharedTextToolApplication];
+    if (!application) return NO;
     [_desktopInputSession stop];
     _desktopInputSession = nil;
     if (_desktopEmojiCompletion) { _desktopEmojiCompletion(NO); _desktopEmojiCompletion = nil; }
@@ -5488,15 +5555,16 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
             [shared performSelector:@selector(showHandwritingWithSelectionAttempt:) withObject:selection];
         else [shared performSelector:@selector(showEmojiWithOptions:selectionAttempt:) withObject:options withObject:selection];
     };
-    if (!inputSession) { fallback(); return; }
+    if (!inputSession) { fallback(); return YES; }
     if ([route isEqualToString:@"cloud-clipboard"]) {
         MSIMEOpenDesktopCloudClipboardWithInput(MSIMERuntimeOptionsPath(), NSWorkspace.sharedWorkspace, inputSession, fallback);
-        return;
+        return YES;
     }
     MSIMEOpenDesktopRouteWithContext(route, MSIMERuntimeOptionsPath(), inputSession.launchEnvironment,
         NSWorkspace.sharedWorkspace, ^(NSRunningApplication *peer) {
             [inputSession authorizePID:peer.processIdentifier stillValid:^BOOL { return !peer.terminated; }];
         }, fallback);
+    return YES;
 }
 - (void)showScreenKeyboard:(id)sender {
     (void)sender;
@@ -5523,6 +5591,8 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
     return YES;
 }
 #include "InputControllerQuickPhrase.inc"
+#include "InputControllerAddSelectedWord.inc"
+#include "InputControllerCloudClipboardHotkey.inc"
 
 - (BOOL)synchronizeManagedEnglishMode {
     if ([self quickPhraseModeActive]) return YES;
@@ -5534,6 +5604,8 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
 }
 - (void)setEnglishInputMode:(BOOL)enabled showHUD:(BOOL)showHUD {
     [self ensureAppearance];
+    // 菜单、系统输入源报告、应用规则等入口都经过这里，进出英文都回到普通英文；单按 Shift 在切换完成后再按需打开大写。
+    _uppercaseEnglishMode = NO;
     if (enabled) [MSIMEInputSessionRecoveryPanel dismissForDelegate:self];
     const BOOL changed = _appearance.englishMode != enabled;
     if (changed && _managedEnglishComposition && ![self setManagedEnglishEnabled:NO]) return;
@@ -5612,9 +5684,10 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
         const auto light = [_appearance toolbarSkinForDark:NO];
         const auto dark = [_appearance toolbarSkinForDark:YES];
         MSIMEInputModeHUDPanel *hud = [MSIMEInputModeHUDPanel sharedPanel];
+        // 文字颜色不具名，换皮肤后才替换得进 `NSTextField`（#11869，见 `MSIMEInputModeHUDTextColor`）；底色和边框走图层颜色，不受同名判等影响。
         [hud setSurfaceColor:MSIMEThemedSkinColor(@"MSIMEInputModeHUDSurface", light.surface, dark.surface)
                  borderColor:MSIMEThemedSkinColor(@"MSIMEInputModeHUDBorder", light.border, dark.border)
-                   textColor:MSIMEThemedSkinColor(@"MSIMEInputModeHUDText", light.text, dark.text)];
+                   textColor:MSIMEInputModeHUDTextColor(SkinColor(light.text), SkinColor(dark.text))];
         [hud applySizingPreferences:@{@"show_app_logo": @(_appearance.showsAppLogo)}];
         [hud showText:text announcement:announcement nearCaretRect:caret];
     }
@@ -5708,7 +5781,19 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
         MSIMEInputController *controller = weakSelf;
         if (!controller || controller->_inputModeActivationGeneration != generation ||
             controller->_activeClient != client || MSIMEFocusedController != controller) return;
-        if (!MSIMERecordRestoredSystemInputMode(MSIMESharedSystemInputModeState(), [controller selectedSystemInputModeID])) return;
+        MSIMESystemInputModeState &state = MSIMESharedSystemInputModeState();
+        NSString *selected = [controller selectedSystemInputModeID];
+        // 校准记下的入口还没有哪份报告处理过：用户从别的输入源直接选了「五」时，激活常常先于系统的报告，校准把「五」记成当前入口，随后的报告就成了重复、被忽略，方案留在全拼，同步还把菜单栏选回全拼的「中」，只有到设置里点五笔才生效。所以这时方案按报告的规则走（schemeForSelectedInputMode:switchedIn:）：回到离开时的入口、只加了一个中文入口（#11911）照旧不改。中英状态仍按激活时算出的起点，switchedIn 不清，系统恢复输入源的那段时间也不改方案（MSIMESystemInputModeState）。
+        const BOOL unreported = MSIMEIsInputModeID(selected) && ![selected isEqualToString:state.current] &&
+            !MSIMESystemInputModeRestoring(state, NSProcessInfo.processInfo.systemUptime);
+        if (!MSIMERecordRestoredSystemInputMode(state, selected)) return;
+        if (unreported) {
+            NSString *target = [controller schemeForSelectedInputMode:selected switchedIn:state.switchedIn];
+            msime_macos_diagnostic_writef("input_mode_activation mode=%s scheme=%s target=%s switched_in=%d left=%s", selected.pathExtension.UTF8String ?: "",
+                                          controller->_appearance.inputScheme.UTF8String ?: "", target.UTF8String ?: "-", state.switchedIn ? 1 : 0,
+                                          state.left ? state.left.pathExtension.UTF8String : "-");
+            [controller switchToSelectedInputModeScheme:target];
+        }
         [controller syncSystemInputModeForClient:client];
     });
 }
@@ -5739,8 +5824,11 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
     MSIMESystemInputModeState &state = MSIMESharedSystemInputModeState();
     const BOOL englishToChineseModeSwitchPending = _englishToChineseModeSwitchPending;
     // 切进水杉后的第一次采纳要在清掉标记之前读到它：切回时系统把用户送回离开时的 中，不是用户在水杉里越过 双 选了 中（#10199，见 MSIMESystemInputModeState 的 switchedIn 和 left）。只看 current 是否为空不够，激活校准和随后选回 双 都会先写 current。
-    const BOOL switchedIn = state.switchedIn;
-    const BOOL restoring = MSIMESystemInputModeRestoring(state, NSProcessInfo.processInfo.systemUptime);
+    // 切进后已经按过键、但切进时的报告迟到了，仍按切进处理（#11391，见 MSIMESystemInputModeState 的 switchInLateUntil）。英文切回中文的回执只看原始标记：那是在水杉里按 Shift 之后的事，不是切进。
+    const double now = NSProcessInfo.processInfo.systemUptime;
+    const BOOL switchInHandled = !state.switchedIn;
+    const BOOL switchedIn = MSIMESystemInputModeSwitchedIn(state, now);
+    const BOOL restoring = MSIMESystemInputModeRestoring(state, now);
     if (!MSIMEAdoptReportedInputMode(state, value)) {
         // 自己刚从英文切回中文时，系统也可能重复报告已经选中的模式；消费这次回执，免得下一次真正的「中」选择仍被保留。
         // 但控制器请求模式时同步回来的回报仍在 selecting 保护期内，不能抢先消费等待中的异步回执。
@@ -5762,39 +5850,25 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
         [self syncSystemInputModeForClient:sender];
         return;
     }
-    state.switchedIn = false;
+    MSIMEFinishSystemInputModeSwitchIn(state);
     [self ensureAppearance];
     [self applySharedInputPreferencesBeforeFirstUse];
     // The report can arrive before activateServer: or handleEvent: has named the client, and the mode is remembered per application.
+    _uppercaseEnglishMode = NO; // 激活时中英文按应用规则和默认模式重新推导，不沿用上一个焦点的大写英文。
     [_appearance activateInputModeForApplication:[sender respondsToSelector:@selector(bundleIdentifier)] ? [sender bundleIdentifier] : nil];
     // Moving from 英 to 日 changes two things, and each change syncs the menu bar on its own: between them it would select 中 or 英 again and the system would report that back as a new choice. Holding `selecting` keeps both quiet, and the sync below selects the one mode they add up to. 英 leaves the scheme alone, so returning to any other mode afterwards finds it where it was.
     state.selecting = true;
     const MSIMEInputMode mode = MSIMEInputModeForID(value);
     NSString *scheme = _appearance.inputScheme;
     const BOOL reportConfirmsEnglishToChineseSwitch = englishToChineseModeSwitchPending &&
-        !switchedIn && mode == MSIMEInputMode::Chinese;
+        switchInHandled && mode == MSIMEInputMode::Chinese;
     _englishToChineseModeSwitchPending = NO;
-    // 切进后报告的入口不是离开时的那个，是用户从别的输入源直接选了它，方案照它走（MSIMEReportReturnsToLeftInputMode）。
-    const BOOL returnedToLeftMode = MSIMEReportReturnsToLeftInputMode(state, switchedIn, value);
-    // 确知是回到离开时的入口时，哪个入口都不改方案（MSIMEReportRepeatsLeftInputMode）。
-    NSString *target =
-        reportConfirmsEnglishToChineseSwitch || MSIMEReportRepeatsLeftInputMode(state, switchedIn, value) ? nil :
-        MSIMESchemeForReportedInputMode(mode, scheme, _appearance.lastChineseScheme, [self inputModeAvailability], returnedToLeftMode);
-    // A mode whose scheme cannot run here (粤, 注 or 笔 without its dictionary) leaves the scheme alone. Adopting it only made the Engine fall back to the Chinese scheme used before it, so the menu bar said 粤 while the keys typed that scheme - shuangpin, for one user who had never picked Cantonese. The mode can be selectable without the dictionary: on macOS 27.0.1 the system turned 粤 on by itself after --register-input-source enabled the bundle, and it came back each time the user removed it.
-    if (target && !MSIMEInputSchemeAvailable(target, [self inputSchemeHostOptions])) target = nil;
+    NSString *target = reportConfirmsEnglishToChineseSwitch ? nil : [self schemeForSelectedInputMode:value switchedIn:switchedIn];
     // 诊断日志记下每一次被采纳的报告和它把方案改成了什么：模式名和方案名都不是输入内容。方案莫名其妙被改掉时（开盖后变成注音），这一行能说明是谁报告了哪个模式。
     msime_macos_diagnostic_writef("input_mode_report mode=%s action=adopted scheme=%s target=%s switched_in=%d left=%s", reported.UTF8String ?: "",
                                   scheme.UTF8String ?: "", target.UTF8String ?: "-", switchedIn ? 1 : 0,
                                   state.left ? state.left.pathExtension.UTF8String : "-");
-    if (target && ![target isEqualToString:scheme]) {
-        // The composition was typed under the old scheme and a scheme switch discards it, so commit it first, as the scheme menu does. A Korean syllable is text the user already wrote.
-        if (_session && _activeClient && [_view[@"editing_text"] length]) {
-            NSDictionary *finished = [_session command:MSIME_FINISH_COMPOSITION error:nil];
-            if (finished) [self apply:finished];
-        }
-        _appearance.inputScheme = target;
-        [self applyPreferencesToSessionNow];
-    }
+    [self switchToSelectedInputModeScheme:target];
     const BOOL english = _appearance.englishMode;
     // 切进水杉后的第一次报告是系统落在了哪个入口上（通常是方案自己的「五」「双」或「中」），不是用户在水杉里选了中文，所以它不把英文改回中文：中英状态按激活时算出的起点走（应用规则，再是 default_ime_mode），和其它平台切进输入法时按默认模式重新起步一致。以前这次报告一律当成选中文，设了默认英文的人每次切进来都是中文，全局范围下此后每个新焦点也都是中文；它还会顶掉这个应用的英文规则。报告的是「英」时照样进英文，那是用户在输入菜单里明确选的。
     [self setEnglishInputMode:mode == MSIMEInputMode::English || (switchedIn && english) showHUD:NO];
@@ -5805,6 +5879,33 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
     [self syncSystemInputModeForClient:sender];
     if (english != _appearance.englishMode) [self showCurrentInputModeHUD];
     else if (![scheme isEqual:_appearance.inputScheme]) [self showInputSchemeHUD];
+}
+// 系统里选中的本 bundle 入口 `value` 要把方案换成什么，nil 表示不动方案。系统的模式报告和激活后的校准（scheduleSystemInputModeSyncForClient:）都按这一套规则走，`switchedIn` 是切进水杉后还没见到用户选择时读到的 MSIMESystemInputModeState::switchedIn。
+- (NSString *)schemeForSelectedInputMode:(NSString *)value switchedIn:(BOOL)switchedIn {
+    const MSIMESystemInputModeState &state = MSIMESharedSystemInputModeState();
+    NSString *scheme = _appearance.inputScheme;
+    // 切进后报告的入口不是离开时的那个，是用户从别的输入源直接选了它，方案照它走（MSIMEReportReturnsToLeftInputMode）。
+    const BOOL returnedToLeftMode = MSIMEReportReturnsToLeftInputMode(state, switchedIn, value);
+    // 确知是回到离开时的入口时，哪个入口都不改方案（MSIMEReportRepeatsLeftInputMode）。设置里存的中文方案自己的入口没加进系统列表、报告的又是唯一可选的中文入口时，以存的方案为准（MSIMEReportIsOnlyChineseEntryIn，#11911）：在中文方案上不改，在 日、한、越、藏 上回到 lastChineseScheme。
+    NSString *target =
+        MSIMEReportRepeatsLeftInputMode(state, switchedIn, value) ? nil :
+        MSIMEReportIsOnlyChineseEntryIn(MSIMEEditionInfo(), scheme, _appearance.lastChineseScheme, value, [self inputModeAvailability])
+            ? (MSIMESchemeIsLanguageScheme(scheme) ? _appearance.lastChineseScheme : nil)
+            : MSIMESchemeForReportedInputMode(MSIMEInputModeForID(value), scheme, _appearance.lastChineseScheme, [self inputModeAvailability], returnedToLeftMode);
+    // A mode whose scheme cannot run here (粤, 注 or 笔 without its dictionary) leaves the scheme alone. Adopting it only made the Engine fall back to the Chinese scheme used before it, so the menu bar said 粤 while the keys typed that scheme - shuangpin, for one user who had never picked Cantonese. The mode can be selectable without the dictionary: on macOS 27.0.1 the system turned 粤 on by itself after --register-input-source enabled the bundle, and it came back each time the user removed it.
+    if (target && !MSIMEInputSchemeAvailable(target, [self inputSchemeHostOptions])) target = nil;
+    return target;
+}
+// 把方案换成 schemeForSelectedInputMode:switchedIn: 给出的 `target`，nil 或与当前方案相同时什么也不做。
+- (void)switchToSelectedInputModeScheme:(NSString *)target {
+    if (!target || [target isEqualToString:_appearance.inputScheme]) return;
+    // The composition was typed under the old scheme and a scheme switch discards it, so commit it first, as the scheme menu does. A Korean syllable is text the user already wrote.
+    if (_session && _activeClient && [_view[@"editing_text"] length]) {
+        NSDictionary *finished = [_session command:MSIME_FINISH_COMPOSITION error:nil];
+        if (finished) [self apply:finished];
+    }
+    _appearance.inputScheme = target;
+    [self applyPreferencesToSessionNow];
 }
 - (void)selectChineseMode:(id)sender {
     (void)sender;
@@ -5828,6 +5929,7 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
     NSDictionary *view = [_session setDedicatedEnglishEnabled:enabled error:&error];
     if (!view) { if (error) NSBeep(); return; }
     _managedEnglishComposition = NO;
+    _uppercaseEnglishMode = NO;
     _appearance.englishMode = NO;
     [self syncSystemInputModeForClient:_activeClient];
     [self apply:@{@"view":view}];
@@ -5877,6 +5979,13 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
         [[MSIMEUpdateController sharedController] checkForUpdates:nil];
     });
 }
+- (void)showNativeSettings:(id)sender {
+    (void)sender;
+    __weak MSIMEInputController *weakSelf = self;
+    MSIMEOpenNativeSettings(nil, NSBundle.mainBundle.bundleURL, NSWorkspace.sharedWorkspace, ^{
+        [weakSelf presentHUDText:@"无法打开更多设置，请重试" announcement:@"无法打开更多设置，请重试"];
+    });
+}
 - (void)showLocalTranslationSettings:(id)sender {
     (void)sender;
     [MSIMELocalTranslationWindow showForDirectory:_preferencesDirectory ?: [self runtimeOptions][@"preferences_directory"]];
@@ -5906,6 +6015,7 @@ static NSUInteger MSIMEAdaptiveHighlightIndex(NSArray<NSDictionary *> *entries, 
 - (void)dealloc {
     [MSIMEInputSessionRecoveryPanel dismissForDelegate:self];
     [self stopEditableShiftMouseMonitoring];
+    [self stopLeftOptionHoldTimer];
     [self stopPredictionMouseMonitoring];
     [self stopSettledScoring];
     [_capsLockTapTimer invalidate];
@@ -6708,8 +6818,10 @@ static constexpr NSUInteger MSIMEIdleDictionarySessionLimit = 4;
     MSIMEPrepareClientKeyboardLayout(sender);
     [self ensureAppearance];
     msime_macos_diagnostic_write("focus_in");
+    MSIMENoteInputMethodActivated();
     if (_activeClient && _activeClient != sender) [self apply:[_session setFocused:NO error:nil]];
     NSDictionary *initialHostSnapshot = [self applySharedInputPreferencesBeforeFirstUse];
+    _uppercaseEnglishMode = NO; // 激活时中英文按应用规则和默认模式重新推导，不沿用上一个焦点的大写英文。
     [_appearance activateInputModeForApplication:[sender respondsToSelector:@selector(bundleIdentifier)] ? [sender bundleIdentifier] : nil];
     // 系统可能仍在从强制 ASCII 的应用恢复输入源；离开激活调用栈后再核对实际模式，避免重复选择把它退回 U.S.（#8993）。
     [self scheduleSystemInputModeSyncForClient:sender];
@@ -7558,6 +7670,7 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
     [self discardGlossSensePage];
     [self discardExpandedCandidates];
     [self resetModifierTap];
+    [self resetLeftOptionHold];
     [self abandonCapsLockTap];
     [self stopPredictionMouseMonitoring];
     MSIMESetBackendSelectionObservation([NSNotificationCenter defaultCenter], self, @selector(handwritingCandidateSelected:), NO);
@@ -7959,8 +8072,9 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
     _smartPunctuationShadowWritten = NO;
     // 在水杉里按过键，之后系统报告的 中 就是用户自己的选择，不再按刚切回处理（#10199）。只看按下：切换输入源用的 Caps Lock、Ctrl 松开是 flagsChanged，可能先于切回时的报告送到。
     // 唤醒或解锁后的第一次按键同样说明用户已经在用水杉了，之后的报告不再按系统恢复处理。
+    // 切进时的报告可能排在头几个键后面，按键之后短时间内到达的报告仍按切进处理（#11391，MSIMENoteSystemInputModeKey）。
     if (event.type == NSEventTypeKeyDown && sender && !selfPosted) {
-        MSIMESharedSystemInputModeState().switchedIn = false;
+        MSIMENoteSystemInputModeKey(MSIMESharedSystemInputModeState(), NSProcessInfo.processInfo.systemUptime);
         MSIMESharedSystemInputModeState().restoringUntil = 0;
         _englishToChineseModeSwitchPending = NO;
     }
@@ -8118,6 +8232,73 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
     return tap && (!shift || allowed);
 }
 
+// #11859：按住左 Option 约 400 毫秒打开表情与符号面板。判定在 MSIMELeftOptionHold，这里只接事件、计时器和面板。
+// 返回 YES 时吞掉这个事件：只有面板确实由这次按住打开之后，左 Option 的松开会这样。开关关着或安全输入期间整个手势不生效。
+- (BOOL)observeLeftOptionHold:(NSEvent *)event {
+    using HoldEvent = MSIMELeftOptionHold::Event;
+    const HoldEvent type = event.type == NSEventTypeKeyDown ? HoldEvent::KeyDown
+        : event.type == NSEventTypeKeyUp ? HoldEvent::KeyUp : HoldEvent::FlagsChanged;
+    const BOOL enabled = _appearance.symbolPanelLeftOptionHold && ![self secureEventInputActive];
+    const BOOL wasPending = _leftOptionHold.pending();
+    const BOOL swallow = _leftOptionHold.observe(type, event.keyCode, event.modifierFlags, event.timestamp, enabled);
+    if (!_leftOptionHold.pending()) [self stopLeftOptionHoldTimer];
+    else if (!wasPending) [self scheduleLeftOptionHold];
+    return swallow;
+}
+- (void)scheduleLeftOptionHold {
+    [_leftOptionHoldTimer invalidate];
+    // 事件时间戳和 systemUptime 是同一个时钟；按键在队列里等过的时间算进按住时长。
+    const NSTimeInterval delay = std::max(0.0, _leftOptionHold.deadline() - NSProcessInfo.processInfo.systemUptime);
+    __weak MSIMEInputController *weakSelf = self;
+    _leftOptionHoldTimer = [NSTimer timerWithTimeInterval:delay repeats:NO block:^(NSTimer *timer) {
+        (void)timer;
+        [weakSelf leftOptionHoldTimerFired];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:_leftOptionHoldTimer forMode:NSRunLoopCommonModes];
+    if (_leftOptionHoldLocalMouseMonitor) return;
+    // Option+点按、Option+拖动不经过输入法的按键流，只能从鼠标事件看出这是组合操作。
+    const NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown | NSEventMaskScrollWheel;
+    _leftOptionHoldLocalMouseMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *event) {
+        [weakSelf cancelLeftOptionHold];
+        return event;
+    }];
+    _leftOptionHoldGlobalMouseMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:mask handler:^(NSEvent *event) {
+        (void)event;
+        [weakSelf cancelLeftOptionHold];
+    }];
+}
+- (void)stopLeftOptionHoldTimer {
+    [_leftOptionHoldTimer invalidate];
+    _leftOptionHoldTimer = nil;
+    if (_leftOptionHoldLocalMouseMonitor) [NSEvent removeMonitor:_leftOptionHoldLocalMouseMonitor];
+    if (_leftOptionHoldGlobalMouseMonitor) [NSEvent removeMonitor:_leftOptionHoldGlobalMouseMonitor];
+    _leftOptionHoldLocalMouseMonitor = nil;
+    _leftOptionHoldGlobalMouseMonitor = nil;
+}
+- (void)cancelLeftOptionHold {
+    _leftOptionHold.cancel();
+    if (!_leftOptionHold.pending()) [self stopLeftOptionHoldTimer];
+}
+- (void)resetLeftOptionHold {
+    _leftOptionHold.reset();
+    [self stopLeftOptionHoldTimer];
+}
+- (void)leftOptionHoldTimerFired {
+    _leftOptionHoldTimer = nil;
+    // 松开事件可能没送到，到期时用会话里的修饰键状态确认左 Option 还单独按着。
+    const NSEventModifierFlags session = (NSEventModifierFlags)MSIMEPhysicalModifierFlagsState(kCGEventSourceStateCombinedSessionState);
+    if (!_leftOptionHold.due(NSProcessInfo.processInfo.systemUptime, session)) {
+        if (_leftOptionHold.pending()) [self scheduleLeftOptionHold];
+        else [self stopLeftOptionHoldTimer];
+        return;
+    }
+    [self stopLeftOptionHoldTimer];
+    [self ensureAppearance];
+    const BOOL opened = _activeClient && _appearance.symbolPanelLeftOptionHold && ![self secureEventInputActive] &&
+        [self presentEmojiPanelCommittingComposition:YES];
+    _leftOptionHold.didOpen(opened);
+}
+
 - (BOOL)handleKeyEvent:(NSEvent *)event client:(id)sender {
     CGEventRef nativeEvent = event.CGEvent;
     if (nativeEvent && CGEventGetIntegerValueField(nativeEvent, kCGEventSourceUserData) == MSIMEVoiceCommitEventTag) return NO;
@@ -8162,6 +8343,7 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
         _voicePermissionToken = nil;
         [_voiceOverlay dismissFailure];
         [self resetModifierTap];
+        [self resetLeftOptionHold];
         [self abandonCapsLockTap];
         [self resetVoiceHoldFinishingRecording];
         _backspaceHoldArmed = NO;
@@ -8183,6 +8365,7 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
         [self cancelCloudCandidates];
         [self resetCandidateAnchor];
         [self resetModifierTap];
+        [self resetLeftOptionHold];
         _preferenceLoadState.reset();
         [self flushPendingPairedClosing];
         _pairedPunctuation.clear();
@@ -8199,6 +8382,7 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
         [self invalidateSmartPunctuationShadow];
         NSDictionary *initialHostSnapshot = [self applySharedInputPreferencesBeforeFirstUse];
         [self applyInitialHostPreferencesFromSnapshot:initialHostSnapshot];
+        _uppercaseEnglishMode = NO; // 激活时中英文按应用规则和默认模式重新推导，不沿用上一个焦点的大写英文。
         [_appearance activateInputModeForApplication:[sender respondsToSelector:@selector(bundleIdentifier)] ? [sender bundleIdentifier] : nil];
         // 所有权交接不依赖显示开关：关闭时也接管并隐藏旧控制器的常驻工具栏。
         _toolbar = [MSIMEFloatingToolbarPanel sharedPanel];
@@ -8218,6 +8402,7 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
         // 按键也能接管失焦后保留的会话，此时没有 activateServer: 帮它恢复偏好轮询。
         [self startPreferencesMonitoring];
     }
+    if ([self observeLeftOptionHold:event]) return YES;
     NSUserDefaults *voiceDefaults = NSUserDefaults.standardUserDefaults;
     if (event.type == NSEventTypeKeyDown && event.keyCode == 53) [_voiceOverlay dismissFailure];
     if (_voicePermissionToken && event.type == NSEventTypeKeyDown && event.keyCode == 53) {
@@ -8254,10 +8439,20 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
     [self syncVoiceHoldPoll];
     if (voiceShortcut.consumed) return YES;
     if ([self observeModifierTap:event client:sender]) {
+        const BOOL shiftTap = event.type == NSEventTypeFlagsChanged && (event.keyCode == 56 || event.keyCode == 60);
+        const BOOL wasEnglish = _appearance.englishMode;
         [self toggleInputModeFromModifierTap];
+        // 只有打开 `keybindings.shift_tap_uppercase_english` 且这次单按 Shift 真的从中文切到英文，才进入大写英文；Control、Caps Lock 轻点和其它入口保持普通英文。
+        _uppercaseEnglishMode = shiftTap && _appearance.shiftTapUppercaseEnglish && !wasEnglish && _appearance.englishMode;
         return YES;
     }
-    if (event.type != NSEventTypeKeyDown) return NO;
+    if (event.type != NSEventTypeKeyDown) {
+        // 放在这次修饰键变化自己的处理之后：比较光标时排着的键可能先被处理，它们本来就在这次变化之后。
+        if (event.type == NSEventTypeFlagsChanged && (event.keyCode == 54 || event.keyCode == 55) &&
+            !(event.modifierFlags & NSEventModifierFlagCommand) && sender == _activeClient)
+            [self predictionCommandReleased];
+        return NO;
+    }
     [_appearance lockActiveInputMode];
     if ([self dismissPredictionForKey:event client:sender]) return YES;
     if (event.keyCode == 51) {
@@ -8292,6 +8487,8 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
         return YES;
     }
     if ([self handleQuickPhraseHotkey:event]) return YES;
+    if ([self handleAddSelectedWordHotkey:event client:sender]) return YES;
+    if ([self handleCloudClipboardHotkey:event]) return YES;
     const NSEventModifierFlags competing = NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption;
     if (_doubaoVoiceRequest) [self cancelDoubaoVoiceInput];
     if (_liveVoiceToken) [self cancelLiveVoiceInput];
@@ -8407,10 +8604,13 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
             const BOOL chinese = [_appearance.punctuationLock isEqual:@"chinese"] ||
                 ([_appearance.punctuationLock isEqual:@"follow"] && _appearance.runtimeChinesePunctuation);
             unichar character = [event.characters characterAtIndex:0];
+            // 大写英文模式只改 a–z，标点、数字和小键盘照常经下面的中文标点与全角规则。
+            const BOOL uppercasedLetter = _uppercaseEnglishMode && character >= 'a' && character <= 'z';
+            if (uppercasedLetter) character = (unichar)(character - ('a' - 'A'));
             const BOOL capsLockTapReleasedLetterEvent = capsLockTapReleasedForEvent &&
                 event.type == NSEventTypeKeyDown && !(event.modifierFlags & NSEventModifierFlagShift) &&
                 ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z'));
-            if (capsLockTapReleasedForEvent && !(event.modifierFlags & NSEventModifierFlagShift) &&
+            if (!_uppercaseEnglishMode && capsLockTapReleasedForEvent && !(event.modifierFlags & NSEventModifierFlagShift) &&
                 character >= 'A' && character <= 'Z') character = (unichar)(character + ('a' - 'A'));
             const std::string output = msime::input::english_mode_output(
                 character, keypad, chinese, _appearance.runtimeFullWidthInput, _englishPunctuation,
@@ -8435,7 +8635,8 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
                     @"context":[self directEnglishSpacingContext]}][@"enabled"] isEqual:@YES];
             const BOOL asciiLetterOrDigit = (character >= 'a' && character <= 'z') ||
                 (character >= 'A' && character <= 'Z') || (character >= '0' && character <= '9');
-            if ((spacingEnabled && asciiLetterOrDigit) ||
+            // 大写字母不能交还应用：应用收到的是原始的小写按键。
+            if ((spacingEnabled && asciiLetterOrDigit) || uppercasedLetter ||
                 (capsLockTapReleasedForEvent && !(event.modifierFlags & NSEventModifierFlagShift) &&
                  character >= 'a' && character <= 'z')) {
                 [self writeDirectEnglishText:[NSString stringWithCharacters:&character length:1]
@@ -8654,13 +8855,9 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
         // do not let the host application move focus away from the composition.
         return YES;
     }
-    // Candidate paging is keyed by the physical ANSI key, matching Windows
-    // even when the current keyboard layout produces a different glyph (or no
-    // text at all). Unicode '+' is an Engine code-sequence character, the
-    // Japanese minus/equal keys remain composition input, and so does any key
-    // the Engine spells with (expression mode's '-' and '.').
+    // Candidate paging is keyed by the physical ANSI key, matching Windows even when the current keyboard layout produces a different glyph (or no text at all). Unicode '+' is an Engine code-sequence character, the Japanese long-vowel minus remains composition input, and so does any key the Engine spells with (expression mode's '-' and '.'). 日语的 = 不在此列：开着「减号/等号翻页」时它翻到下一页，关掉时落到下面的引擎分派（#12004）。
     const int physicalPageDirection = msime::mac::PhysicalCandidatePageDirection(event.keyCode);
-    const BOOL japaneseMinusEqual = msime::mac::IsJapaneseMinusEqualKey(
+    const BOOL japaneseLongVowel = msime::mac::IsJapaneseLongVowelKey(
         MSIMEViewScheme(_view), [_view[@"local_mode"] isEqual:@"temporary_japanese"],
         event.keyCode, 0);
     const BOOL engineInputKey = ([_view[@"local_mode"] isEqual:@"unicode"] &&
@@ -8676,7 +8873,7 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
     // The marks among the paging keys (- = [ ] , .) are punctuation while an opened candidate list (the Korean Hanja list) shows, as they are with no list: the Engine closes it and writes the composition with the mark, so a mark typed after a syllable never turns a page instead. Page Up and Page Down still page.
     const BOOL candidateListMark = MSIMECandidateListOpen(_view) && event.keyCode != 116 && event.keyCode != 121;
     if (_panel.isVisible && !(event.modifierFlags & NSEventModifierFlagShift) &&
-        physicalPageDirection != 0 && !japaneseMinusEqual && !engineInputKey && !wordCharacterOwnsKey && !candidateListMark) {
+        physicalPageDirection != 0 && !japaneseLongVowel && !engineInputKey && !wordCharacterOwnsKey && !candidateListMark) {
         const BOOL previous = physicalPageDirection < 0 &&
             ((event.keyCode == 27 && [_appearance navigationEnabled:@"minus_equal"]) ||
              (event.keyCode == 33 && [_appearance navigationEnabled:@"brackets"]) ||
@@ -8696,9 +8893,7 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
         NSString *characters = event.charactersIgnoringModifiers;
         if (characters.length == 1) {
             const unichar character = [characters characterAtIndex:0];
-            // In temporary Japanese mode '-' and '=' are composition input (the
-            // Windows TSF path gives these keys to the engine as well). Do not
-            // consume them as candidate paging shortcuts while the panel is up.
+            // In Japanese (the scheme or temporary Japanese) a '-' or '=' that gets this far is composition input for the Engine, not a word-to-character key: '-' is the long-vowel mark, and '=' only reaches here when minus/equal paging is off, since the paging branch above already took it otherwise.
             if (msime::mac::IsJapaneseMinusEqualKey(MSIMEViewScheme(_view),
                                                      [_view[@"local_mode"] isEqual:@"temporary_japanese"],
                                                      event.keyCode, static_cast<char>(character))) {
@@ -8780,8 +8975,14 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
                                  NSEventModifierFlagOption | NSEventModifierFlagCommand))) {
         // Space commits the highlighted item shown by the panel. Keep the
         // identity fence symmetric with numeric and mouse selection.
-        // 先把停顿重解做完：重画之后，读到的就是带着模型排出的高亮项。
-        [self finishPauseRerankBeforeCommit];
+        // 先把停顿重解做完。做完了就照会话里新的高亮项上屏：候选窗还画着重解之前的代次，它的身份会被当成过期；为它重画要同步读客户端的光标，下一键会在里面越过这个空格。
+        // 选了释义列时上屏的是用户看着的那一项的释义，不是中文，不先重解：重解会换掉高亮项，新代次也还没有释义。
+        if (_armedGlossColumn == 0 && [self finishPauseRerankBeforeCommit]) {
+            NSDictionary *committed = [_session command:MSIME_COMMIT_CANDIDATE error:nil];
+            if (committed) [self apply:committed];
+            else [self renderCandidates];
+            return YES;
+        }
         NSDictionary *identifier = MSIMERenderedHighlightedCandidateIdentity(_panel);
         if (identifier) {
             if (!MSIMECurrentCandidateIdentity(identifier, _view)) return YES;
@@ -8801,6 +9002,7 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
     //
     // 只有这个键匹配本宿主补出的后半个时才查询文档；普通字母不能跨过，不必向应用同步来回两次。
     if (_appearance.pairedPunctuation && event.characters.length == 1 &&
+        !MSIMEPreservesEnglishKey(_view, [event.characters characterAtIndex:0]) &&
         _pairedPunctuation.matches(event.characters.UTF8String ?: "") &&
         !MSIMESpellingSymbolString(_view, event.characters) &&
         !(event.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand))) {
@@ -8825,6 +9027,7 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
     // 注音自己使用这两个键，独立英文和本地模式也保留引擎的原始规则。
     if (([event.characters isEqualToString:@"{"] || [event.characters isEqualToString:@"}"]) &&
         (event.modifierFlags & NSEventModifierFlagShift) && MSIMESchemeRulesApply(_view) &&
+        !MSIMEPreservesEnglishKey(_view, [event.characters characterAtIndex:0]) &&
         msime::mac::scheme::HostSmartPunctuation(MSIMEViewScheme(_view)) &&
         _appearance.runtimeChinesePunctuation && ![_appearance.punctuationLock isEqual:@"english"] &&
         !(_capsLock && MSIMEStrictBoolean(MSIMEStatisticsHostOptions(_session)[@"preferences"][@"caps_lock_ascii_punctuation"])) &&
@@ -8869,7 +9072,7 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
     }
     // The reference sends `{` down its punctuation path and closes it with `}` (`_GetPairedPunctuationClosingFor`), whether or not a composition is live, and the Linux host does the same. The Engine answers `{` on its ASCII route: while composing it commits the candidate followed by `{`, and idle it leaves the key alone, so the host commits the opening mark itself. The mark is not in MSIMEPunctuationPairs because a symbol candidate that is exactly `{` is not paired by the reference.
     // A scheme outside the Chinese punctuation table (`uses_chinese_punctuation`: Korean, Vietnamese) ignores the Chinese punctuation switch, so its `{` is the Engine's plain ASCII mark. Zhuyin's Shift overlay turns `{` into 『 in the Engine whatever the switches say, so its `{` is the Engine's as well.
-    if ([event.characters isEqualToString:@"{"] &&
+    if ([event.characters isEqualToString:@"{"] && !MSIMEPreservesEnglishKey(_view, '{') &&
         !(MSIMESchemeRulesApply(_view) && (!msime::mac::scheme::UsesChinesePunctuation(MSIMEViewScheme(_view)) ||
                                            MSIMEViewScheme(_view) == msime::mac::scheme::Zhuyin)) &&
         !(event.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand)) &&
@@ -8935,8 +9138,9 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
         case 125: if (![_appearance navigationEnabled:@"arrows"]) return _panel.isVisible; command = MSIME_NEXT_CANDIDATE; break;
     }
     NSDictionary *transition = nil;
-    // 候选窗没画出来时的空格同样上屏首选（MSIME_COMMIT_CANDIDATE），先把停顿重解做完。
-    if (command == MSIME_COMMIT_CANDIDATE && event.keyCode == 49) [self finishPauseRerankBeforeCommit];
+    // 候选窗没画出来时的空格同样上屏首选（MSIME_COMMIT_CANDIDATE），先把停顿重解做完。做完的视图这时只在 `_view` 里，会话没接下这个键时要补画一次候选窗。
+    BOOL finishedPauseRerank = NO;
+    if (command == MSIME_COMMIT_CANDIDATE && event.keyCode == 49) finishedPauseRerank = [self finishPauseRerankBeforeCommit];
     if (command != UINT32_MAX) transition = [self candidateCommand:command];
     else if (event.characters.length == 1 && [event.characters characterAtIndex:0] <= 127) {
         const BOOL shift = (event.modifierFlags & NSEventModifierFlagShift) != 0;
@@ -8944,10 +9148,14 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
         if (MSIMESchemeTrait(_view, msime::mac::scheme::FoldsLetterCase)) typed = (unichar)msime::mac::KoreanKeyLetter((char)typed, shift);
         _punctuationKeyInFlight = MSIMEASCIIPunctuation(typed) ? typed : 0;
         // 组字中的标点连同首选一起上屏（`nihao,` 写出「你好，」），与空格一样先把停顿重解做完。拼写用的符号（注音的声调键、双拼的 `;`）是输入，不是上屏。
-        if (_punctuationKeyInFlight && !MSIMESpellingSymbol(_view, typed)) [self finishPauseRerankBeforeCommit];
+        if (_punctuationKeyInFlight && !MSIMESpellingSymbol(_view, typed)) finishedPauseRerank = [self finishPauseRerankBeforeCommit];
         transition = [_session typeASCII:(uint8_t)typed shift:shift error:nil];
     }
-    if (!transition) { _punctuationKeyInFlight = 0; return NO; }
+    if (!transition) {
+        _punctuationKeyInFlight = 0;
+        if (finishedPauseRerank) [self renderCandidates];
+        return NO;
+    }
     [self apply:transition];
     // A punctuation key is the only route that arms the space conversion, as in the reference, whose punctuation handler is the one caller: a candidate picked with Space or a digit never arms, even when its text ends in a mark.
     if (command == UINT32_MAX && event.characters.length == 1 && MSIMEASCIIPunctuation([event.characters characterAtIndex:0]))
@@ -9269,7 +9477,20 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
         [self stopPredictionMouseMonitoring];
         return;
     }
-    if (_predictionSelectionKnown && ![self predictionCaretMoved]) return;
+    [self refocusIfPredictionCaretMovedTreatingUnknownAsMoved:YES];
+}
+
+// 松开 Command：菜单接走的快捷键（粘贴、剪切、撤销、全选）不经过输入法，只有这次修饰键变化会到这里，光标可能已经被它挪走。应用不报告选区时无从比较，留着联想，与以前按键时比较的结果一样。
+- (void)predictionCommandReleased {
+    if (!_session || !_activeClient || !MSIMEViewPrediction(_view)) return;
+    [self refocusIfPredictionCaretMovedTreatingUnknownAsMoved:NO];
+}
+
+// 在按键之外比较光标，光标挪走了就重新聚焦。读选区是对客户端的同步调用，IMK 会在里面处理已经排着的键：那个键收掉了联想、开始了组字时这里不再重新聚焦，不然会把它的组字一起丢掉。
+- (void)refocusIfPredictionCaretMovedTreatingUnknownAsMoved:(BOOL)unknownMoved {
+    const uint64_t sequence = _applySequence;
+    if (_predictionSelectionKnown ? ![self predictionCaretMoved] : !unknownMoved) return;
+    if (sequence != _applySequence || !MSIMEViewPrediction(_view)) return;
     [self refocusAfterPredictionCaretMove];
 }
 
@@ -9286,21 +9507,21 @@ static BOOL MSIMEClaimPreferenceRecovery(NSString *directory) {
     [self apply:[_session setFocused:YES error:nil]];
 }
 
-// 上屏后联想和普通候选一样选：点选、1–9 选候选窗上这一页对应的一行、空格选高亮的一行，这些键照常走下面的选词路径（按候选身份上屏）。其余的键先收掉联想，再照没有联想时的规则处理：回车、标点（走中文标点，`, . - = [ ]` 不翻页）、退格和越过这一页的数字照常输入，方向键交给应用。会挪动光标或改动文档的键（见 PredictionKeyMovesCaret）和光标已被挪走时重新聚焦，其余键送 Cancel，保留刚上屏的词序。
+// 上屏后联想和普通候选一样选：点选、1–9 选候选窗上这一页对应的一行、空格选高亮的一行，这些键照常走下面的选词路径（按候选身份上屏）。其余的键先收掉联想，再照没有联想时的规则处理：回车、标点（走中文标点，`, . - = [ ]` 不翻页）、退格和越过这一页的数字照常输入，方向键交给应用。会挪动光标或改动文档的键（见 PredictionKeyMovesCaret）重新聚焦，其余键送 Cancel，保留刚上屏的词序。
 // Esc 只关闭联想、不交给应用；Vim 模式名单里的应用照常收到这次 Esc 并切到英文，联想不能多占一次 Esc。返回 YES 表示这一键已经用完。
+//
+// 这里不读客户端（#11517）。以前每个键先读一次选区，看光标是否被挪走；读选区是对客户端的同步调用，IMK 会在里面处理已经排着的下一个键：它先收掉联想、进了组字，这个键随后的 Cancel 又把那段组字丢掉，或者空格把它当成组字上屏。光标被挪走改在按键之外发现：点击文档之后（predictionClientWasClicked）和松开 Command 之后（predictionCommandReleased）各比一次，挪走了当场重新聚焦，联想也就不在了。
 - (BOOL)dismissPredictionForKey:(NSEvent *)event client:(id)sender {
     if (!_session || sender != _activeClient || !MSIMEViewPrediction(_view)) return NO;
     const NSEventModifierFlags modifiers = event.modifierFlags & (NSEventModifierFlagShift | NSEventModifierFlagControl |
                                                                  NSEventModifierFlagOption | NSEventModifierFlagCommand);
-    // 光标已经离开联想所接的位置时，旧位置的联想不能再被选进新位置。
-    const BOOL caretMoved = [self predictionCaretMoved];
-    if (!caretMoved && !modifiers && _panel.isVisible) {
+    if (!modifiers && _panel.isVisible) {
         if (event.keyCode == 49) return NO;
         const int slot = msime::mac::PhysicalCandidateDigitSlot(event.keyCode);
         if (slot >= 0 && slot <= 8 && MSIMERenderedCandidateIdentity(_panel, slot)) return NO;
     }
-    const BOOL refocus = caretMoved || msime::mac::PredictionKeyMovesCaret(event.keyCode, (modifiers & NSEventModifierFlagCommand) != 0,
-                                                                          (modifiers & NSEventModifierFlagControl) != 0);
+    const BOOL refocus = msime::mac::PredictionKeyMovesCaret(event.keyCode, (modifiers & NSEventModifierFlagCommand) != 0,
+                                                             (modifiers & NSEventModifierFlagControl) != 0);
     NSDictionary *cancelled = refocus ? nil : [_session command:MSIME_CANCEL error:nil];
     if (cancelled) [self apply:cancelled];
     else [self refocusAfterPredictionCaretMove];

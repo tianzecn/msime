@@ -1,5 +1,5 @@
 {
-  "contractVersion": 5,
+  "contractVersion": 7,
   "simple": [
     { "input": ",", "output": "，" },
     { "input": ".", "output": "。" },
@@ -19,6 +19,23 @@
     { "input": "{", "output": "「" },
     { "input": "}", "output": "」" }
   ],
+  "japanese": [
+    { "input": ",", "output": "、" },
+    { "input": "\\", "output": "、" },
+    { "input": ".", "output": "。" },
+    { "input": "[", "output": "「" },
+    { "input": "]", "output": "」" },
+    { "input": "{", "output": "『" },
+    { "input": "}", "output": "』" },
+    { "input": "/", "output": "・" },
+    { "input": "~", "output": "〜" },
+    { "input": "?", "output": "？" },
+    { "input": "!", "output": "！" },
+    { "input": "(", "output": "（" },
+    { "input": ")", "output": "）" },
+    { "input": ":", "output": "：" },
+    { "input": ";", "output": "；" }
+  ],
   "alternating": [
     { "input": "\"", "opening": "“", "closing": "”" },
     { "input": "'", "opening": "‘", "closing": "’" }
@@ -34,6 +51,29 @@
   "enumerationComma": [
     { "input": "\\", "output": "、" },
     { "input": "/", "output": "、" }
+  ],
+  "preserveEnglish": [
+    ",",
+    ".",
+    "?",
+    "!",
+    ";",
+    ":",
+    "(",
+    ")",
+    "[",
+    "]",
+    "\\",
+    "`",
+    "$",
+    "^",
+    "_",
+    "{",
+    "}",
+    "\"",
+    "'",
+    "<",
+    ">"
   ],
   "styles": {
     "cornerQuotes": [

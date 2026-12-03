@@ -643,7 +643,7 @@ fn channel_request(platform: &str, current_version: &str, channel: &str) -> Upda
 /// 带 `msime-build` 标记的发布，`prerelease` 照 `release-*.yml`：带后缀的都是预发布。
 fn marked_release(tag: &str, run: u64, assets: Value) -> Value {
     let mut release = release(tag, assets);
-    let channel = if tag.ends_with("-beta") {
+    let channel = if tag.contains("-beta") {
         "beta"
     } else if tag.ends_with("-alpha") {
         "alpha"
@@ -796,7 +796,11 @@ fn the_beta_channel_takes_only_exact_beta_tags() {
     // 只有 alpha 和别的预发布：测试版通道里只剩正式版。
     for tag in [
         "windows-v1.5.0-alpha",
-        "windows-v1.5.0-beta.1",
+        "windows-v1.5.0-beta.0",
+        "windows-v1.5.0-beta.01",
+        "windows-v1.5.0-beta.",
+        "windows-v1.5.0-beta.1.2",
+        "windows-v1.5.0-beta.x",
         "windows-v1.5.0-beta2",
         "windows-v1.5.0-rc-beta-x",
         "windows-1.5.0-beta",
@@ -821,6 +825,49 @@ fn the_beta_channel_takes_only_exact_beta_tags() {
     assert_eq!(
         selected(&releases, "windows", UpdateChannel::Beta),
         Some(("1.3.0".into(), UpdateChannel::Stable, Some(750)))
+    );
+}
+
+#[test]
+fn the_beta_channel_takes_numbered_beta_tags_in_run_order() {
+    // main 上推的测试版 tag 是 -beta.N：同一版本号的几个测试版按运行 ID 排先后，随后的正式版运行 ID 最大。
+    let releases = [
+        marked_release("windows-v1.4.0-beta.2", 820, windows_assets("1.4.0")),
+        marked_release("windows-v1.4.0-beta.1", 810, windows_assets("1.4.0")),
+        marked_release("windows-v1.3.0", 750, windows_assets("1.3.0")),
+    ];
+    assert_eq!(
+        selected(&releases, "windows", UpdateChannel::Beta),
+        Some(("1.4.0".into(), UpdateChannel::Beta, Some(820)))
+    );
+    let beta =
+        select_channel_release(&releases, "windows", None, None, UpdateChannel::Beta).unwrap();
+    assert_eq!(
+        beta.release_url,
+        format!("{PAGE}/tag/windows-v1.4.0-beta.2")
+    );
+    assert_eq!(
+        beta.installer_name.as_deref(),
+        Some("MetasequoiaIME-Full_Setup_v1.4.0.exe")
+    );
+    // 稳定版通道看不到它们。
+    assert_eq!(
+        selected(&releases, "windows", UpdateChannel::Stable),
+        Some(("1.3.0".into(), UpdateChannel::Stable, Some(750)))
+    );
+    // 两位数的编号不按字符串排：beta.10 的运行在 beta.9 之后。
+    let releases = [
+        marked_release("windows-v1.4.0-beta.9", 890, windows_assets("1.4.0")),
+        marked_release("windows-v1.4.0-beta.10", 900, windows_assets("1.4.0")),
+        marked_release("windows-v1.4.0", 950, windows_assets("1.4.0")),
+    ];
+    assert_eq!(
+        selected(&releases, "windows", UpdateChannel::Beta),
+        Some(("1.4.0".into(), UpdateChannel::Stable, Some(950)))
+    );
+    assert_eq!(
+        selected(&releases[..2], "windows", UpdateChannel::Beta),
+        Some(("1.4.0".into(), UpdateChannel::Beta, Some(900)))
     );
 }
 
@@ -1187,4 +1234,63 @@ fn an_update_without_the_new_fields_still_reads() {
         serde_json::from_value::<ReleaseUpdate>(value).unwrap(),
         nightly
     );
+}
+
+/// 只回一份 gzip 压缩的 JSON，并把收到的请求头留在 `request` 里。测的是「请求要求压缩、响应被解压后读出来」，
+/// 也就是慢网上把 2.8 MB 的发布列表降到约 460 KB 的那条路径。
+fn serve_gzip_json(body: &[u8], request: std::sync::Arc<std::sync::Mutex<String>>) -> String {
+    use std::io::{Read as _, Write as _};
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(body).unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/releases",
+        listener.local_addr().unwrap().port()
+    );
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buffer = [0u8; 4096];
+        let read = stream.read(&mut buffer).unwrap_or(0);
+        *request.lock().unwrap() = String::from_utf8_lossy(&buffer[..read]).into_owned();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            compressed.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&compressed);
+        let _ = stream.flush();
+    });
+    url
+}
+
+#[test]
+fn a_gzip_encoded_release_list_is_asked_for_and_decompressed() {
+    let list = serde_json::to_vec(&[windows_release()]).unwrap();
+    let request = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let url = serve_gzip_json(&list, request.clone());
+    // 这里自建客户端而不走 `http_client()`：后者按用户偏好可能挂上系统代理，本地回环地址在带代理的环境里会连不上。
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .user_agent(USER_AGENT)
+        .build()
+        .unwrap();
+    let bytes = fetch(&client, &url)
+        .expect("the compressed response reads")
+        .expect("a 200 is not a 404");
+    assert_eq!(bytes, list);
+    let request = request.lock().unwrap().to_lowercase();
+    assert!(
+        request.contains("accept-encoding:") && request.contains("gzip"),
+        "the client must ask for compression, got: {request}"
+    );
+}
+
+#[test]
+fn the_update_client_builds_with_the_system_root_store() {
+    // 桌面端把系统证书库并进 Mozilla 根（见 Cargo.toml 的 target 表）。系统库里一条可用证书都读不到时
+    // reqwest 会让 build() 失败，这条测试在 CI 的 macOS/Windows 上就是那条路径的验证。
+    http_client().expect("the update client builds");
 }

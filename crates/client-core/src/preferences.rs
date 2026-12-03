@@ -16,6 +16,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub mod candidate_color;
 mod clipboard_retention;
+pub mod controls;
 mod document;
 mod patch;
 mod reporting_authority;
@@ -81,7 +82,7 @@ pub enum InputScheme {
     Stroke,
 }
 
-/// 桌面应用（Windows、macOS、Linux）检查更新时跟的发布通道：稳定版只认正式发布，测试版另外接受 develop 发出的 `-beta` 预发布，每日构建再接受滚动的 `nightly` 发布。选择规则在 `msime_client_services::update_check`，macOS 的 Sparkle 按它选 appcast。
+/// 桌面应用（Windows、macOS、Linux）检查更新时跟的发布通道：稳定版只认正式发布，测试版另外接受 main 上 `-beta.N` 标签发出的预发布，每日构建再接受滚动的 `nightly` 发布。选择规则在 `msime_client_services::update_check`，macOS 的 Sparkle 按它选 appcast。
 ///
 /// 读文档时不认识的值（以后的版本加的通道、手改的文件）按稳定版读，不让整份偏好读不出来；等于默认值时不写进文档。
 #[cfg_attr(feature = "preferences-schema", derive(schemars::JsonSchema))]
@@ -1991,6 +1992,9 @@ pub struct Preferences {
     /// Windows 候选窗是否保留预编辑首行；缺字段按开启，`candidate_preedit_style` 仍单独决定首行文字。
     #[serde(default = "enabled_by_default")]
     pub show_candidate_preedit_area: bool,
+    /// Linux Fcitx5：应用不支持行内预编辑（XWayland 应用、部分 JetBrains 前端）时，把正在输入的编码画在候选窗口里，不论 `candidate_preedit_style` 是否为「不显示」。缺字段按开启：看不到自己打的编码比候选窗多一行更糟（#12025）；关掉后回到候选窗口预编辑关闭时不代画的行为（#11164）。韩文等必须内嵌的方案和支持行内预编辑的应用不受影响，其他宿主保留但不读。
+    #[serde(default = "enabled_by_default")]
+    pub inline_preedit_fallback: bool,
     /// Show the current/total page text in Linux candidate panels, independently of preedit. On macOS it also governs the ‹ › page arrows beside that text, so with the logo and the reading hidden too the card loses its top row. Paging by key and wheel is unaffected on both.
     #[serde(default = "enabled_by_default")]
     pub show_candidate_page_number: bool,
@@ -2051,6 +2055,10 @@ pub struct Preferences {
     /// 五笔拼音混输：五笔候选之后接着列出同一串字母的全拼候选，五笔编码打不出时直接出拼音候选。
     #[serde(default)]
     pub wubi_mixed_pinyin: bool,
+    /// 五笔自造词落库时的初始权重档（`input.wubi_phrase_placement`）：`bottom` 沉底（默认，同码已有行最小权重 −1），`top` 置顶（同码已有行最大权重 + 1，86/98 各表独立算；只管入库这一次，之后照常参与调频）。缺键按默认读，默认时不写进文档。
+    #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
+    #[serde(default, skip_serializing_if = "is_default_wubi_phrase_placement")]
+    pub wubi_phrase_placement: WubiPhrasePlacement,
     /// 五笔用 86、98 还是新世纪码表；个人词条和学习记录也按它分开存。
     #[serde(default)]
     pub wubi_profile: WubiProfile,
@@ -2198,12 +2206,22 @@ pub struct Preferences {
         skip_serializing_if = "is_default_touch_nine_key_flick_threshold"
     )]
     pub touch_nine_key_flick_threshold: u16,
+    /// 全拼九键的精确拼写模式，默认关闭。
+    #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub touch_nine_key_precise: bool,
     /// 仅 Android 使用，其他宿主原样保留。
     #[serde(default)]
     pub android_text_trackpad: TextTrackpadPreferences,
     /// 中文触屏键盘的快捷符号，单个字素、去重，最多十二项；宿主只负责显示与提交。
     #[serde(default = "default_touch_quick_symbols")]
     pub touch_quick_punctuation_symbols: Vec<String>,
+    /// 「输入后返回主键盘符号」：在「符」「#+=」等符号键盘上写出这些符号后自动回到字母键盘。单个字素、去重，最多十二项；空列表（缺省）表示关闭。宿主只负责显示与提交。
+    #[serde(
+        default = "default_return_to_letters_symbols",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub touch_return_to_letters_symbols: Vec<String>,
     /// The optional buttons on the touch keyboard's toolbar, the counterpart of the floating toolbar's component switches. The voice entry stays under `touch_voice_shortcut`.
     #[serde(default)]
     pub touch_toolbar: TouchToolbarPreferences,
@@ -2424,6 +2442,10 @@ pub struct Preferences {
     #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
     #[serde(default, skip_serializing_if = "is_false")]
     pub enumeration_comma_slash: bool,
+    /// 中文标点下保留英文的键（#11890）：集合里的键原样输出 ASCII，其余键照旧出中文标点。每项是标点契约 `preserveEnglish` 段里的一个键（`crate::punctuation::PRESERVABLE_ENGLISH_PUNCTUATION`），不重复，校验在 `validate`。`\` 在集合里时不再参与「至少留一个顿号键」的归一，见 `crate::punctuation::punctuation_marks`。只作用于中文标点表，日文方案不受影响。缺省为空，与没有这个字段时逐字相同，为空时不写进文档。
+    #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserve_english_punctuation: Vec<String>,
     #[serde(default)]
     pub navigation: NavigationPreferences,
     #[serde(default)]
@@ -2600,6 +2622,10 @@ pub struct Preferences {
     #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
     #[serde(default, skip_serializing_if = "UpdateChannel::is_default")]
     pub update_channel: UpdateChannel,
+    /// macOS 设置应用在后台按 [`Self::update_channel`] 检查、下载并校验自己的完整安装包（Sparkle），下好后提示用户；安装仍由用户在提示里点「现在安装」触发，照常经过管理员授权，不在下次启动时自动安装。只在设置应用的主实例里生效，面板进程不检查。新装和缺字段时都是关闭，维护者在 #11681 决定由用户自行开启（https://github.com/metasequoiaime/msime/issues/11681#issuecomment-7215082122）。不影响输入法本体自己的 Sparkle 后台更新。与更新通道一样只属于本机：不随设置文件走（`settings_document::LOCAL_SECTIONS`），也不进账号同步；关闭时不写进文档。
+    #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub update_auto_download: bool,
 }
 
 #[cfg_attr(feature = "preferences-schema", derive(schemars::JsonSchema))]
@@ -3257,6 +3283,32 @@ fn is_default_candidate_font_weight(value: &CandidateFontWeight) -> bool {
     *value == CandidateFontWeight::default()
 }
 
+fn is_default_wubi_phrase_placement(value: &WubiPhrasePlacement) -> bool {
+    *value == WubiPhrasePlacement::default()
+}
+
+/// 五笔自造词落库时的初始权重档。`bottom` 沉底（默认，同码已有行最小权重 −1），`top` 置顶
+/// （同码已有行最大权重 + 1，86/98 各表独立算；只管入库这一次，之后照常参与调频）。
+#[cfg_attr(feature = "preferences-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WubiPhrasePlacement {
+    #[default]
+    Bottom,
+    Top,
+}
+
+impl WubiPhrasePlacement {
+    /// 文档和账号设置里的写法，不认识的值为 `None`。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "bottom" => Some(Self::Bottom),
+            "top" => Some(Self::Top),
+            _ => None,
+        }
+    }
+}
+
 #[cfg_attr(feature = "preferences-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -3660,14 +3712,21 @@ pub struct MixedInputPreferences {
     #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_true")]
     pub symbols: bool,
-    /// 快捷短语混进普通候选（Windows `utility.quick_phrase_candidates`，出厂关）：普通组字的编码精确等于某条快捷短语的编码时，短语混进普通候选：没有学习记录时落在首页最后几格（普通候选不满一页时接在它们之后），学过之后按 `quick_phrase_frequency` 学下来的位置。只对声明 `HostCapabilities::quick_phrase_candidates` 的宿主（Windows、macOS、Linux、HarmonyOS）生效；三个桌面宿主此前无条件混入，所以缺这个键的旧文档读作开；新装默认关，与 Windows 出厂一致，开着时不写进文档。
+    /// 快捷短语混进普通候选（Windows `utility.quick_phrase_candidates`，出厂关）：普通组字的编码精确匹配时加入短语。三个桌面宿主以前无条件混入，旧文档缺键读作开；Android 旧文档缺键读作关，开关的两种取值都要明确保存。各宿主的新装默认关。
     #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
-    #[serde(default = "enabled_by_default", skip_serializing_if = "is_true")]
+    #[serde(
+        default = "legacy_quick_phrase_mixed_input",
+        skip_serializing_if = "omit_quick_phrase_mixed_input"
+    )]
     pub quick_phrase: bool,
     /// 快捷短语参与调频（Windows `utility.quick_phrase_frequency`，出厂开）：常越过整组快捷短语选别的候选时整组后退，最多退到首页末位；选中组内短语时整组前移。默认开，与 Windows 出厂一致；只在混输打开时起作用，缺这个键的旧文档读作开。
     #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_true")]
     pub quick_phrase_frequency: bool,
+    /// 把普通候选里编码完全匹配的快捷短语组放到最前。默认关，缺字段沿用原有落位。
+    #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quick_phrase_first: bool,
 }
 
 impl Default for MixedInputPreferences {
@@ -3683,8 +3742,17 @@ impl Default for MixedInputPreferences {
             symbols: true,
             quick_phrase: false,
             quick_phrase_frequency: true,
+            quick_phrase_first: false,
         }
     }
+}
+
+fn legacy_quick_phrase_mixed_input() -> bool {
+    !cfg!(target_os = "android")
+}
+
+fn omit_quick_phrase_mixed_input(value: &bool) -> bool {
+    legacy_quick_phrase_mixed_input() && *value
 }
 
 /// 中文状态下首页默认展示的英文候选数（Windows `cn_en_mixed_input_first_page_count` 的出厂值）。
@@ -4029,6 +4097,12 @@ pub struct KeybindingPreferences {
     /// macOS 单按 Shift 只在可确认的可编辑焦点生效；依赖辅助功能权限，默认关闭。
     #[serde(default)]
     pub switch_language_shift_requires_editable: bool,
+    /// macOS 单按 Shift 从中文切到英文后，本次英文状态里的字母直接输出大写，再次切换或从其它入口改变中英文时恢复普通英文。默认关闭，缺字段的旧文档读成关闭；只有 macOS 宿主读它，界面随 macOS 原生设置迁移接入。
+    #[serde(default)]
+    pub shift_tap_uppercase_english: bool,
+    /// macOS 按住左 Option 约 400 毫秒（期间没有别的键或修饰键）打开表情与符号面板；右 Option 不受影响，短按和组合键照常交给应用，安全输入期间不生效。默认关闭，缺字段的旧文档读成关闭；只有 macOS 宿主读它，界面随 macOS 原生设置迁移接入。
+    #[serde(default)]
+    pub symbol_panel_left_option_hold: bool,
     #[serde(default)]
     pub switch_language_ctrl: bool,
     /// Linux 已默认处理这个组合键；关闭时交还应用，不改输入法框架的全局绑定。
@@ -4079,6 +4153,14 @@ pub struct KeybindingPreferences {
     #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub enter_quick_phrase: String,
+    /// 选中文字造词（#11949）：桌面宿主（Windows、macOS、Linux）在没有组字时按下它，读应用里选中的文字，打开预填了这段文字和建议编码的添加个人词条窗口。必须带 Ctrl、Alt 或 Meta；缺省不绑定，空串也表示不绑定。
+    #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub add_selected_word: String,
+    /// 打开云剪贴板面板的快捷键（#11677）；缺省不绑定，只在水杉是当前输入法时由宿主的按键路径认，不注册系统全局热键。
+    #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub open_cloud_clipboard: String,
 }
 
 /// 三个切换热键的出厂值，沿用旧版 Windows v0.11.1 `engine/contracts/input_state_shortcuts.h` 的 `defaultBinding`。
@@ -4105,6 +4187,16 @@ impl KeybindingPreferences {
     /// 自定义语音切换键；空串或非法写法为 `None`。
     pub fn voice_input_chord(&self) -> Option<crate::key_chord::KeyChord> {
         toggle_chord(&self.toggle_voice_input)
+    }
+
+    /// 选中文字造词键；空串或非法写法为 `None`。
+    pub fn add_selected_word_chord(&self) -> Option<crate::key_chord::KeyChord> {
+        toggle_chord(&self.add_selected_word)
+    }
+
+    /// 打开云剪贴板面板的快捷键；空串或非法写法为 `None`。
+    pub fn cloud_clipboard_chord(&self) -> Option<crate::key_chord::KeyChord> {
+        toggle_chord(&self.open_cloud_clipboard)
     }
 }
 
@@ -4136,6 +4228,12 @@ pub enum ToggleHotkeySlot {
     /// `keybindings.enter_quick_phrase`。
     #[serde(rename = "enter_quick_phrase")]
     QuickPhrase,
+    /// `keybindings.add_selected_word`。
+    #[serde(rename = "add_selected_word")]
+    AddSelectedWord,
+    /// `keybindings.open_cloud_clipboard`。
+    #[serde(rename = "open_cloud_clipboard")]
+    CloudClipboard,
 }
 
 /// 一个组合键已被谁占用：另一个切换热键，或某个开关随附的快捷键 / macOS 维护键。
@@ -4146,6 +4244,8 @@ pub enum ToggleChordOwner {
     Punctuation,
     VoiceInput,
     QuickPhrase,
+    AddSelectedWord,
+    CloudClipboard,
     /// `keybindings.switch_language_shift` 打开时 macOS 同时启用 `Shift+Space`。
     SwitchLanguageShift,
     /// `keybindings.switch_language_ctrl_space` 打开时的 `Ctrl+Space`。
@@ -4164,6 +4264,10 @@ pub enum ToggleChordOwner {
     VoiceHotkey,
     /// macOS 无开关的维护键 `Ctrl+Alt+Shift+KeyC/R/T`。
     MacosMaintenance,
+    /// macOS 候选窗口里删除第 1–8 个候选的 `Ctrl+Alt+Shift+Digit1`–`Digit8`（`InputController.mm` 的 `MSIMECandidateDeletionSlot`）；只在录键试写时拒绝，见 `KeybindingPreferences::recording_reserved_chords`。
+    MacosCandidateDeletion,
+    /// 应用里通用的编辑快捷键 `Ctrl`/`Meta` + `C`、`V`、`X`、`Z`、`A`；只在录键试写时拒绝，见 `KeybindingPreferences::recording_reserved_chords`。
+    EditingShortcut,
 }
 
 impl ToggleChordOwner {
@@ -4175,6 +4279,8 @@ impl ToggleChordOwner {
             Self::Punctuation => "toggle_punctuation",
             Self::VoiceInput => "toggle_voice_input",
             Self::QuickPhrase => "enter_quick_phrase",
+            Self::AddSelectedWord => "add_selected_word",
+            Self::CloudClipboard => "open_cloud_clipboard",
             Self::SwitchLanguageShift => "switch_language_shift",
             Self::SwitchLanguageCtrlSpace => "switch_language_ctrl_space",
             Self::SwitchLanguageCtrlAltSpace => "switch_language_ctrl_alt_space",
@@ -4184,6 +4290,8 @@ impl ToggleChordOwner {
             Self::MacosScreenKeyboard => "macos_screen_keyboard",
             Self::VoiceHotkey => "voice_hotkey",
             Self::MacosMaintenance => "macos_maintenance",
+            Self::MacosCandidateDeletion => "macos_candidate_deletion",
+            Self::EditingShortcut => "editing_shortcut",
         }
     }
 }
@@ -4204,7 +4312,7 @@ pub enum ToggleHotkeyRejection {
 
 impl KeybindingPreferences {
     /// 切换热键的槽位与当前 chord：空串或非法写法为 `None`（不绑定）。
-    fn toggle_chords(&self) -> [(ToggleHotkeySlot, Option<crate::key_chord::KeyChord>); 5] {
+    fn toggle_chords(&self) -> [(ToggleHotkeySlot, Option<crate::key_chord::KeyChord>); 7] {
         [
             (
                 ToggleHotkeySlot::EnglishCandidates,
@@ -4216,6 +4324,14 @@ impl KeybindingPreferences {
             (
                 ToggleHotkeySlot::QuickPhrase,
                 toggle_chord(&self.enter_quick_phrase),
+            ),
+            (
+                ToggleHotkeySlot::AddSelectedWord,
+                self.add_selected_word_chord(),
+            ),
+            (
+                ToggleHotkeySlot::CloudClipboard,
+                self.cloud_clipboard_chord(),
             ),
         ]
     }
@@ -4298,9 +4414,59 @@ impl KeybindingPreferences {
         occupied
     }
 
+    /// 录键时另外拒绝、但不进 `Preferences::validate` 占用表的组合键：macOS 候选窗口删除第 1–8 个候选的 `Ctrl+Alt+Shift+Digit1`–`Digit8`，以及应用里通用的 `Ctrl`/`Meta` + `C`、`V`、`X`、`Z`、`A`（复制、粘贴、剪切、撤销、全选），绑上它们会在水杉是当前输入法时把这些操作吃掉。不放进 `occupied_toggle_chords` 是因为那张表也约束已保存的文档：已经存了这类绑定的旧文档会整份读不出来。
+    fn recording_reserved_chords() -> Vec<(crate::key_chord::KeyChord, ToggleChordOwner)> {
+        let mut reserved = Vec::new();
+        for digit in 1..=8 {
+            reserved.push((
+                format!("Ctrl+Alt+Shift+Digit{digit}"),
+                ToggleChordOwner::MacosCandidateDeletion,
+            ));
+        }
+        for modifier in ["Ctrl", "Meta"] {
+            for letter in ['C', 'V', 'X', 'Z', 'A'] {
+                reserved.push((
+                    format!("{modifier}+Key{letter}"),
+                    ToggleChordOwner::EditingShortcut,
+                ));
+            }
+        }
+        reserved
+            .into_iter()
+            .map(|(text, owner)| {
+                (
+                    text.parse().expect("录键保留表里的写法必须是合法 chord"),
+                    owner,
+                )
+            })
+            .collect()
+    }
+
     /// 把 `text` 作为 `slot` 的绑定试写：通过时回规范写法（空串回空，表示不绑定）；
-    /// 不通过时给原因，冲突经 `owner` 指出占用它的是哪一项。
+    /// 不通过时给原因，冲突经 `owner` 指出占用它的是哪一项。设置页录键走这里，比读文档时的校验多拒绝 `recording_reserved_chords` 里的组合键。
     pub fn check_toggle_hotkey(
+        &self,
+        slot: ToggleHotkeySlot,
+        text: &str,
+        voice_hotkey_ctrl_f9: bool,
+    ) -> Result<String, ToggleHotkeyRejection> {
+        let canonical = self.check_stored_toggle_hotkey(slot, text, voice_hotkey_ctrl_f9)?;
+        if canonical.is_empty() {
+            return Ok(canonical);
+        }
+        let chord: crate::key_chord::KeyChord = canonical
+            .parse()
+            .expect("check_stored_toggle_hotkey 回的是规范写法");
+        for (reserved, owner) in Self::recording_reserved_chords() {
+            if chord.conflicts_with(&reserved) {
+                return Err(ToggleHotkeyRejection::Conflict { owner, chord });
+            }
+        }
+        Ok(canonical)
+    }
+
+    /// 读文档时的试写：写法、打字键、与其他切换热键和 `occupied_toggle_chords` 的冲突；不含 `recording_reserved_chords`。
+    fn check_stored_toggle_hotkey(
         &self,
         slot: ToggleHotkeySlot,
         text: &str,
@@ -4312,8 +4478,13 @@ impl KeybindingPreferences {
         }
         let chord: crate::key_chord::KeyChord =
             text.parse().map_err(ToggleHotkeyRejection::Invalid)?;
-        if slot == ToggleHotkeySlot::QuickPhrase
-            && !(chord.modifiers.ctrl || chord.modifiers.alt || chord.modifiers.meta)
+        // 打开入口的几个快捷键不能是打字键：不带 Ctrl、Alt 或 Meta 的组合会把正常输入吃掉。
+        if matches!(
+            slot,
+            ToggleHotkeySlot::QuickPhrase
+                | ToggleHotkeySlot::AddSelectedWord
+                | ToggleHotkeySlot::CloudClipboard
+        ) && !(chord.modifiers.ctrl || chord.modifiers.alt || chord.modifiers.meta)
         {
             return Err(ToggleHotkeyRejection::Invalid(
                 crate::key_chord::KeyChordError::MissingShortcutModifier,
@@ -4331,6 +4502,8 @@ impl KeybindingPreferences {
                         ToggleHotkeySlot::Punctuation => ToggleChordOwner::Punctuation,
                         ToggleHotkeySlot::VoiceInput => ToggleChordOwner::VoiceInput,
                         ToggleHotkeySlot::QuickPhrase => ToggleChordOwner::QuickPhrase,
+                        ToggleHotkeySlot::AddSelectedWord => ToggleChordOwner::AddSelectedWord,
+                        ToggleHotkeySlot::CloudClipboard => ToggleChordOwner::CloudClipboard,
                     },
                     chord,
                 });
@@ -4352,6 +4525,8 @@ impl KeybindingPreferences {
             &mut self.toggle_punctuation,
             &mut self.toggle_voice_input,
             &mut self.enter_quick_phrase,
+            &mut self.add_selected_word,
+            &mut self.open_cloud_clipboard,
         ] {
             if let Ok(chord) = text.trim().parse::<crate::key_chord::KeyChord>() {
                 *text = chord.to_string();
@@ -4365,6 +4540,8 @@ impl Default for KeybindingPreferences {
         Self {
             switch_language_shift: true,
             switch_language_shift_requires_editable: false,
+            shift_tap_uppercase_english: false,
+            symbol_panel_left_option_hold: false,
             switch_language_ctrl: false,
             switch_language_ctrl_space: true,
             switch_language_ctrl_alt_space: true,
@@ -4378,6 +4555,8 @@ impl Default for KeybindingPreferences {
             toggle_punctuation: default_toggle_punctuation(),
             toggle_voice_input: String::new(),
             enter_quick_phrase: String::new(),
+            add_selected_word: String::new(),
+            open_cloud_clipboard: String::new(),
         }
     }
 }
@@ -4594,8 +4773,13 @@ pub fn default_touch_quick_symbols() -> Vec<String> {
         .to_vec()
 }
 
+/// 「输入后返回主键盘符号」的默认清单：空列表，没配置过的人行为不变。
+pub fn default_return_to_letters_symbols() -> Vec<String> {
+    Vec::new()
+}
+
 /// 规范化原生设置提交的单字素列表；保留组合 emoji，过滤控制字符与空白。
-pub fn normalize_touch_quick_symbols(symbols: &[String]) -> Vec<String> {
+fn normalize_single_grapheme_symbols(symbols: &[String]) -> Vec<String> {
     let mut normalized = Vec::new();
     for symbol in symbols {
         let value = symbol.trim();
@@ -4610,11 +4794,22 @@ pub fn normalize_touch_quick_symbols(symbols: &[String]) -> Vec<String> {
             break;
         }
     }
+    normalized
+}
+
+/// 快捷符号的规范形式：规则见 [`normalize_single_grapheme_symbols`]，没有有效项时换成出厂列表。
+pub fn normalize_touch_quick_symbols(symbols: &[String]) -> Vec<String> {
+    let normalized = normalize_single_grapheme_symbols(symbols);
     if normalized.is_empty() {
         default_touch_quick_symbols()
     } else {
         normalized
     }
+}
+
+/// 「输入后返回主键盘」的符号列表：规则与快捷符号相同，但没有有效项时保持为空——空列表就是关闭，不能换成某端的默认表，否则这项功能会对没设置过的人默默打开。
+pub fn normalize_return_to_letters_symbols(symbols: &[String]) -> Vec<String> {
+    normalize_single_grapheme_symbols(symbols)
 }
 
 /// 九键左侧符号栏一张表最多几项，与 Android `NineKeySidebarPolicy.MAX_SYMBOLS` 相同。
@@ -4809,6 +5004,7 @@ impl Default for Preferences {
             candidate_layout: CandidateLayout::default(),
             candidate_preedit_style: CandidatePreeditStyle::default(),
             show_candidate_preedit_area: true,
+            inline_preedit_fallback: true,
             show_candidate_page_number: true,
             show_candidate_status: true,
             tsf_preedit_style: PreeditStyle::default(),
@@ -4828,6 +5024,7 @@ impl Default for Preferences {
             wubi_z_wildcard: false,
             wubi_fifth_code_top_commit: true,
             wubi_mixed_pinyin: false,
+            wubi_phrase_placement: WubiPhrasePlacement::default(),
             wubi_profile: WubiProfile::default(),
             touch_keyboard_layout: TouchKeyboardLayout::default(),
             touch_keyboard_split_portrait: false,
@@ -4863,7 +5060,9 @@ impl Default for Preferences {
             touch_language_key_side: TouchLanguageKeySide::default(),
             touch_nine_key_swipe_digits: TouchNineKeySwipeDigits::default(),
             touch_nine_key_flick_threshold: TOUCH_NINE_KEY_FLICK_THRESHOLD_DEFAULT,
+            touch_nine_key_precise: false,
             touch_quick_punctuation_symbols: default_touch_quick_symbols(),
+            touch_return_to_letters_symbols: default_return_to_letters_symbols(),
             touch_toolbar: TouchToolbarPreferences::default(),
             harmony_toolbar: HarmonyToolbarPreferences::default(),
             last_chinese_scheme: None,
@@ -4925,6 +5124,7 @@ impl Default for Preferences {
             bracket_style: BracketStyle::Solid,
             enumeration_comma_backslash: true,
             enumeration_comma_slash: false,
+            preserve_english_punctuation: Vec::new(),
             navigation: NavigationPreferences::default(),
             keybindings: KeybindingPreferences::default(),
             word_character: WordCharacterPreferences::default(),
@@ -4970,6 +5170,7 @@ impl Default for Preferences {
             usage_reporting: true,
             usage_reporting_consent: None,
             update_channel: UpdateChannel::Stable,
+            update_auto_download: false,
         }
     }
 }
@@ -5000,6 +5201,8 @@ pub enum FuzzyPinyinRule {
     IanIang,
     #[serde(rename = "uan-uang")]
     UanUang,
+    #[serde(rename = "un-ong")]
+    UnOng,
 }
 
 impl FuzzyPinyinRule {
@@ -5016,6 +5219,7 @@ impl FuzzyPinyinRule {
             Self::InIng => 1 << 8,
             Self::IanIang => 1 << 9,
             Self::UanUang => 1 << 10,
+            Self::UnOng => 1 << 11,
         }
     }
 }
@@ -5258,10 +5462,18 @@ pub struct HelpcodePreferences {
     #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
     #[serde(default, skip_serializing_if = "is_false")]
     pub strict_filter: bool,
+    /// 辅助码命中时原首选退到命中组末尾（引擎 `SessionOptions::helpcode_demote_first`）。默认关闭：一码重排、两码筛选都保留原有相对顺序；缺键的旧文档读作关，关闭时不写进文档。
+    #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub demote_first: bool,
     /// 十四／十八键组码后可放下分隔符输入辅助码（引擎 `SessionOptions::grid_helpcode`）；默认关闭，关闭时不写进文档。
     #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
     #[serde(default, skip_serializing_if = "is_false")]
     pub grid: bool,
+    /// 全拼组字后按反引号进入部件辅助段，用部件全拼筛当前候选（#11804，引擎 `SessionOptions::component_filter_backtick`）。只在 `quanpin_helpcode` 里读，`shuangpin_helpcode` 的这个键不起作用；不依赖 `enabled` 和辅助码表。默认关闭（https://github.com/metasequoiaime/msime/issues/11804 维护者的决定），缺键的旧文档读作关，关闭时不写进文档。
+    #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub component_filter_backtick: bool,
     /// 双拼专属的辅助码触发方式，对应 Windows v0.11.1 `[helpcode]` 组里 `shuangpin_helpcode_direct` 起的十一枚键；`quanpin_helpcode` 不读这一段。等于默认值时不写进文档，旧文档缺这一段时按 [`ShuangpinHelpcodeModes::default`] 处理。
     #[cfg_attr(feature = "preferences-schema", schemars(!skip_serializing_if))]
     #[serde(default, skip_serializing_if = "ShuangpinHelpcodeModes::is_default")]
@@ -5276,7 +5488,9 @@ impl Default for HelpcodePreferences {
             trigger_key: String::new(),
             show_in_candidate_window: true,
             strict_filter: false,
+            demote_first: false,
             grid: false,
+            component_filter_backtick: false,
             modes: ShuangpinHelpcodeModes::default(),
         }
     }
@@ -5359,7 +5573,9 @@ fn default_quanpin_helpcode() -> HelpcodePreferences {
         trigger_key: String::new(),
         show_in_candidate_window: false,
         strict_filter: false,
+        demote_first: false,
         grid: false,
+        component_filter_backtick: false,
         modes: ShuangpinHelpcodeModes::default(),
     }
 }
@@ -5414,7 +5630,9 @@ fn default_shuangpin_helpcode() -> HelpcodePreferences {
         trigger_key: String::new(),
         show_in_candidate_window: true,
         strict_filter: false,
+        demote_first: false,
         grid: false,
+        component_filter_backtick: false,
         modes: ShuangpinHelpcodeModes::default(),
     }
 }
@@ -5890,6 +6108,14 @@ impl Preferences {
         {
             return Err(PreferencesError::InvalidTouchQuickSymbols);
         }
+        if self.touch_return_to_letters_symbols
+            != normalize_return_to_letters_symbols(&self.touch_return_to_letters_symbols)
+        {
+            return Err(PreferencesError::InvalidTouchReturnToLettersSymbols);
+        }
+        if !crate::punctuation::preserve_english_keys_valid(&self.preserve_english_punctuation) {
+            return Err(PreferencesError::InvalidPreserveEnglishPunctuation);
+        }
         if [
             &self.touch_nine_key_sidebar_symbols,
             &self.touch_nine_key_digit_sidebar_symbols,
@@ -5980,12 +6206,36 @@ impl Preferences {
         if self.word_character.enabled && paging {
             return Err(PreferencesError::ConflictingKeyBindings);
         }
-        // 切换热键两两不同，且不占已被其他开关认走的组合键。保留表随各开关开合：开关关掉时组合键已经还给应用，绑给它不冲突。占用表的完整说明见 `KeybindingPreferences::occupied_toggle_chords`，设置页的录键试写走同一个表。
+        // 切换热键两两不同，且不占已被其他开关认走的组合键。保留表随各开关开合：开关关掉时组合键已经还给应用，绑给它不冲突。占用表的完整说明见 `KeybindingPreferences::occupied_toggle_chords`，设置页的录键试写走同一个表。录键另外拒绝的 `recording_reserved_chords` 只约束这一版才有的 `add_selected_word` 和 `open_cloud_clipboard`：它们没有旧文档，Linux 上又只能手改文件，读文档就是它们唯一的关口；已发布的字段不加，免得存过这类绑定的旧文档整份读不出来。
         let keybindings = &self.keybindings;
         keybindings
-            .check_toggle_hotkey(
+            .check_stored_toggle_hotkey(
                 ToggleHotkeySlot::QuickPhrase,
                 &keybindings.enter_quick_phrase,
+                self.voice_input.hotkey_ctrl_f9,
+            )
+            .map_err(|rejection| match rejection {
+                ToggleHotkeyRejection::Invalid(_) => PreferencesError::InvalidToggleHotkey,
+                ToggleHotkeyRejection::Conflict { .. } => {
+                    PreferencesError::ConflictingToggleHotkeys
+                }
+            })?;
+        keybindings
+            .check_toggle_hotkey(
+                ToggleHotkeySlot::AddSelectedWord,
+                &keybindings.add_selected_word,
+                self.voice_input.hotkey_ctrl_f9,
+            )
+            .map_err(|rejection| match rejection {
+                ToggleHotkeyRejection::Invalid(_) => PreferencesError::InvalidToggleHotkey,
+                ToggleHotkeyRejection::Conflict { .. } => {
+                    PreferencesError::ConflictingToggleHotkeys
+                }
+            })?;
+        keybindings
+            .check_toggle_hotkey(
+                ToggleHotkeySlot::CloudClipboard,
+                &keybindings.open_cloud_clipboard,
                 self.voice_input.hotkey_ctrl_f9,
             )
             .map_err(|rejection| match rejection {
@@ -6006,6 +6256,8 @@ impl Preferences {
             &keybindings.toggle_punctuation,
             &keybindings.toggle_voice_input,
             &keybindings.enter_quick_phrase,
+            &keybindings.add_selected_word,
+            &keybindings.open_cloud_clipboard,
         ] {
             if text.trim().is_empty() {
                 continue;
@@ -6094,6 +6346,10 @@ pub enum PreferencesError {
     InvalidTextTrackpad,
     #[error("快捷符号必须是去重的单字素列表，最多十二项且不含空白或控制字符")]
     InvalidTouchQuickSymbols,
+    #[error("返回主键盘的符号必须是去重的单字素列表，最多十二项且不含空白或控制字符")]
+    InvalidTouchReturnToLettersSymbols,
+    #[error("保留英文的标点键必须是中文标点会改写的单个 ASCII 键，且不能重复")]
+    InvalidPreserveEnglishPunctuation,
     #[error("九键左侧符号栏必须是去重的列表，最多三十项、用空格连起来不超过 200 个 UTF-16 单元，每项最多四个码位且不含空白或控制字符")]
     InvalidTouchNineKeySidebarSymbols,
     #[error(
@@ -6878,6 +7134,7 @@ impl PreferencesStore {
                 FuzzyPinyinRule::InIng,
                 FuzzyPinyinRule::IanIang,
                 FuzzyPinyinRule::UanUang,
+                FuzzyPinyinRule::UnOng,
             ]
             .into_iter()
             .collect();
@@ -7276,6 +7533,14 @@ fn settle_newer_values_on_read(document: &mut serde_json::Value) {
             .is_some_and(|value| WubiProfile::parse(value).is_none())
         {
             *profile = "wubi86".into();
+        }
+    }
+    if let Some(placement) = document.pointer_mut("/preferences/wubi_phrase_placement") {
+        if placement
+            .as_str()
+            .is_some_and(|value| WubiPhrasePlacement::parse(value).is_none())
+        {
+            *placement = "bottom".into();
         }
     }
     if let Some(layout) = document.pointer_mut("/preferences/korean/layout") {
@@ -7753,5 +8018,68 @@ mod quick_symbols_tests {
         assert!(invalid.validate().is_err());
         let many: Vec<_> = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬".graphemes(true).map(str::to_owned).collect();
         assert_eq!(normalize_touch_quick_symbols(&many).len(), 12);
+    }
+
+    /// 「输入后返回主键盘符号」与快捷符号共用单字素规则；缺省是空列表（关闭）。
+    #[test]
+    fn return_to_letters_symbols_are_validated_and_default_to_empty() {
+        assert!(Preferences::default()
+            .touch_return_to_letters_symbols
+            .is_empty());
+        // 缺键（这一版之前写的文档）补成缺省的空列表。
+        let mut legacy = serde_json::to_value(Preferences::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("touch_return_to_letters_symbols");
+        let parsed = serde_json::from_value::<Preferences>(legacy).unwrap();
+        assert!(parsed.touch_return_to_letters_symbols.is_empty());
+        // 空列表不写进文档：没配置过与显式关闭都是「不跳转」。
+        let off = serde_json::to_value(Preferences {
+            touch_return_to_letters_symbols: Vec::new(),
+            ..Preferences::default()
+        })
+        .unwrap();
+        assert!(off.get("touch_return_to_letters_symbols").is_none());
+        let parsed = serde_json::from_value::<Preferences>(off).unwrap();
+        assert!(parsed.touch_return_to_letters_symbols.is_empty());
+        assert!(parsed.validate().is_ok());
+        assert_eq!(
+            normalize_return_to_letters_symbols(&[]),
+            Vec::<String>::new()
+        );
+        let symbols = vec![
+            "，".to_owned(),
+            "，".to_owned(),
+            "。".to_owned(),
+            "ab".to_owned(),
+            " \n".to_owned(),
+            "😀".to_owned(),
+        ];
+        let normalized = normalize_return_to_letters_symbols(&symbols);
+        assert_eq!(normalized, ["，", "。", "😀"]);
+        let directory = tempfile::tempdir().unwrap();
+        let store = PreferencesStore::new(directory.path());
+        let mut snapshot = store.load().unwrap();
+        snapshot.preferences.touch_return_to_letters_symbols = normalized.clone();
+        store.save(snapshot.revision, snapshot.preferences).unwrap();
+        assert_eq!(
+            store
+                .load()
+                .unwrap()
+                .preferences
+                .touch_return_to_letters_symbols,
+            normalized
+        );
+        let invalid = Preferences {
+            touch_return_to_letters_symbols: symbols,
+            ..Preferences::default()
+        };
+        assert!(matches!(
+            invalid.validate(),
+            Err(PreferencesError::InvalidTouchReturnToLettersSymbols)
+        ));
+        let many: Vec<_> = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬".graphemes(true).map(str::to_owned).collect();
+        assert_eq!(normalize_return_to_letters_symbols(&many).len(), 12);
     }
 }

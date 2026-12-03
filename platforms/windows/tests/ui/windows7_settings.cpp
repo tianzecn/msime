@@ -495,8 +495,10 @@ int main() {
   assert(body && language && caps);
 #if MSIME_EDITION_IS_FULL
   assert(GetDlgItem(body, japanese_toggle) != nullptr);
+  assert(GetDlgItem(body, trilingual_cycle) != nullptr);
 #else
   assert(GetDlgItem(body, japanese_toggle) == nullptr);
+  assert(GetDlgItem(body, trilingual_cycle) == nullptr);
 #endif
   pump_until([&] { return IsWindowEnabled(language) != FALSE; });
   assert(SendMessageW(caps, BM_GETCHECK, 0, 0) == BST_CHECKED);
@@ -978,13 +980,13 @@ int main() {
   saved = store.load();
   assert(saved.snapshot->revision() == before_fuzzy + 1);
   assert(saved.snapshot->preferences().at("fuzzy_pinyin").at("seeded") == true);
-  assert(saved.snapshot->preferences().at("fuzzy_pinyin").at("rules").size() == 11);
+  assert(saved.snapshot->preferences().at("fuzzy_pinyin").at("rules").size() == 12);
   click(fuzzy_rule_first);
   click(fuzzy_enabled);
   assert(!IsWindowEnabled(GetDlgItem(body, fuzzy_rule_first)));
-  assert(store.load().snapshot->preferences().at("fuzzy_pinyin").at("rules").size() == 10);
+  assert(store.load().snapshot->preferences().at("fuzzy_pinyin").at("rules").size() == 11);
   click(fuzzy_enabled);
-  assert(store.load().snapshot->preferences().at("fuzzy_pinyin").at("rules").size() == 10);
+  assert(store.load().snapshot->preferences().at("fuzzy_pinyin").at("rules").size() == 11);
   saved = store.load();
   click(fuzzy_reset);
   assert(reset_confirmations == 1 && store.load().snapshot->revision() == saved.snapshot->revision());
@@ -1110,6 +1112,14 @@ int main() {
     saved = store.load();
     assert(saved.snapshot->preferences().at("shuangpin_helpcode").at("strict_filter") == true);
     assert(!saved.snapshot->preferences().at("quanpin_helpcode").value("strict_filter", false));
+    // 「原首选后移」出厂关、缺字段时显示关；勾上双拼那一项只写双拼这一族。
+    assert(!checked(helpcode_demote_first) && !checked(helpcode_demote_first + 1));
+    assert(enabled_control(helpcode_demote_first + 1));
+    click(helpcode_demote_first + 1);
+    saved = store.load();
+    assert(saved.snapshot->preferences().at("shuangpin_helpcode").at("demote_first") == true);
+    assert(!saved.snapshot->preferences().at("quanpin_helpcode").value("demote_first", false));
+    assert(checked(helpcode_demote_first + 1));
     // 关掉末尾直接后三行可改，分号的出厂值仍是开。
     click(modes);
     assert(store.load().snapshot->preferences().at("shuangpin_helpcode").at("modes").at("direct") == false);
@@ -1255,6 +1265,43 @@ int main() {
     click(scheme_wubi_selection);
     assert(!IsWindowEnabled(GetDlgItem(body, scheme_wubi_second)));
     assert(store.load().snapshot->preferences().at("wubi_candidate_selection").at("second_key") == "'");
+    // 五笔自造词位置：与学习开关同组，只在五笔方案且学习开启时出现。先放进学习和一份已经存的置顶值，重画后这一行才在。
+    const bool learning_before = store.load().snapshot->preferences().at("learning").get<bool>();
+    saved = store.load();
+    const auto placement_seed = store.save(*saved.snapshot,
+        {{{"learning"}, true}, {{"wubi_phrase_placement"}, "top"}});
+    assert(placement_seed.outcome == Outcome::saved);
+    SendMessageW(host, WM_COMMAND, MAKEWPARAM(reload_settings, BN_CLICKED), 0);
+    pump_until([&] { return IsWindowEnabled(language) != FALSE; });
+    select_tab(L"候选与联想");
+    assert((GetWindowLongPtrW(GetDlgItem(body, wubi_phrase_placement), GWL_STYLE) & WS_VISIBLE) != 0);
+    assert(IsWindowEnabled(GetDlgItem(body, wubi_phrase_placement)));
+    assert(SendMessageW(GetDlgItem(body, wubi_phrase_placement), CB_GETCOUNT, 0, 0) == 2);
+    // 存着 top 时选中「同码词前」；选回「同码词后」按缺省处理，文档里不留下这一项。
+    assert(SendMessageW(GetDlgItem(body, wubi_phrase_placement), CB_GETCURSEL, 0, 0) == 1);
+    select_value(wubi_phrase_placement, 0);
+    assert(!store.load().snapshot->preferences().contains("wubi_phrase_placement"));
+    select_value(wubi_phrase_placement, 1);
+    assert(store.load().snapshot->preferences().at("wubi_phrase_placement") == "top");
+    // 关掉学习：这一行和「?」一起收起来，页面高度缩短，后面的行跟着上移。
+    RECT next_before{};
+    GetWindowRect(GetDlgItem(body, enter_learns_english_word), &next_before);
+    click(learn_candidates);
+    pump_until([&] { return (GetWindowLongPtrW(GetDlgItem(body, wubi_phrase_placement), GWL_STYLE) & WS_VISIBLE) == 0; });
+    assert(store.load().snapshot->preferences().at("learning") == false);
+    assert((GetWindowLongPtrW(GetDlgItem(body, wubi_phrase_placement_help), GWL_STYLE) & WS_VISIBLE) == 0);
+    assert(!IsWindowEnabled(GetDlgItem(body, wubi_phrase_placement)));
+    RECT next_after{};
+    GetWindowRect(GetDlgItem(body, enter_learns_english_word), &next_after);
+    assert(next_after.top < next_before.top);
+    // 还原学习开关，下面的用例照旧。
+    saved = store.load();
+    const auto learning_restore = store.save(*saved.snapshot,
+        {{{"learning"}, learning_before}, {{"wubi_phrase_placement"}, "bottom"}});
+    assert(learning_restore.outcome == Outcome::saved);
+    SendMessageW(host, WM_COMMAND, MAKEWPARAM(reload_settings, BN_CLICKED), 0);
+    pump_until([&] { return IsWindowEnabled(language) != FALSE; });
+    select_tab(L"输入方案");
   }
   // 粤语双拼是粤拼方案下的选项：只在粤拼下可选，选回粤拼后文档按默认值处理。
   if (offered("cantonese")) {
@@ -1506,6 +1553,13 @@ int main() {
   assert(!store.load().snapshot->preferences().contains("candidate_corner_radius"));
   select_value(appearance_radius, 9);
   assert(store.load().snapshot->preferences().at("candidate_corner_radius") == 8);
+  // 行高与行距（#11939）：可选字段，选数值写进共享偏好、选第一项「跟随皮肤」清掉。
+  select_value(appearance_item_padding_vertical, 3);
+  assert(store.load().snapshot->preferences().at("candidate_item_padding_vertical") == 2);
+  select_value(appearance_item_spacing, 5);
+  assert(store.load().snapshot->preferences().at("candidate_item_spacing") == 4);
+  select_value(appearance_item_spacing, 0);
+  assert(!store.load().snapshot->preferences().contains("candidate_item_spacing"));
   select_value(appearance_preedit, 1);
   select_value(appearance_inline, 1);
   assert(store.load().snapshot->preferences().at("candidate_preedit_style") == "empty");

@@ -22,6 +22,12 @@ constexpr int Stroke = 9;
 
 // ---- Host-only traits ----
 
+// 日语候选的下一页用主键盘 =。同时核对键码与字符，保留 Shift 打出的 + 和小键盘加号。
+constexpr bool JapaneseEqualKey(unsigned code, unsigned character)
+{
+    return code == 0xBB && character == '=';
+}
+
 // The letter the Engine receives takes its case from Shift alone, so Caps Lock does not change it (Dubeolsik binds jamo by case; see korean_letter in tsf/HostKoreanKey.h).
 constexpr bool FoldsLetterCase(int scheme) { return scheme == Korean; }
 
@@ -43,9 +49,6 @@ constexpr bool CancelRestoresRaw(int scheme) { return scheme == Vietnamese || sc
 
 // A choice from the list fixes one reading and keeps the conversion composing in the TIP's own host session, which a row picked or a page turned by the mouse in the Server's candidate window would leave behind, so the list is driven from the keyboard only. A Korean Hanja click ends the syllable on both sides and stays clickable.
 constexpr bool KeyboardOnlyCandidateList(int scheme) { return scheme == Zhuyin; }
-
-// 整句改字（MSIME_CONVERSION_LEFT / MSIME_CONVERSION_RIGHT）只在全拼和双拼里有：不带修饰键的左右键交给引擎的改字命令。Shift/Ctrl+左右在所有方案里（全拼、双拼也一样）都是分段命令（MSIME_MOVE_LEFT_SEGMENT / MSIME_MOVE_RIGHT_SEGMENT），按音节移动拼音光标。引擎在进不了改字时把改字命令当作字母光标命令，所以宿主只按方案区分。
-constexpr bool EditsSentence(int scheme) { return scheme == Quanpin || scheme == Shuangpin; }
 
 // Stroke's five stroke keys, the Engine's STROKES (crates/engine/src/stroke/mod.rs): h 横, s 竖, p 撇, n 点, z 折. Only they start a composition; the wildcard x only extends one.
 inline constexpr std::string_view kStrokeKeys = "hspnz";
@@ -348,7 +351,7 @@ constexpr int japanese_toggle_target(int running, std::string_view last_chinese_
     return -1;
 }
 
-// Ctrl+Shift+J 写回存储的两项，-1 表示不切换、什么都不写。
+// Ctrl+Shift+J 和中日英循环写回存储的两项。`scheme` 为 -1 表示不切换、什么都不写；只有 `last_chinese_scheme` 为 -1 时保留存储里的值（循环从韩文、越南文或藏文去日语）。
 struct JapaneseToggleWrite
 {
     int scheme = -1;
@@ -365,6 +368,24 @@ constexpr JapaneseToggleWrite japanese_toggle_write(std::string_view scheme_name
     if (target < 0)
         return {};
     return {target, IsChinese(running) ? running : target};
+}
+
+// 中日英循环里换方案的那一步要写回的两项（`keybindings.trilingual_cycle`，顺序在 crates/client-core/src/language_cycle.rs）。和 Ctrl+Shift+J 不同，方向由 TIP 定：`toward_japanese` 为真时从任何不是日语的方案去日语（韩文、越南文、藏文也算中文那一态，和 macOS 一样），跑的是中文方案就把它记进 `last_chinese_scheme`，不是时 `last_chinese_scheme` 为 -1、保留存储里的值；为假时回到 japanese_toggle_target 给出的中文方案。已经在目标那一头（去日语时已是日语、回中文时已是中文方案）或版本不同时提供两头时什么都不写。
+constexpr JapaneseToggleWrite trilingual_cycle_write(std::string_view scheme_name, std::string_view last_chinese_scheme,
+                                                     LanguageDictionaryPresence installed, bool toward_japanese,
+                                                     OfferedSchemes offered = edition_schemes())
+{
+    if (!offers_japanese_toggle(offered))
+        return {};
+    const int running = effective_scheme(scheme_name, last_chinese_scheme, installed, offered);
+    if (toward_japanese)
+        return running == Japanese ? JapaneseToggleWrite{} : JapaneseToggleWrite{Japanese, IsChinese(running) ? running : -1};
+    if (IsChinese(running))
+        return {};
+    const int target = japanese_toggle_target(running, last_chinese_scheme, installed, offered);
+    if (target < 0)
+        return {};
+    return {target, target};
 }
 
 // The mode of a configured `scheme` preference. An unknown name is Chinese: host-api falls back to quanpin for it.

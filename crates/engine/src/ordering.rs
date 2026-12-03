@@ -63,6 +63,11 @@ pub trait CandidateScorer: Send {
         0
     }
 
+    /// 键位网格静态证据分支比较的条数。默认 0，沿用九条；测量时可显式扩大窗口。
+    fn grid_comparison_limit(&self) -> usize {
+        0
+    }
+
     /// 词网格整句之间比较时（[`rerank_pick`] 的静态证据分支），词网格逐字分在混合里的权重，模型逐字分占其余。默认 0.5，等权，是在随包 `model-v1` 上定的（`.agents/notes/implemented/bug-fix/2026-10-14-rerank-static-evidence.md`）。更准的模型可以让它少一些：ONNX Runtime 后端报 0.3，见 `.agents/notes/implemented/feature/2026-11-02-onnx-static-evidence-weight.md`。
     fn static_evidence_weight(&self) -> f64 {
         0.5
@@ -613,7 +618,7 @@ pub fn rerank_pick<'a, R: OrderRowSource<'a> + ?Sized>(
     )
 }
 
-/// 同 [`rerank_pick`]，但静态证据分支比较几条由调用方给（`pool`，取它与九条中较大的那个，最多 [`MAX_SENTENCE_POOL`]），而不是打分器报的整句池。引擎只在 26 键全拼上多解读法（`Session::set_sentence_pool`）；九宫格和 14 键的列表来自几十条切分，比较整池只会多花时间、不在逐键耗时的估计里，runtime 在键位网格上传 0。
+/// 同 [`rerank_pick`]，但静态证据分支比较几条由调用方给（`pool`，取它与九条中较大的那个，最多 [`MAX_SENTENCE_POOL`]）。引擎只在 26 键全拼上多解读法（`Session::set_sentence_pool`）；键位网格使用打分器单独给出的比较上限。
 pub fn rerank_pick_within<'a, R: OrderRowSource<'a> + ?Sized>(
     reranker: &mut dyn CandidateScorer,
     context: &str,
@@ -1012,10 +1017,14 @@ pub fn runner_up_order_pinned<'a, R: OrderRowSource<'a> + ?Sized>(
             row.source == LATTICE_SOURCE && row.corrected && lattice(index, &row)
         }
     });
+    // 整串的读法还得回答整段按键：同样是 `Generated` 的日期时间值（`riqi` 后面的 2026年12月1日、2026-12-01）不是读法，引擎标它们不回答按键。只按来源和字数认时，年月日行和 ISO 行同为十个字的日子里 ISO 行被当成第二条读法提到「📅日期」入口前面。整张表没有一行回答整段按键时照旧只按来源和字数认：光标后编辑里每行只回答光标后那一段，快照里全标不回答，降位仍要把那一段的次选读法挪走。
+    let any_answers = (0..count).any(|index| rows.get(index).answers_key);
+    let reading =
+        |index: usize, row: &OrderRow<'_>| (row.answers_key || !any_answers) && lattice(index, row);
     // 读法按第一条字面读法的字数认：坐首位的纠错句字数常和字面读法不同，按它认就一条字面读法也认不出来，整页都是不成句的读法。
     let width = (0..rows.len())
         .map(|index| (index, rows.get(index)))
-        .find(|(index, row)| Some(*index) != pinned && lattice(*index, row))
+        .find(|(index, row)| Some(*index) != pinned && reading(*index, row))
         .map(|(_, row)| row.text.chars().count())?;
     if width < SENTENCE_SYLLABLES {
         return None;
@@ -1033,7 +1042,7 @@ pub fn runner_up_order_pinned<'a, R: OrderRowSource<'a> + ?Sized>(
     };
     let seated = |index: usize| {
         let row = rows.get(index);
-        Some(index) != pinned && lattice(index, &row) && row.text.chars().count() == width
+        Some(index) != pinned && reading(index, &row) && row.text.chars().count() == width
     };
     // 整句池让引擎挪过座位时（见 [`runner_up_order_pooled`]），字数不同、同样读满整串的词网格行是另一种切分的读法。只有全拼和五笔的拼音回退走全拼引擎的整句池。
     let pooled = pool > crate::lattice::decode::SENTENCE_PATHS
@@ -1574,6 +1583,42 @@ mod tests {
             runner_up_order_pooled(0, &rows, &[], 32),
             Some(vec![0, 1, 3, 4, 2, 6, 5, 7])
         );
+    }
+
+    /// 引擎标不回答按键的生成行（`riqi` 后面的日期值）不是读法：2026年12月1日 与 2026-12-01 同为十个字，也不把 ISO 行提到「📅日期」入口前面，整句池下不当成另一种切分挪到词库词后面。
+    #[test]
+    fn date_values_that_do_not_answer_the_key_stay_in_place() {
+        let value = |text| OrderRow {
+            answers_key: false,
+            ..row(text, LATTICE_SOURCE)
+        };
+        let menu = OrderRow {
+            answers_key: false,
+            ..row("📅日期", 9)
+        };
+        let rows = [
+            row("日期", 0),
+            value("2026年12月1日"),
+            menu,
+            value("2026-12-01"),
+            value("2026年12月1日 星期二"),
+            row("日企", 0),
+        ];
+        assert_eq!(runner_up_order(0, &rows), None);
+        assert_eq!(runner_up_order_pooled(0, &rows, &[], 32), None);
+        // 一行都不回答整段按键时（光标后编辑）照旧按来源和字数认读法。
+        let segment = |text| OrderRow {
+            answers_key: false,
+            ..row(text, LATTICE_SOURCE)
+        };
+        let rows = [
+            segment("吃火锅"),
+            segment("痴火锅"),
+            segment("吃货"),
+            segment("尺火锅"),
+            segment("吃货锅"),
+        ];
+        assert_eq!(runner_up_order(0, &rows), Some(vec![0, 1, 3, 2, 4]));
     }
 
     /// 只回答按键前缀或补全到按键之后的生成行不是整串的读法，字数不同时留在原位。

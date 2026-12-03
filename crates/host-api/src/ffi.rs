@@ -13,6 +13,9 @@ use crate::*;
 use lru::LruCache;
 use std::num::NonZeroUsize;
 
+#[cfg(all(test, feature = "onnx-rerank"))]
+pub(crate) mod onnx_cache_probe;
+
 pub(crate) fn serialized_runtime_view(session: &HostSession) -> Result<Value, String> {
     serde_json::to_value(session.runtime.view()).map_err(|error| error.to_string())
 }
@@ -338,6 +341,16 @@ const PAUSE_HOST_DEFERS_ON_DESKTOP: bool = cfg!(any(
     all(target_os = "linux", not(target_env = "ohos"))
 ));
 
+#[cfg(test)]
+thread_local! {
+    static KEYBOARD_RERANKER_OFF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn keyboard_reranker_off_calls() -> usize {
+    KEYBOARD_RERANKER_OFF_CALLS.with(std::cell::Cell::get)
+}
+
 /// 同 [`keyboard_reranker`]，按 `mount` 决定挂在按键上还是延后到停顿。
 ///
 /// 停顿时重解的宿主（[`RerankerMount::KeystrokeOrPause`]）上，ONNX 模型一页超过 [`PAUSE_HOST_KEYSTROKE_PAGE_MS`] 时延后：按键上不挂，引擎照没有模型时那样解码，宿主停顿时 runtime 才带着它重解一遍（`Runtime::settle_deferred_scorer`），诊断写 `keyboard reranker at pause`，细节是原来那一档的类别和细节。随包的句子模型不延后：它只在按键上挂，照旧按 [`KEYSTROKE_RERANK_LIMIT_MS`] 决定挂不挂。
@@ -353,10 +366,13 @@ pub(crate) fn keyboard_reranker_for(
     #[cfg(feature = "onnx-rerank")]
     let root = onnx_rerank_source(resources, bundle, models, sound_packs, state_root);
     if mount == RerankerMount::Off {
+        #[cfg(test)]
+        KEYBOARD_RERANKER_OFF_CALLS.with(|calls| calls.set(calls.get() + 1));
         #[cfg(feature = "onnx-rerank")]
         if let Some(root) = root.as_deref() {
             onnx_rerankers().release(root);
         }
+        crate::clear_keyboard_reranker_diagnostic_dedup(resources);
         return None;
     }
     #[cfg(feature = "onnx-rerank")]
@@ -373,16 +389,21 @@ pub(crate) fn keyboard_reranker_for(
                     Box::new(SharedOnnxScorer::new(attached.scorer));
                 if defers_to_pause(mount, attached.page_ms) {
                     report_keyboard_reranker(
+                        resources,
                         KEYBOARD_RERANKER_AT_PAUSE,
                         &format!("{}: {}", attached.category, attached.detail),
                     );
                     return Some(MountedReranker::Pause(scorer));
                 }
-                report_keyboard_reranker(attached.category, &attached.detail);
+                report_keyboard_reranker(resources, attached.category, &attached.detail);
                 return Some(MountedReranker::Keystroke(scorer));
             }
             OnnxAttach::OverLimit(detail) => {
-                report_keyboard_reranker(KEYBOARD_RERANKER_OVER_BUDGET, &detail);
+                report_keyboard_reranker(resources, KEYBOARD_RERANKER_OVER_BUDGET, &detail);
+                return None;
+            }
+            OnnxAttach::LowMemory(detail) => {
+                report_keyboard_reranker(resources, KEYBOARD_RERANKER_LOW_MEMORY, &detail);
                 return None;
             }
             OnnxAttach::Unavailable => {}
@@ -394,8 +415,85 @@ pub(crate) fn keyboard_reranker_for(
         .map(MountedReranker::Keystroke)
 }
 
+/// 进程缓存里已经有结论时当场取出逐键重排器（[`OnnxRerankers`] 已加载或已量出超限，或随包模型已在 `SENTENCE_MODELS` 与 `MEASURED` 中），不起操作系统线程、不重读模型文件；还需要读文件或自测时返回 `None`，由调用方起后台线程走 [`keyboard_reranker_for`]。
+pub(crate) fn cached_keyboard_reranker_for(
+    mount: RerankerMount,
+    resources: &str,
+    bundle: Option<&str>,
+    models: Option<&str>,
+    sound_packs: Option<&Path>,
+    state_root: Option<&Path>,
+    configured: Option<&str>,
+) -> Option<Option<MountedReranker>> {
+    if mount == RerankerMount::Off {
+        return None;
+    }
+    #[cfg(feature = "onnx-rerank")]
+    if let Some(root) = onnx_rerank_source(resources, bundle, models, sound_packs, state_root) {
+        let pause = mount == RerankerMount::KeystrokeOrPause;
+        let limit = if pause {
+            PAUSE_RERANK_LIMIT_MS
+        } else {
+            KEYSTROKE_RERANK_LIMIT_MS
+        };
+        let cached = {
+            let rerankers = onnx_rerankers();
+            let cached = rerankers.attach_cached(
+                &root,
+                LARGE_RERANK_MODEL_BUDGET_MS,
+                limit,
+                available_memory(),
+            );
+            #[cfg(test)]
+            if cached.is_none() {
+                onnx_cache_probe::record_miss(
+                    rerankers
+                        .loaded
+                        .as_ref()
+                        .and_then(|loaded| loaded.directory.parent()),
+                    &root,
+                );
+            }
+            cached
+        }?;
+        match cached {
+            OnnxAttach::Attached(attached) => {
+                let scorer: Box<dyn msime_input_runtime::CandidateScorer> =
+                    Box::new(SharedOnnxScorer::new(attached.scorer));
+                if defers_to_pause(mount, attached.page_ms) {
+                    report_keyboard_reranker(
+                        resources,
+                        KEYBOARD_RERANKER_AT_PAUSE,
+                        &format!("{}: {}", attached.category, attached.detail),
+                    );
+                    return Some(Some(MountedReranker::Pause(scorer)));
+                }
+                report_keyboard_reranker(resources, attached.category, &attached.detail);
+                return Some(Some(MountedReranker::Keystroke(scorer)));
+            }
+            OnnxAttach::OverLimit(detail) => {
+                report_keyboard_reranker(resources, KEYBOARD_RERANKER_OVER_BUDGET, &detail);
+                return Some(None);
+            }
+            OnnxAttach::LowMemory(detail) => {
+                report_keyboard_reranker(resources, KEYBOARD_RERANKER_LOW_MEMORY, &detail);
+                return Some(None);
+            }
+            OnnxAttach::Unavailable => {}
+        }
+    }
+    #[cfg(not(feature = "onnx-rerank"))]
+    let _ = (bundle, models, sound_packs, state_root);
+    cached_bundled_keyboard_reranker(resources, configured, KEYSTROKE_RERANK_LIMIT_MS)
+        .map(|scorer| scorer.map(MountedReranker::Keystroke))
+}
+
 /// 诊断类别：这台设备上模型打一页重负载超过 [`KEYSTROKE_RERANK_LIMIT_MS`]，没挂逐键重排。
 pub(crate) const KEYBOARD_RERANKER_OVER_BUDGET: &str = "keyboard reranker over budget";
+
+/// 诊断类别：进程可用内存少于 [`RERANK_MODEL_MIN_AVAILABLE`]，这个会话没加载模型、没挂逐键重排。
+#[cfg(feature = "onnx-rerank")]
+pub(crate) const KEYBOARD_RERANKER_LOW_MEMORY: &str = "keyboard reranker skipped (low memory)";
 
 /// 诊断类别：模型挂上了，但这台设备跑不进逐键预算，延后到宿主停顿时才用（[`RerankerMount::KeystrokeOrPause`]）。细节是原来那一档的类别和细节。
 #[cfg(feature = "onnx-rerank")]
@@ -455,16 +553,57 @@ fn calibrate_bundled(model: &Arc<SentenceModel>) -> f64 {
     times[times.len() / 2]
 }
 
+static MEASURED: OnceLock<Mutex<std::collections::HashMap<PathBuf, f64>>> = OnceLock::new();
+
+fn bundled_calibration_cache() -> &'static Mutex<std::collections::HashMap<PathBuf, f64>> {
+    MEASURED.get_or_init(Mutex::default)
+}
+
 /// 随包句子模型在这个进程里量过的结果，按模型路径记：同一个路径的模型在进程里只加载一次（[`sentence_model`]），量一次就够，之后每个会话直接按结论挂或不挂，老手机上不再为它卡一次。
 fn bundled_calibration(path: &Path, model: &Arc<SentenceModel>) -> f64 {
-    static MEASURED: OnceLock<Mutex<std::collections::HashMap<PathBuf, f64>>> = OnceLock::new();
-    let mut measured = MEASURED
-        .get_or_init(Mutex::default)
+    let mut measured = bundled_calibration_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *measured
         .entry(path.to_path_buf())
         .or_insert_with(|| calibrate_bundled(model))
+}
+
+/// 只从已初始化的 `SENTENCE_MODELS` 与 `MEASURED` 缓存里取随包句子模型或已知不可用的结论；模型还没加载或还没量过时返回 `None`，交给后台线程完成。
+fn cached_bundled_keyboard_reranker(
+    resources: &str,
+    configured: Option<&str>,
+    limit_ms: f64,
+) -> Option<Option<Box<dyn msime_input_runtime::CandidateScorer>>> {
+    let path = sentence_model_path(resources, configured);
+    let slot = {
+        let mut cache = sentence_model_cache().lock().ok()?;
+        cache.get(&path).cloned()?
+    };
+    let Some(model) = slot.get()?.as_ref() else {
+        report_keyboard_reranker(
+            resources,
+            "keyboard reranker missing",
+            &path.display().to_string(),
+        );
+        return Some(None);
+    };
+    let measured = {
+        let measured = bundled_calibration_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *measured.get(&path)?
+    };
+    let detail = format!(
+        "{} (page {measured:.1} ms, limit {limit_ms:.1} ms)",
+        path.display()
+    );
+    if measured > limit_ms {
+        report_keyboard_reranker(resources, KEYBOARD_RERANKER_OVER_BUDGET, &detail);
+        return Some(None);
+    }
+    report_keyboard_reranker(resources, "keyboard reranker bundled model", &detail);
+    Some(Some(Box::new(Reranker::new(Arc::clone(model)))))
 }
 
 /// 随包句子模型（`model-v1`，纯 Rust 参考实现）当逐键重排器：先量这台设备上它打一页重负载要多久，不超过 `limit_ms` 才挂。没有 ONNX Runtime 的构建（32 位的安卓与鸿蒙、Win7）和还没带上 ONNX 模型的宿主走这里；Mac 上一页约 6 ms，挂；Pixel 3 XL 上约 60 ms，不挂。
@@ -475,7 +614,11 @@ pub(crate) fn bundled_keyboard_reranker(
 ) -> Option<Box<dyn msime_input_runtime::CandidateScorer>> {
     let path = sentence_model_path(resources, configured);
     let Some(model) = sentence_model(resources, configured) else {
-        report_keyboard_reranker("keyboard reranker missing", &path.display().to_string());
+        report_keyboard_reranker(
+            resources,
+            "keyboard reranker missing",
+            &path.display().to_string(),
+        );
         return None;
     };
     let measured = bundled_calibration(&path, &model);
@@ -484,16 +627,18 @@ pub(crate) fn bundled_keyboard_reranker(
         path.display()
     );
     if measured > limit_ms {
-        report_keyboard_reranker(KEYBOARD_RERANKER_OVER_BUDGET, &detail);
+        report_keyboard_reranker(resources, KEYBOARD_RERANKER_OVER_BUDGET, &detail);
         return None;
     }
-    report_keyboard_reranker("keyboard reranker bundled model", &detail);
+    report_keyboard_reranker(resources, "keyboard reranker bundled model", &detail);
     Some(Box::new(Reranker::new(model)))
 }
 
-/// 「增强」开着时逐键重排挂的是哪一个，写一行诊断。类别本身就说明了档位（`keyboard reranker onnx large`、`keyboard reranker onnx small`、可用内存不够加载大的时的 `keyboard reranker onnx small (low memory)`、`keyboard reranker bundled model`、`keyboard reranker missing`，以及这台设备跑不进逐键预算、没挂的 `keyboard reranker over budget`，和跑不进逐键预算、延后到宿主停顿时才用的 `keyboard reranker at pause`），只留类别的宿主（macOS、iOS）也看得出来；细节是模型目录、大模型的自测毫秒数、挂上的那一档打一页的毫秒数和上限（`page … ms, limit … ms`）、给它的整句池（`sentence pool …`）、可用内存，以及是不是与之前的会话共用（`(shared)`）。只在会话建立和开关打开时写，不在按键路径上写。
-fn report_keyboard_reranker(category: &'static str, detail: &str) {
-    crate::diagnostics::report(category, detail);
+/// 「增强」开着时逐键重排挂的是哪一个，写一行诊断。类别本身就说明了档位（`keyboard reranker onnx large`、`keyboard reranker onnx small`、可用内存不够加载大的时的 `keyboard reranker onnx small (low memory)`、`keyboard reranker bundled model`、`keyboard reranker missing`，以及这台设备跑不进逐键预算、没挂的 `keyboard reranker over budget`，可用内存太少、两档都没加载的 `keyboard reranker skipped (low memory)`，和跑不进逐键预算、延后到宿主停顿时才用的 `keyboard reranker at pause`），只留类别的宿主（macOS、iOS）也看得出来；细节是模型目录、大模型的自测毫秒数、挂上的那一档打一页的毫秒数和上限（`page … ms, limit … ms`）、给它的整句池（`sentence pool …`）、可用内存，以及是不是与之前的会话共用（`(shared)`）。只在会话建立和开关打开时写，不在按键路径上写；同一个资源目录下连续相同的 `(category, detail)`（比较时去掉末尾的 `" (shared)"`）只报一次，直到开关关闭（[`RerankerMount::Off`]）或状态改变。
+fn report_keyboard_reranker(resources: &str, category: &'static str, detail: &str) {
+    if crate::should_report_keyboard_reranker_diagnostic(resources, category, detail) {
+        crate::diagnostics::report(category, detail);
+    }
 }
 
 /// 放 ONNX 重排模型的目录：随包资源目录的上一级，与 `settled-model/`、`language-dictionaries/` 一样是资源目录的兄弟。不放进资源目录本身，因为那里必须与词库锁逐项相符（`ResourceStore::verify` 只放过 `helpcodes/`），多一个目录整套资源就校验失败。
@@ -616,6 +761,12 @@ pub(crate) fn sentence_pool_for(page_ms: f64) -> Option<usize> {
 #[cfg(feature = "onnx-rerank")]
 pub(crate) const LARGE_RERANK_MODEL_MIN_AVAILABLE: u64 = 120 << 20;
 
+/// 进程可用内存少于这么多时两档都不加载，这个会话不挂逐键重排，诊断写 [`KEYBOARD_RERANKER_LOW_MEMORY`]；不退到随包的句子模型，它更大。
+///
+/// iPad 的键盘扩展上限比 iPhone 低得多：#11852 的 iPad Air 5（iPadOS 17.0）上 `mem` + `avail` 只有 89 MiB，会话建立、偏好应用完已经 `mem=63 avail=26`，这时仍按 [`LARGE_RERANK_MODEL_MIN_AVAILABLE`] 加载了小模型，键盘随后被系统结束，几秒后又重新加载，周而复始。小模型的加载峰值 17 MiB、打字时 11 到 12 MiB（数字见上），门槛是峰值再留 23 MiB 给之后才画出来的键盘界面和打字时涨起来的词库页面。没加载就没有档位要沿用：下一个会话按那时的可用内存重新判断。
+#[cfg(feature = "onnx-rerank")]
+pub(crate) const RERANK_MODEL_MIN_AVAILABLE: u64 = 40 << 20;
+
 /// 一次图运行用几个线程。安卓手机多是四个大核加四个小核：Pixel 3 XL 上用 `rerank_latency` 在真实运行时里量，手机模型每键整键 p95 两线程 10.8 ms、三线程 10.0 ms、四线程 9.3 ms，所以安卓用四线程。苹果的 A 系列芯片只有两个大核，四线程在 iPhone XR 和 iPhone 17 上都比两线程慢；桌面两线程已在预算之内，不多占核。
 #[cfg(all(feature = "onnx-rerank", target_os = "android"))]
 const RERANK_MODEL_THREADS: usize = 4;
@@ -690,11 +841,12 @@ pub(crate) struct OnnxRerankers {
     pool_rule: Option<PoolRule>,
 }
 
-/// [`OnnxRerankers::attach`] 的结果：挂上了哪一个；装着 ONNX 模型、但挂得上的那一档在这台设备上打一页超过上限（[`KEYSTROKE_RERANK_LIMIT_MS`]），于是什么都不挂（带诊断细节）；或者一个 ONNX 模型都读不了，交给随包的句子模型。
+/// [`OnnxRerankers::attach`] 的结果：挂上了哪一个；装着 ONNX 模型、但挂得上的那一档在这台设备上打一页超过上限（[`KEYSTROKE_RERANK_LIMIT_MS`]），于是什么都不挂（带诊断细节）；进程可用内存少于 [`RERANK_MODEL_MIN_AVAILABLE`]，一个都不加载、什么都不挂（带诊断细节）；或者一个 ONNX 模型都读不了，交给随包的句子模型。
 #[cfg(feature = "onnx-rerank")]
 pub(crate) enum OnnxAttach {
     Attached(AttachedOnnxReranker),
     OverLimit(String),
+    LowMemory(String),
     Unavailable,
 }
 
@@ -704,7 +856,7 @@ impl OnnxAttach {
     pub(crate) fn attached(self) -> Option<AttachedOnnxReranker> {
         match self {
             Self::Attached(attached) => Some(attached),
-            Self::OverLimit(_) | Self::Unavailable => None,
+            Self::OverLimit(_) | Self::LowMemory(_) | Self::Unavailable => None,
         }
     }
 }
@@ -712,6 +864,14 @@ impl OnnxAttach {
 /// [`OnnxRerankers`] 定整句池的规则：一页的毫秒数 → 放得下的池，`None` 是 9 条也放不下。
 #[cfg(feature = "onnx-rerank")]
 pub(crate) type PoolRule = Box<dyn FnMut(f64) -> Option<usize> + Send>;
+
+#[cfg(all(test, feature = "onnx-rerank"))]
+pub(crate) fn onnx_reranker_loaded_root() -> Option<PathBuf> {
+    onnx_rerankers()
+        .loaded
+        .as_ref()
+        .and_then(|loaded| loaded.directory.parent().map(Path::to_path_buf))
+}
 
 #[cfg(feature = "onnx-rerank")]
 fn onnx_rerankers() -> std::sync::MutexGuard<'static, OnnxRerankers> {
@@ -759,6 +919,7 @@ impl OnnxRerankers {
 
     /// 给一个新会话挂重排器。已经为 `root` 加载过、两个模型文件都没换时直接共用（细节标 `(shared)`）；否则定档位并加载：
     ///
+    /// - `available`（字节）少于 [`RERANK_MODEL_MIN_AVAILABLE`] 时一个都不加载，返回 [`OnnxAttach::LowMemory`]，也不退到随包的句子模型；不记下任何结论，下一次挂按那时的可用内存重新判断。
     /// - 两个都装了：`available`（字节）少于 [`LARGE_RERANK_MODEL_MIN_AVAILABLE`] 时直接用小的，不先加载大的去自测；否则加载大的、量它打一页重负载要多久，超过 `budget_ms` 就换小的。没超过、但它在按键预算里只比较得了九条而小模型比较得了整池时，也换小的（[`Self::small_for_pool`]，桌面的情形）。按量出来的速度选，不按机型名单选。
     /// - 只装了一个就用那一个；大的读不了就用小的。
     /// - 挂上的那一档还要过 `limit_ms`：过了 `budget_ms` 留用的大模型自然在内；小模型和只装了一个的那一个各量一次同一页（`OnnxScorer::calibrate`，不改它排不排上屏后联想），超过就不挂，返回 [`OnnxAttach::OverLimit`]，也不退到随包的句子模型——那个在同一台设备上只会更慢。换下来的大模型超过换档线、却没有小的可换时，同样按 `limit_ms` 决定还挂不挂它。
@@ -796,6 +957,9 @@ impl OnnxRerankers {
                 detail: format!("{} (shared)", loaded.detail),
                 page_ms: loaded.page_ms,
             });
+        }
+        if let Some(detail) = too_little_memory(root, stamps, available) {
+            return OnnxAttach::LowMemory(detail);
         }
         if large_stamp.is_none() || small_stamp.is_none() {
             return match self.load_within(&large, stamps, LARGE, String::new(), limit_ms) {
@@ -990,6 +1154,88 @@ impl OnnxRerankers {
         OnnxAttach::Attached(self.keep(directory, stamps, scorer, category, note, measured))
     }
 
+    /// 不读模型文件也不自测，只看当前已加载的重排器或已记下的超限结论能不能直接回答本次挂载；还需要读盘或自测时返回 `None`。
+    pub(crate) fn attach_cached(
+        &self,
+        root: &Path,
+        budget_ms: f64,
+        limit_ms: f64,
+        available: Option<u64>,
+    ) -> Option<OnnxAttach> {
+        let large = root.join(RERANK_MODEL_DIRECTORY);
+        let small = root.join(SMALL_RERANK_MODEL_DIRECTORY);
+        let (large_stamp, small_stamp) = (model_stamp(&large), model_stamp(&small));
+        let stamps = [large_stamp, small_stamp];
+        if let Some(loaded) = self
+            .loaded
+            .as_ref()
+            .filter(|loaded| loaded.directory.parent() == Some(root) && loaded.stamps == stamps)
+        {
+            if loaded.page_ms > limit_ms {
+                return Some(OnnxAttach::OverLimit(format!(
+                    "{} (page {:.1} ms, limit {limit_ms:.1} ms)",
+                    loaded.directory.display(),
+                    loaded.page_ms
+                )));
+            }
+            return Some(OnnxAttach::Attached(AttachedOnnxReranker {
+                scorer: Arc::clone(&loaded.scorer),
+                category: loaded.category,
+                detail: format!("{} (shared)", loaded.detail),
+                page_ms: loaded.page_ms,
+            }));
+        }
+        if let Some(detail) = too_little_memory(root, stamps, available) {
+            return Some(OnnxAttach::LowMemory(detail));
+        }
+        match (large_stamp, small_stamp) {
+            (None, None) => Some(OnnxAttach::Unavailable),
+            (Some(_), None) => self
+                .measured(&large, large_stamp)
+                .filter(|&measured| measured > limit_ms)
+                .map(|measured| {
+                    OnnxAttach::OverLimit(format!(
+                        "{} (page {measured:.1} ms, limit {limit_ms:.1} ms)",
+                        large.display()
+                    ))
+                }),
+            (None, Some(_)) => self
+                .measured(&small, small_stamp)
+                .filter(|&measured| measured > limit_ms)
+                .map(|measured| {
+                    OnnxAttach::OverLimit(format!(
+                        "{} (page {measured:.1} ms, limit {limit_ms:.1} ms)",
+                        small.display()
+                    ))
+                }),
+            (Some(_), Some(_)) => {
+                if let Some(available) =
+                    available.filter(|&bytes| bytes < LARGE_RERANK_MODEL_MIN_AVAILABLE)
+                {
+                    let measured = self
+                        .measured(&small, small_stamp)
+                        .filter(|&measured| measured > limit_ms)?;
+                    return Some(OnnxAttach::OverLimit(format!(
+                        "{} (available {} MiB, large needs {} MiB) (page {measured:.1} ms, limit {limit_ms:.1} ms)",
+                        small.display(),
+                        available >> 20,
+                        LARGE_RERANK_MODEL_MIN_AVAILABLE >> 20
+                    )));
+                }
+                let large_ms = self
+                    .measured(&large, large_stamp)
+                    .filter(|&measured| measured > budget_ms)?;
+                let small_ms = self
+                    .measured(&small, small_stamp)
+                    .filter(|&measured| measured > limit_ms)?;
+                Some(OnnxAttach::OverLimit(format!(
+                    "{} (calibrated {large_ms:.1} ms, budget {budget_ms:.1} ms) (page {small_ms:.1} ms, limit {limit_ms:.1} ms)",
+                    small.display()
+                )))
+            }
+        }
+    }
+
     /// 「增强」关掉时放开 `root` 下的重排器：还挂着它的会话照常用到结束，之后模型的内存就还给系统。自测结果留着，再打开时不重测。
     pub(crate) fn release(&mut self, root: &Path) {
         if self
@@ -1048,6 +1294,25 @@ impl OnnxRerankers {
     }
 }
 
+/// 装着 ONNX 模型、而 `available`（字节）少于 [`RERANK_MODEL_MIN_AVAILABLE`] 时，`OnnxAttach::LowMemory` 的诊断细节；不知道可用内存或一个模型都没装时是 `None`。已经加载、可以共用的那一份不经过这里：共用不再多占内存。
+#[cfg(feature = "onnx-rerank")]
+fn too_little_memory(
+    root: &Path,
+    stamps: [ModelStamp; 2],
+    available: Option<u64>,
+) -> Option<String> {
+    if stamps.iter().all(Option::is_none) {
+        return None;
+    }
+    let available = available.filter(|&bytes| bytes < RERANK_MODEL_MIN_AVAILABLE)?;
+    Some(format!(
+        "{} (available {} MiB, needs {} MiB)",
+        root.display(),
+        available >> 20,
+        RERANK_MODEL_MIN_AVAILABLE >> 20
+    ))
+}
+
 #[cfg(feature = "onnx-rerank")]
 fn load_onnx_reranker(directory: &Path) -> Option<msime_onnx_rerank::OnnxScorer> {
     let info = std::fs::read_to_string(directory.join("model.json")).ok()?;
@@ -1093,6 +1358,7 @@ pub mod providers;
 pub mod reporting;
 pub mod session;
 pub mod session_store;
+pub mod settings_controls;
 pub mod settled;
 pub mod skin_image;
 pub mod spacing;
@@ -1127,6 +1393,7 @@ pub use pack_downloads::*;
 pub use plugins::*;
 pub use providers::*;
 pub use session::*;
+pub use settings_controls::*;
 pub use settled::*;
 pub use skin_image::*;
 pub use touch_shuangpin_settings::*;

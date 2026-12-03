@@ -1,8 +1,12 @@
 name: Release Windows 7
 
+# 发版就是在 main 上推 windows7-vX.Y.Z tag（AGENTS.md「发版」）。Windows 7 只有正式版，没有测试版通道，带 -beta 的 tag 直接失败。scripts/release-ref.py 在构建前核对 tag 与 platforms/windows/version-win7.txt 一致、提交在 origin/main 上。推 tag 的运行没有输入，按默认值只打 full。在 main 上手动触发、把 release 下拉选成测试版或正式版时，这次运行按版本号自己打 tag 并发布，不用再推 tag（scripts/release-ref.py、scripts/create-release-tag.sh）；在别的 ref 上手动触发只构建；ref 是已有的 tag 时与推送它相同。
 on:
+  push:
+    tags: ['windows7-v*']
   workflow_dispatch:
     inputs:
+      release: {description: "在 main 上手动触发时发版：按版本号打 tag（测试版取下一个 -beta.N）、推上去并发布，见 scripts/release-ref.py；在 tag 上手动触发时不起作用，看 publish", required: false, default: 不发布, type: choice, options: [不发布, 正式版]}
       edition:
         description: '要构建的 Windows 版本'
         required: false
@@ -10,19 +14,42 @@ on:
         type: choice
         options: [full, wubi, pinyin, japanese, vietnamese, tibetan]
       publish:
-        description: '发布正式版到 GitHub Release（仅 full，必须从 main 触发）'
+        description: 'ref 是 windows7-v tag 时发布到 GitHub Release（仅 full）；其他 ref 只构建'
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
   contents: read
 
+# 同一 ref 上的新运行取消旧的，免得 PR 连推几次时排队构建；在 main 上用 release 下拉发版的运行单独一组、从不被取消，否则之后在 main 上再点一次只构建的运行，会把打到一半的发版取消掉，留下一个没有 release 的 tag。
 concurrency:
-  group: release-windows7-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: release-windows7-${{ github.event.pull_request.number || github.ref }}${{ inputs.release == '正式版' && '-release' || '' }}
+  cancel-in-progress: ${{ inputs.release != '正式版' }}
 
 jobs:
+  # 先定下这次发不发布：只有通过 release-ref.py 核对的 windows7-v tag 运行才发布，而且只发 full。
+  version:
+    name: 核对发布 tag
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: resolve
+        env:
+          PUBLISH_INPUT: ${{ inputs.publish }}
+          RELEASE_INPUT: "${{ inputs.release }}"
+          EDITION: ${{ github.event.inputs.edition || 'full' }}
+        run: |
+          set -euo pipefail
+          publish="$(python3 scripts/release-ref.py --prefix windows7-v --version-file platforms/windows/version-win7.txt --stable-only | sed -n 's/^publish=//p')"
+          [[ "$publish" != true || "$EDITION" == full ]] || { echo '正式版只支持 full' >&2; exit 1; }
+    outputs:
+      publish: ${{ steps.resolve.outputs.publish }}
+
   official-plugins:
     name: 构建官方插件包
     runs-on: depot-ubuntu-24.04-4
@@ -148,7 +175,7 @@ jobs:
 
   package:
     name: Windows 7 安装包（${{ github.event.inputs.edition || 'full' }}）
-    needs: [official-plugins, runtime]
+    needs: [version, official-plugins, runtime]
     runs-on: windows-2022
     timeout-minutes: 240
     env:
@@ -326,7 +353,7 @@ jobs:
             $env:MSIME_REQUIRE_WORDBOOKS = '1'
             $env:MSIME_REQUIRE_LANGUAGE_DICTIONARIES = '1'
             ./platforms/windows/installer/Prepare-PackageFiles.ps1 -Edition $env:EDITION -Windows7Architecture $arch -TargetVersion $version -NoticesDirectory "$PWD/target/windows7-notices" -DesktopResourcesDirectory $env:MSIME_DESKTOP_RESOURCES -PackageDirectory "$PWD/target/windows7-package/$env:EDITION/$arch"
-            if ('${{ inputs.publish }}' -ne 'true') {
+            if ('${{ needs.version.outputs.publish }}' -ne 'true') {
               ./platforms/windows/installer/Sign-PackageBinaries-Local.ps1 -PackageDirectory "$PWD/target/windows7-package/$env:EDITION/$arch"
             }
             ./platforms/windows/installer/Compile-Installer.ps1 -IsccPath $iscc -Edition $env:EDITION -Windows7Architecture $arch -TargetVersion $version -SourceDirectory "$PWD/target/windows7-package/$env:EDITION/$arch" -OutputDirectory "$PWD/target/windows7-installer"
@@ -336,7 +363,7 @@ jobs:
           foreach ($arch in @('x64', 'x86')) {
             $installer = Join-Path $PWD "target/windows7-installer/${base}_v${version}_win7_${arch}.exe"
             if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw "安装包不存在：$installer" }
-            if ('${{ inputs.publish }}' -ne 'true') {
+            if ('${{ needs.version.outputs.publish }}' -ne 'true') {
               ./platforms/windows/installer/Sign-Installer-Local.ps1 -InstallerPath $installer
             }
             $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -372,7 +399,7 @@ jobs:
           $identityPath = Join-Path $env:RUNNER_TEMP 'windows7-identity.xml'
           $xml.Save($identityPath)
           $installer = "target/windows7-installer/${base}_v${version}_win7_x64.exe"
-          $skipSignature = '${{ inputs.publish }}' -eq 'true'
+          $skipSignature = '${{ needs.version.outputs.publish }}' -eq 'true'
           ./platforms/windows/installer/tests/windows7-install-smoke.ps1 -Installer $installer -IdentityFile $identityPath -Architecture x64 -SkipSignatureCheck:$skipSignature
 
       - name: 上传 Win7 安装包
@@ -387,8 +414,8 @@ jobs:
 
   publish:
     name: 发布 Win7 正式版
-    needs: package
-    if: ${{ inputs.publish }}
+    needs: [version, package]
+    if: ${{ needs.version.outputs.publish == 'true' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -412,14 +439,18 @@ jobs:
           [[ ${#files[@]} -eq 4 ]] || { echo "安装包 artifact 文件数量错误：${#files[@]}" >&2; exit 1; }
           for file in "${files[@]}"; do cp -- "$file" "dist/$(basename -- "$file")"; done
 
+      # 在 main 上手动发版（release 下拉）时 tag 还不存在：发布前用 GITHUB_TOKEN 把它打在这次构建的提交上，GITHUB_TOKEN 推的 tag 不会再触发一次推 tag 的发布；推 tag 的运行里它已经在，这一步只核对它指向这个提交（scripts/create-release-tag.sh）。
+      - name: Create the release tag
+        shell: bash
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: bash scripts/create-release-tag.sh "windows7-v$(tr -d '\r\n' < platforms/windows/version-win7.txt)" "$(git rev-parse HEAD)"
       - name: 校验并发布 Win7 安装包
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PUBLISH_TOKEN || github.token }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo '正式版只能从 main 发布' >&2; exit 1; }
-          [[ '${{ inputs.edition }}' == full ]] || { echo '正式版只支持 full' >&2; exit 1; }
+          # 只在 version 作业核对过的 windows7-v tag 上运行：tag 的版本号等于 version-win7.txt，提交在 origin/main 上，版本只有 full。
           version="$(tr -d '\r\n' < platforms/windows/version-win7.txt)"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Win7 版本号无效' >&2; exit 1; }
           base="$(python3 platforms/windows/scripts/edition_windows.py field --edition full installer_base_name)"

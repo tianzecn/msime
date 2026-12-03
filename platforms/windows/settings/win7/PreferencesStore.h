@@ -71,21 +71,30 @@ public:
            change.path == std::vector<std::string>{"mixed_input", "enabled"} ||
            change.path == std::vector<std::string>{"mixed_input", "symbols"} ||
            change.path == std::vector<std::string>{"mixed_input", "japanese"} ||
+           change.path == std::vector<std::string>{"mixed_input", "quick_phrase"} ||
+           change.path == std::vector<std::string>{"mixed_input", "quick_phrase_first"} ||
            change.path == std::vector<std::string>{"local_modes", "chaizi"} ||
            change.path == std::vector<std::string>{"local_modes", "symbol"} ||
            change.path == std::vector<std::string>{"local_modes", "super_jianpin_slash"} ||
            change.path == std::vector<std::string>{"fuzzy_pinyin", "seeded"} ||
            change.path == std::vector<std::string>{"quanpin_helpcode", "strict_filter"} ||
-           change.path == std::vector<std::string>{"shuangpin_helpcode", "strict_filter"});
+           change.path == std::vector<std::string>{"shuangpin_helpcode", "strict_filter"} ||
+           change.path == std::vector<std::string>{"quanpin_helpcode", "demote_first"} ||
+           change.path == std::vector<std::string>{"shuangpin_helpcode", "demote_first"});
       const bool optional_style = change.value.is_string() &&
           (change.path == std::vector<std::string>{"quote_style"} ||
            change.path == std::vector<std::string>{"bracket_style"} ||
            change.path == std::vector<std::string>{"last_chinese_scheme"} ||
+           // 五笔自造词位置缺省 `bottom` 时共享序列化不写这一项，第一次选「置顶」要能补上叶字段。
+           change.path == std::vector<std::string>{"wubi_phrase_placement"} ||
            // 语音标点是 auto 时共享序列化不写这一项，第一次改成别的取值要能补上叶字段。
            change.path == std::vector<std::string>{"voice_input", "punctuation_mode"});
       const bool optional_font = change.value.is_string() && change.path == std::vector<std::string>{"candidate_english_font"};
+      // 圆角、候选行高与行距（#11939）缺省时共享序列化不写这一项，第一次选数值要能补上叶字段。
       const bool optional_radius = (change.value.is_number_integer() || change.value.is_null()) &&
-          change.path == std::vector<std::string>{"candidate_corner_radius"};
+          (change.path == std::vector<std::string>{"candidate_corner_radius"} ||
+           change.path == std::vector<std::string>{"candidate_item_padding_vertical"} ||
+           change.path == std::vector<std::string>{"candidate_item_spacing"});
       const bool optional_count = change.value.is_number_integer() &&
           change.path == std::vector<std::string>{"mixed_input", "first_page_count"};
       const bool optional_language = (change.value.is_string() || change.value.is_null()) &&

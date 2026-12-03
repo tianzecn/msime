@@ -2817,6 +2817,40 @@ fn reporting_consent_concurrent_initializers_share_one_epoch() {
 }
 
 #[test]
+fn automatic_update_download_defaults_to_off_and_survives_a_save() {
+    // 默认关闭由维护者在 #11681 决定；关闭时不写进文档，旧版本读到的文档和以前一样。
+    let defaults = Preferences::default();
+    assert!(!defaults.update_auto_download);
+    let serialized = serde_json::to_value(&defaults).unwrap();
+    assert!(serialized.get("update_auto_download").is_none());
+    assert!(
+        !serde_json::from_value::<Preferences>(serialized.clone())
+            .unwrap()
+            .update_auto_download
+    );
+    let mut malformed = serialized;
+    malformed["update_auto_download"] = "yes".into();
+    assert!(serde_json::from_value::<Preferences>(malformed).is_err());
+
+    let enabled = Preferences {
+        update_auto_download: true,
+        ..Preferences::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&enabled).unwrap()["update_auto_download"],
+        true
+    );
+    assert!(enabled.validate().is_ok());
+    let dir = tempfile::tempdir().unwrap();
+    let store = PreferencesStore::new(dir.path());
+    store.save(0, enabled).unwrap();
+    let loaded = store.load().unwrap().preferences;
+    assert!(loaded.update_auto_download);
+    // 恢复默认设置回到关闭。
+    assert!(!loaded.restored_to_defaults().update_auto_download);
+}
+
+#[test]
 fn update_channel_defaults_to_stable_and_reads_unknown_values_as_stable() {
     let defaults = Preferences::default();
     assert_eq!(defaults.update_channel, UpdateChannel::Stable);
@@ -3405,7 +3439,7 @@ fn fuzzy_pinyin_first_enable_seeds_once_and_preserves_pruned_rules() {
     first.fuzzy_pinyin.enabled = true;
     let first = store.save(disabled.revision, first).unwrap();
     assert!(first.preferences.fuzzy_pinyin.seeded);
-    assert_eq!(first.preferences.fuzzy_pinyin.rules.len(), 11);
+    assert_eq!(first.preferences.fuzzy_pinyin.rules.len(), 12);
 
     let mut pruned = first.preferences.clone();
     pruned.fuzzy_pinyin.rules = [FuzzyPinyinRule::ZZh].into_iter().collect();
@@ -4834,8 +4868,9 @@ fn mixed_input_legacy_roundtrip_and_bounds() {
             kaomoji: true,
             japanese: false,
             symbols: true,
-            quick_phrase: true,
+            quick_phrase: !cfg!(target_os = "android"),
             quick_phrase_frequency: true,
+            quick_phrase_first: false,
         }
     );
     fs::write(store.path(), &bytes).unwrap();
@@ -4850,6 +4885,7 @@ fn mixed_input_legacy_roundtrip_and_bounds() {
                 symbols: mask & 16 == 0,
                 quick_phrase: true,
                 quick_phrase_frequency: true,
+                quick_phrase_first: false,
                 minimum_prefix: mask % 8 + 1,
                 first_page_count: 1,
             },
@@ -6208,7 +6244,9 @@ fn helpcode_legacy_defaults_and_independent_schemes_roundtrip() {
                 schema,
                 show_in_candidate_window: true,
                 strict_filter: false,
+                demote_first: false,
                 grid: false,
+                component_filter_backtick: false,
                 modes: ShuangpinHelpcodeModes::default(),
             },
             ..Preferences::default()
@@ -9929,6 +9967,61 @@ fn enumeration_comma_keys_default_omitted_and_roundtrip() {
     assert_eq!(store.load().unwrap(), saved);
 }
 
+// 按键保留英文（#11890）：缺省空集合不写进文档，没有这个键的旧文档按空集合读；合法集合能保存读回，未知键、非 ASCII、重复键在保存时拒绝，磁盘上的文件不变。
+#[test]
+fn preserve_english_punctuation_default_omitted_and_validated_on_save() {
+    let defaults = Preferences::default();
+    assert!(defaults.preserve_english_punctuation.is_empty());
+    let written = serde_json::to_value(&defaults).unwrap();
+    assert!(written.get("preserve_english_punctuation").is_none());
+    assert!(serde_json::from_value::<Preferences>(written)
+        .unwrap()
+        .preserve_english_punctuation
+        .is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = PreferencesStore::new(dir.path());
+    let saved = store
+        .save(
+            0,
+            Preferences {
+                preserve_english_punctuation: vec!["`".into(), "\\".into()],
+                ..Preferences::default()
+            },
+        )
+        .unwrap();
+    let on_disk = fs::read(store.path()).unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&on_disk).unwrap();
+    assert_eq!(
+        document["preferences"]["preserve_english_punctuation"],
+        serde_json::json!(["`", "\\"])
+    );
+    assert_eq!(store.load().unwrap(), saved);
+
+    for invalid in [
+        vec!["/".to_owned()],
+        vec!["a".to_owned()],
+        vec!["·".to_owned()],
+        vec!["`".to_owned(), "`".to_owned()],
+    ] {
+        let rejected = store.save(
+            saved.revision,
+            Preferences {
+                preserve_english_punctuation: invalid.clone(),
+                ..Preferences::default()
+            },
+        );
+        assert!(
+            matches!(
+                rejected,
+                Err(PreferencesError::InvalidPreserveEnglishPunctuation)
+            ),
+            "{invalid:?}: {rejected:?}"
+        );
+        assert_eq!(fs::read(store.path()).unwrap(), on_disk, "{invalid:?}");
+    }
+}
+
 /// `value` 里每一个对象（数组元素里的除外）的键路径。
 fn object_paths(value: &serde_json::Value, path: &mut Vec<String>, found: &mut Vec<Vec<String>>) {
     let serde_json::Value::Object(object) = value else {
@@ -10669,6 +10762,36 @@ fn candidate_preedit_area_defaults_on_and_round_trips_independently_of_style() {
         CandidatePreeditStyle::Empty
     );
     assert!(!restored.show_candidate_preedit_area);
+}
+
+/// 缺字段的旧文档和新装都打开行内预编辑回退（#12025）；关掉后与候选窗口预编辑「不显示」一起存住，恢复默认值时回到开启。
+#[test]
+fn inline_preedit_fallback_defaults_on_and_round_trips() {
+    assert!(Preferences::default().inline_preedit_fallback);
+    let mut value = serde_json::to_value(PreferencesSnapshot::default()).unwrap();
+    value
+        .get_mut("preferences")
+        .and_then(serde_json::Value::as_object_mut)
+        .unwrap()
+        .remove("inline_preedit_fallback");
+    let loaded: PreferencesSnapshot = serde_json::from_value(value).unwrap();
+    assert!(loaded.preferences.inline_preedit_fallback);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = PreferencesStore::new(dir.path());
+    let mut preferences = loaded.preferences;
+    preferences.candidate_preedit_style = CandidatePreeditStyle::Empty;
+    preferences.inline_preedit_fallback = false;
+    let saved = store.save(0, preferences).unwrap();
+    let stored = store.load().unwrap().preferences;
+    assert!(!stored.inline_preedit_fallback);
+    assert_eq!(stored.candidate_preedit_style, CandidatePreeditStyle::Empty);
+    assert!(
+        saved
+            .preferences
+            .restored_to_defaults()
+            .inline_preedit_fallback
+    );
 }
 
 /// 写一份 `{"format_version": 1, "revision": 5, "preferences": ...}` 到存储的文件，返回写下的字节。
@@ -11764,4 +11887,79 @@ fn global_voice_hotkey_is_opt_in_and_round_trips_without_changing_gestures() {
     assert_eq!(restored.hotkey_ralt, old.hotkey_ralt);
     assert_eq!(restored.hotkey_ctrl_f9, old.hotkey_ctrl_f9);
     assert_eq!(restored.hotkey_ctrl_win, old.hotkey_ctrl_win);
+}
+
+/// 五笔造词落库位置：缺键按默认读（`bottom`），非默认值写进文档并往返，
+/// 读盘时遇到不认识的取值（更新的版本加的档位）按默认读，不让整份偏好读不了。
+#[test]
+fn wubi_phrase_placement_round_trip_and_fall_back_on_unknown_values() {
+    let defaults = Preferences::default();
+    assert_eq!(defaults.wubi_phrase_placement, WubiPhrasePlacement::Bottom);
+    let document = serde_json::to_value(&defaults).unwrap();
+    assert!(document.get("wubi_phrase_placement").is_none());
+    let restored: Preferences = serde_json::from_value(document).unwrap();
+    assert_eq!(restored.wubi_phrase_placement, WubiPhrasePlacement::Bottom);
+
+    let changed = Preferences {
+        wubi_phrase_placement: WubiPhrasePlacement::Top,
+        ..Preferences::default()
+    };
+    let restored: Preferences =
+        serde_json::from_value(serde_json::to_value(&changed).unwrap()).unwrap();
+    assert_eq!(restored, changed);
+}
+
+/// 更新的版本写下的落库位置这一版不认识：整份照常读出，这个键按默认读，其余字段不受影响；保存时写回默认。
+#[test]
+fn documents_with_unknown_wubi_phrase_placement_still_load() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = PreferencesStore::new(directory.path());
+    store.save(0, Preferences::default()).unwrap();
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+    document["preferences"]["wubi_phrase_placement"] = "floating".into();
+    fs::write(store.path(), serde_json::to_vec(&document).unwrap()).unwrap();
+    let loaded = store.load().unwrap();
+    loaded.preferences.validate().unwrap();
+    assert_eq!(
+        loaded.preferences.wubi_phrase_placement,
+        WubiPhrasePlacement::Bottom
+    );
+    let saved = store.save(loaded.revision, loaded.preferences).unwrap();
+    assert_eq!(store.load().unwrap(), saved);
+}
+
+/// 造词时机选项已撤回：`wubi_phrase_learning` 不再是能识别的偏好字段，文档里残留的 `once` 读进来后不会被记住，也不会被当作本版本设置写出去；造词固定按默认三次。
+#[test]
+fn wubi_phrase_learning_is_not_a_recognized_preference() {
+    let mut document = serde_json::to_value(Preferences::default()).unwrap();
+    document["wubi_phrase_learning"] = "once".into();
+    let parsed: Preferences = serde_json::from_value(document).unwrap();
+    let written = serde_json::to_value(&parsed).unwrap();
+    assert!(written.get("wubi_phrase_learning").is_none());
+}
+
+#[test]
+fn quick_phrase_priority_round_trips_without_enabling_mixed_input() {
+    let mut mixed = MixedInputPreferences::default();
+    let mut old = serde_json::to_value(&mixed).unwrap();
+    assert!(old.get("quick_phrase_first").is_none());
+    old.as_object_mut().unwrap().remove("quick_phrase");
+    let legacy: MixedInputPreferences = serde_json::from_value(old).unwrap();
+    assert_eq!(legacy.quick_phrase, !cfg!(target_os = "android"));
+    assert!(!legacy.quick_phrase_first);
+
+    mixed.quick_phrase_first = true;
+    for enabled in [false, true] {
+        mixed.quick_phrase = enabled;
+        let saved = serde_json::to_value(&mixed).unwrap();
+        if cfg!(target_os = "android") || !enabled {
+            assert_eq!(saved["quick_phrase"], enabled);
+        }
+        assert_eq!(saved["quick_phrase_first"], true);
+        assert_eq!(
+            serde_json::from_value::<MixedInputPreferences>(saved).unwrap(),
+            mixed
+        );
+    }
 }

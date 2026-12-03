@@ -150,6 +150,10 @@ extern BOOL (*MSIMEInputModeEnabledProbe)(NSString *identifier);
 @property(nonatomic) BOOL trilingualCycle;
 @property(nonatomic) BOOL shiftTapShortcut;
 @property(nonatomic, readonly) BOOL shiftTapRequiresEditable;
+/// 单按 Shift 从中文切到英文后字母输出大写（共享偏好 `keybindings.shift_tap_uppercase_english`），缺省为关。只读共享文档，没有本机回退键。
+@property(nonatomic, readonly) BOOL shiftTapUppercaseEnglish;
+/// 按住左 Option 约 400 毫秒打开表情与符号面板（共享偏好 `keybindings.symbol_panel_left_option_hold`），缺省为关。只读共享文档，没有本机回退键。
+@property(nonatomic, readonly) BOOL symbolPanelLeftOptionHold;
 @property(nonatomic) BOOL controlTapShortcut;
 /// 单按 Caps Lock 切换中英文（共享偏好 `keybindings.switch_language_caps_lock`），缺省为关。
 @property(nonatomic) BOOL capsLockTapShortcut;
@@ -164,6 +168,10 @@ extern BOOL (*MSIMEInputModeEnabledProbe)(NSString *identifier);
 @property(nonatomic, readonly) msime::mac::ToggleChord voiceInputToggleChord;
 @property(nonatomic, copy) NSString *quickPhraseHotkey;
 @property(nonatomic, readonly) msime::mac::ToggleChord quickPhraseToggleChord;
+/// 选中文字造词键（共享偏好 `keybindings.add_selected_word`，#11949）解码出的认键组合；缺省和空串都不绑定。
+@property(nonatomic, readonly) msime::mac::ToggleChord addSelectedWordToggleChord;
+/// 打开云剪贴板面板的快捷键（共享偏好 `keybindings.open_cloud_clipboard`，#11677）；缺省不绑定。
+@property(nonatomic, readonly) msime::mac::ToggleChord cloudClipboardToggleChord;
 @property(nonatomic) BOOL traditionalOutput;
 /// OpenCC 繁体变体编号：0 `s2t`、1 `s2tw`、2 `s2twp`，来自共享偏好 `traditional_chinese_variant`。缺省 0。菜单、工具栏和 Ctrl+Shift+F 只翻转 `traditionalOutput`，不改这一项。
 @property(nonatomic, readonly) uint32_t traditionalChineseVariant;

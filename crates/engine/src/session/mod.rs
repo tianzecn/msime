@@ -7,8 +7,10 @@ mod candidates;
 mod cantonese_learning;
 mod caret_edit;
 mod chain;
+mod clipboard_commands;
 mod clock;
 mod commit;
+mod component_filter;
 mod composition;
 mod conversion;
 mod editing;
@@ -39,9 +41,10 @@ use crate::ordering::CandidateScorer;
 use crate::pinyin::glide::{GlideKeyboard, GlidePoint};
 use crate::touch::{KeyGeometry, KeyTouch, TouchTuning};
 use crate::types::{
-    CandidateEdge, CandidateSource, Command, CommandTableEntry, CommandTranslationQuery,
-    FrequencyAdjustmentOptions, KeyResult, LocalInputMode, MentionEntry, OnlineQuery,
-    PluginCommand, PluginCommandQuery, QuickPhraseEntry, SchemeType, WordItem,
+    CandidateEdge, CandidateSource, ClipboardCommandQuery, ClipboardCommandRow, Command,
+    CommandTableEntry, CommandTranslationQuery, FrequencyAdjustmentOptions, KeyResult,
+    LocalInputMode, MentionEntry, OnlineQuery, PluginCommand, PluginCommandQuery, QuickPhraseEntry,
+    SchemeType, WordItem,
 };
 use crate::user_dictionary::journal::{release_thread_journal, JournalUse};
 use crate::user_dictionary::ngram_store::{flush_journal, note_settled};
@@ -85,7 +88,7 @@ impl Session {
     pub fn new(options: SessionOptions) -> Result<Session> {
         options.paths.validate()?;
         crate::user_dictionary::generation::check_read_only_layout(&options.paths)?;
-        let input = Box::new(InputSession::new(&options)?);
+        let input = InputSession::new(&options)?;
         let mut nine_key = NineKeySession::new(
             &options.paths,
             options.learning,
@@ -96,6 +99,7 @@ impl Session {
             options.single_character_only,
         );
         nine_key.set_stroke_dictionary(options.stroke_dictionary.clone());
+        nine_key.set_precise_nine_key(options.precise_nine_key);
         nine_key.set_mixed_expressive(options.expressive);
         nine_key.set_mixed_candidates_enabled(options.mixed_candidates);
         nine_key.set_inline_date_time(
@@ -1023,6 +1027,7 @@ impl Session {
                             | CandidateSource::Contact
                     ) && !input.is_url_completion(item)
                         && !crate::local::date_time::is_date_time_menu_item(item)
+                        && !input.is_date_time_value(item)
                         && !candidate_answers::is_longer_pinyin_completion(item)
                         && input.selection_completes_composition(item)
                 })
@@ -1141,6 +1146,38 @@ impl Session {
         applied
     }
 
+    /// 内置剪贴板 `/` 指令需要宿主查历史的查询；见 `InputSession::clipboard_command_query`。
+    pub fn clipboard_command_query(&self) -> Option<ClipboardCommandQuery> {
+        if self.nine_key.active() {
+            return None;
+        }
+        self.input.clipboard_command_query()
+    }
+
+    /// 将宿主筛选好的剪贴板行写进会话；过期的查询返回 false。
+    pub fn apply_clipboard_command_rows(
+        &mut self,
+        query: &ClipboardCommandQuery,
+        rows: &[ClipboardCommandRow],
+    ) -> bool {
+        if self.nine_key.active() {
+            return false;
+        }
+        let applied = self.input.apply_clipboard_command_rows(query, rows);
+        if applied {
+            self.candidates_may_change();
+        }
+        applied
+    }
+
+    /// 第 `index` 条候选对应的剪贴板完整原文，供上屏及选中核对使用。
+    pub fn clipboard_commit_text(&self, index: usize) -> Option<&str> {
+        if self.nine_key.active() {
+            return None;
+        }
+        self.input.clipboard_commit_text(index)
+    }
+
     /// Whether the rows now show; false (not an error) for a stale query.
     pub fn apply_online_candidates(
         &mut self,
@@ -1230,6 +1267,9 @@ impl Session {
 /// The C++ registered `PersonalNgramStore::flush_all` with `atexit` (personal_ngram_store.cpp:255), so context learned in the last ~2 s reached the journal when the host quit. Rust runs no destructors for statics and `atexit` needs unsafe, so the session writes its journal's queue as it ends, which hosts do on deactivation and shutdown. A host that can exit without dropping its sessions (macOS `[NSApp terminate:]` runs `exit()`) calls [`crate::flush_personal_learning`] (host-api's `msime_client_flush_all`) or [`crate::shutdown`] from its will-terminate hook instead.
 impl Drop for Session {
     fn drop(&mut self) {
+        // 会话结束是打开的五笔累积段的最后一个关闭点：先关闭计数（凑满阈值即落库），learn 写进
+        // 队列的记录随下面的刷盘一起持久化。
+        self.input.close_open_wubi_run();
         // Nobody is left to report to: a failed write stays queued and flagged in the store, and the next record reports it and schedules another try.
         let _ = flush_journal(&self.journal);
         // A host thread whose sessions are gone (a quiesced IME, a closed window) holds no journal handle.

@@ -33,7 +33,7 @@ const GRAMMAR_HEADER_BYTES: usize = 44;
 const GRAMMAR_MAX_UNITS: usize = 400_000_000;
 const GRAMMAR_MAGIC: &[u8] = b"Rime::Grammar/";
 const GRAMMAR_CATALOG_URL: &str =
-    "https://raw.githubusercontent.com/metasequoiaime/msime/develop/resources/grammar-models.catalog.json";
+    "https://raw.githubusercontent.com/metasequoiaime/msime/main/resources/grammar-models.catalog.json";
 const GRAMMAR_CATALOG_LIMIT: u64 = 1024 * 1024;
 #[cfg(test)]
 const EMBEDDED_GRAMMAR_CATALOG: &str =
@@ -64,7 +64,7 @@ pub struct GrammarModelUpdate {
     pub size: u64,
 }
 
-/// 每个语法模型只接受来自编译期固定的上游 Release 的下载地址。在线目录取自 `develop` 分支，摘要和地址出自同一份文件，所以目录本身证明不了来源；这里把来源钉死在上游仓库，目录被改坏时最多只能指向同一仓库的另一个 Release 附件，不能指向任意主机。
+/// 每个语法模型只接受来自编译期固定的上游 Release 的下载地址。在线目录取自 `main` 分支，摘要和地址出自同一份文件，所以目录本身证明不了来源；这里把来源钉死在上游仓库，目录被改坏时最多只能指向同一仓库的另一个 Release 附件，不能指向任意主机。
 fn grammar_release_prefix(id: &str) -> Option<&'static str> {
     match id {
         "wanxiang" => Some("https://github.com/amzxyz/rime-wanxiang-data/releases/download/"),
@@ -241,7 +241,7 @@ fn installed_grammar_sha256(state_root: &Path, pack: ResourcePack) -> Option<Str
 
 /// 安装用的模型目录。在线目录直连 raw.githubusercontent.com，国内网络常常读不到，而模型文件本身可以走用户镜像和项目镜像；目录读不到或被整份作废时，改用编译进来的锁文件，不让目录这一步挡住整次安装（#10761）。只用于用户发起的安装，主动检查更新仍要求读到在线目录，否则会把锁文件里的旧版本当成更新。
 ///
-/// 只有这个模型还没装（`installed_sha256` 为 `None`），或者装着的正是锁文件里那份字节时才退回；装着别的版本时照旧返回目录错误。「下载更新」和首次下载走的是同一个安装入口，在线目录会随 develop 前进，而锁文件随版本固定，装着的可能比锁文件新，摘要又看不出先后，退回会悄悄把它换成锁文件里的旧版本还报成功。
+/// 只有这个模型还没装（`installed_sha256` 为 `None`），或者装着的正是锁文件里那份字节时才退回；装着别的版本时照旧返回目录错误。「下载更新」和首次下载走的是同一个安装入口，在线目录会随 main 前进，而锁文件随版本固定，装着的可能比锁文件新，摘要又看不出先后，退回会悄悄把它换成锁文件里的旧版本还报成功。
 ///
 /// 锁文件里万象 LTS 的摘要可能已经落后于上游原地替换的文件，这时下载完会按摘要不符失败，和没有目录时一样不会装上未审过的字节。
 fn grammar_catalog_for_install(
@@ -471,7 +471,11 @@ pub fn verify_installed(state_root: &Path, pack: ResourcePack) -> Result<PathBuf
             return Err(LocalModelError::InvalidRoot);
         }
     } else {
-        verify_artifacts(&directory, pack.set())?;
+        // 按装的那一版校验；记录对不上任何一版时仍按下载用的那一版校验，报出具体哪个文件不对。
+        verify_artifacts(
+            &directory,
+            installed_set(state_root, pack).unwrap_or(pack.set()),
+        )?;
     }
     Ok(directory)
 }
@@ -894,7 +898,11 @@ impl ResourcePack {
 
     /// 安装时写入的 `msime-model.json` 内容。固定资源判断已安装的版本只看其中每个文件的名字、SHA-256 和长度；万象 LTS 记录本次响应的摘要和长度，摘要用于识别实际字节而不是信任上游固定值。
     pub fn manifest(self) -> Value {
-        let set = self.set();
+        self.manifest_for(self.set())
+    }
+
+    /// 安装 `set` 这一版时写进 `msime-model.json` 的内容；`set` 是 [`Self::accepted_sets`] 里的一版。
+    fn manifest_for(self, set: &ResourceSet) -> Value {
         serde_json::json!({
             "pack": self.id(),
             "source_commit": set.source_commit,
@@ -902,7 +910,7 @@ impl ResourcePack {
         })
     }
 
-    /// 已安装的 `msime-model.json` 是否对应当前锁文件固定的同一组字节：资源包 id 相同，且文件的 (名字, SHA-256, 长度) 集合与锁文件一致。
+    /// 已安装的 `msime-model.json` 是否对应当前锁文件固定的同一组字节：资源包 id 相同，且文件的 (名字, SHA-256, 长度) 集合与锁文件接受的某一版（[`Self::accepted_sets`]）一致。
     ///
     /// 不比较 URL 和 `source_commit`：词库每发一次新的 dict-v，没变的文件也会换一个带版本号的下载地址和来源提交，只按它们判断会把字节完全相同的已装文件当成过期，日文随之降级到没有词典。
     fn manifest_matches(self, manifest: &Value) -> bool {
@@ -924,37 +932,25 @@ impl ResourcePack {
                     .and_then(Value::as_u64)
                     .is_some_and(|size| size >= GRAMMAR_HEADER_BYTES as u64);
         }
-        let Some(installed) = manifest.get("artifacts").and_then(Value::as_array) else {
-            return false;
-        };
-        let Some(mut installed) = installed
-            .iter()
-            .map(|artifact| {
-                Some((
-                    artifact.get("name")?.as_str()?,
-                    artifact.get("sha256")?.as_str()?.to_ascii_lowercase(),
-                    artifact.get("size")?.as_u64()?,
-                ))
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
-            return false;
-        };
-        let mut pinned = self
-            .set()
-            .artifacts
-            .iter()
-            .map(|artifact| {
-                (
-                    artifact.name.as_str(),
-                    artifact.sha256.to_ascii_lowercase(),
-                    artifact.size,
-                )
-            })
-            .collect::<Vec<_>>();
-        installed.sort_unstable();
-        pinned.sort_unstable();
-        installed == pinned
+        self.matching_set(manifest).is_some()
+    }
+
+    /// `msime-model.json` 记录的字节是接受的哪一版（[`Self::accepted_sets`]）：文件的 (名字, SHA-256, 长度) 集合相同的那一版。资源包 id 不对或哪一版都不是时为 `None`。万象 LTS 不按锁文件固定字节，这里总是 `None`。
+    fn matching_set(self, manifest: &Value) -> Option<&'static ResourceSet> {
+        if manifest.get("pack").and_then(Value::as_str) != Some(self.id())
+            || self == ResourcePack::GrammarWanxiang
+        {
+            return None;
+        }
+        matching_set_in(self.accepted_sets(), manifest)
+    }
+
+    /// 接受的每一版字节：第一版就是 [`Self::set`]，下载用它。只有本地翻译模型还接受上游其他提交里的同名文件（见 `local_translation` 的锁文件说明），其余资源包只有这一版。
+    fn accepted_sets(self) -> &'static [ResourceSet] {
+        if self == ResourcePack::LocalTranslation {
+            return local_translation::accepted_sets();
+        }
+        std::slice::from_ref(self.set())
     }
 
     /// 语法模型保留安装时的快照：锁文件更新后，只要快照自洽且文件仍是完整字节，就继续离线使用。
@@ -1200,6 +1196,15 @@ pub fn installed_file(state_root: &Path, pack: ResourcePack, name: &str) -> Opti
     Some(path)
 }
 
+/// 已发布的资源包装的是接受的哪一版（[`ResourcePack::accepted_sets`]），按 `msime-model.json` 记录的字节找；没发布或哪一版都不是时为 `None`。
+fn installed_set(state_root: &Path, pack: ResourcePack) -> Option<&'static ResourceSet> {
+    published_directory(state_root, pack)?;
+    pack.matching_set(&local_models::installed_manifest(
+        &root(state_root),
+        pack.id(),
+    )?)
+}
+
 /// 资源包锁钉住的每个文件在已发布目录里都是普通文件，不是符号链接。
 fn artifacts_are_regular_files(directory: &Path, pack: ResourcePack) -> bool {
     if pack == ResourcePack::GrammarWanxiang {
@@ -1307,6 +1312,7 @@ pub fn install(
 ) -> Result<PathBuf, LocalModelError> {
     install_for_channel(
         state_root,
+        None,
         pack,
         msime_client_core::preferences::UpdateChannel::Stable,
         mirrors,
@@ -1316,14 +1322,18 @@ pub fn install(
 }
 
 /// 按设置宿主选择的发布通道安装语法模型；其他资源包不受通道影响。
+///
+/// `downloads` 是放没下完的文件和下载锁的目录（见 [`local_models::install_files`]），`None` 时就是 `<state_root>/resource-packs`。iOS 的 state_root 在 App Group 共享容器里，宿主必须给一个 App 自己容器里的目录：下载等网络时持着的下载锁不能在共享容器里，否则 App 一被挂起就被系统以 `0xdead10cc` 结束（#11975）。
 pub fn install_for_channel(
     state_root: &Path,
+    downloads: Option<&Path>,
     pack: ResourcePack,
     channel: msime_client_core::preferences::UpdateChannel,
     mirrors: &[&str],
     progress: &mut dyn FnMut(InstallProgress),
     cancel: &AtomicBool,
 ) -> Result<PathBuf, LocalModelError> {
+    let downloads = downloads.map_or_else(|| root(state_root), Path::to_path_buf);
     // OCR 是用户手动导入的可执行模块，不提供自动下载入口。
     if !pack.pinned() || pack == ResourcePack::AndroidOcrModule {
         return Err(LocalModelError::UnknownModel);
@@ -1385,6 +1395,7 @@ pub fn install_for_channel(
         });
         let result = local_models::install_files_with(
             &root(state_root),
+            &downloads,
             pack.id(),
             std::slice::from_ref(&artifact),
             &manifest,
@@ -1401,12 +1412,15 @@ pub fn install_for_channel(
             });
         });
     }
-    if let Some(result) = install_from_dictionary_updates(state_root, pack, progress, cancel) {
+    if let Some(result) =
+        install_from_dictionary_updates(state_root, &downloads, pack, progress, cancel)
+    {
         return result;
     }
     if let Some(archive) = pack.archive() {
         return local_models::install_archive_members(
             &root(state_root),
+            &downloads,
             pack.id(),
             &archive.archive,
             &archive.members,
@@ -1419,6 +1433,7 @@ pub fn install_for_channel(
     }
     local_models::install_files(
         &root(state_root),
+        &downloads,
         pack.id(),
         &pack.set().artifacts,
         &pack.manifest(),
@@ -1433,6 +1448,7 @@ pub fn install_for_channel(
 /// 这一组的每个文件都找到才这样装，返回安装的结果；缺任何一个、查找时读不了文件或复制没成功，返回 `None`，照常联网下载。取消照常报 [`LocalModelError::Cancelled`]。
 fn install_from_dictionary_updates(
     state_root: &Path,
+    downloads: &Path,
     pack: ResourcePack,
     progress: &mut dyn FnMut(InstallProgress),
     cancel: &AtomicBool,
@@ -1442,6 +1458,7 @@ fn install_from_dictionary_updates(
     }
     install_from_generation_copies(
         state_root,
+        downloads,
         pack.id(),
         &pack.set().artifacts,
         &pack.manifest(),
@@ -1453,6 +1470,7 @@ fn install_from_dictionary_updates(
 /// [`install_from_dictionary_updates`] 的查找和复制，不限定资源包。复制时找到的文件读不了也返回 `None`：词库更新检查会回收用不上的旧版本（见 [`crate::dictionary_updates`] 的 `remove_old_versions`），找到的那个代次可能在查找之后、复制之前被删掉，这时照常联网下载，不让安装失败。
 fn install_from_generation_copies(
     state_root: &Path,
+    downloads: &Path,
     id: &str,
     artifacts: &[crate::resources::Artifact],
     manifest: &Value,
@@ -1479,6 +1497,7 @@ fn install_from_generation_copies(
     };
     match local_models::install_files_with(
         &root(state_root),
+        downloads,
         id,
         artifacts,
         manifest,
@@ -1551,6 +1570,7 @@ pub fn import(
         };
         let result = local_models::install_files_with(
             &root(state_root),
+            &root(state_root),
             pack.id(),
             std::slice::from_ref(&artifact),
             &manifest,
@@ -1561,12 +1581,18 @@ pub fn import(
         );
         return local_models::imported(result);
     }
-    let artifacts = pack.import_artifacts();
-    let fetcher = local_models::LocalFileFetcher::matching_sources(
-        artifacts.iter().map(local_models::ImportSource::artifact),
-        files,
-        cancel,
-    )?;
+    // 有归档的资源包只认那个归档；其余的按接受的每一版依次找所选文件，第一版就是下载用的那一版（本地翻译模型还接受上游其他提交里的同名文件，见 `accepted_sets`）。
+    let (set, fetcher) = match pack.archive() {
+        Some(archive) => (
+            pack.set(),
+            local_models::LocalFileFetcher::matching_sources(
+                [local_models::ImportSource::artifact(&archive.archive)],
+                files,
+                cancel,
+            )?,
+        ),
+        None => import_source(pack.accepted_sets(), files, cancel)?,
+    };
     let mut report = |event: InstallProgress| {
         progress(InstallProgress {
             stage: if event.stage == "download" {
@@ -1580,6 +1606,7 @@ pub fn import(
     let result = match pack.archive() {
         Some(archive) => local_models::install_archive_members_with(
             &root(state_root),
+            &root(state_root),
             pack.id(),
             &archive.archive,
             &archive.members,
@@ -1592,9 +1619,10 @@ pub fn import(
         ),
         None => local_models::install_files_with(
             &root(state_root),
+            &root(state_root),
             pack.id(),
-            &pack.set().artifacts,
-            &pack.manifest(),
+            &set.artifacts,
+            &pack.manifest_for(set),
             &[],
             &fetcher,
             &mut report,
@@ -1602,6 +1630,63 @@ pub fn import(
         ),
     };
     local_models::imported(result)
+}
+
+/// `manifest` 记录的文件 (名字, SHA-256, 长度) 集合与 `sets` 里哪一版相同；不看资源包 id、URL 和 `source_commit`。
+fn matching_set_in<'s>(sets: &'s [ResourceSet], manifest: &Value) -> Option<&'s ResourceSet> {
+    let mut installed = manifest
+        .get("artifacts")?
+        .as_array()?
+        .iter()
+        .map(|artifact| {
+            Some((
+                artifact.get("name")?.as_str()?,
+                artifact.get("sha256")?.as_str()?.to_ascii_lowercase(),
+                artifact.get("size")?.as_u64()?,
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    installed.sort_unstable();
+    sets.iter().find(|set| {
+        let mut pinned = set
+            .artifacts
+            .iter()
+            .map(|artifact| {
+                (
+                    artifact.name.as_str(),
+                    artifact.sha256.to_ascii_lowercase(),
+                    artifact.size,
+                )
+            })
+            .collect::<Vec<_>>();
+        pinned.sort_unstable();
+        installed == pinned
+    })
+}
+
+/// 在接受的几版（第一版是下载用的那一版）里依次找所选文件对得上的那一版，返回这一版和取文件的方式。长度对不上一版时看下一版；都对不上时报第一版缺哪个文件，长度对上了而摘要不对、读不出来或取消时直接报错。
+fn import_source<'s>(
+    sets: &'s [ResourceSet],
+    files: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Result<(&'s ResourceSet, local_models::LocalFileFetcher), LocalModelError> {
+    let mut missing = None;
+    for set in sets {
+        match local_models::LocalFileFetcher::matching_sources(
+            set.artifacts
+                .iter()
+                .map(local_models::ImportSource::artifact),
+            files,
+            cancel,
+        ) {
+            Ok(fetcher) => return Ok((set, fetcher)),
+            Err(error @ LocalModelError::MissingImportFile(_)) => {
+                missing.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(missing.unwrap_or(LocalModelError::UnknownModel))
 }
 
 /// 把本机已有的一组文件收编为已安装的资源包，不重新下载：升级前的发布包解压在 `source_dir`（比如 Android 的 `files/bootstrap/resources`）里的日文词典或语言词库，新版本不再随包带它们时用这一步保住。
@@ -2539,6 +2624,7 @@ mod tests {
             let result = fetcher.and_then(|fetcher| {
                 local_models::install_archive_members_with(
                     &root(state.path()),
+                    &root(state.path()),
                     "voice-runtime-macos",
                     &pinned.archive.archive,
                     &pinned.archive.members,
@@ -2703,6 +2789,7 @@ mod tests {
         let mut removed = false;
         let result = install_from_generation_copies(
             state.path(),
+            &root(state.path()),
             "synthetic",
             &artifacts,
             &manifest,
@@ -2722,6 +2809,7 @@ mod tests {
         fs::write(old.join("second.db"), &second).unwrap();
         let installed = install_from_generation_copies(
             state.path(),
+            &root(state.path()),
             "synthetic",
             &artifacts,
             &manifest,
@@ -2737,6 +2825,7 @@ mod tests {
         assert!(matches!(
             install_from_generation_copies(
                 state.path(),
+                &root(state.path()),
                 "synthetic",
                 &artifacts,
                 &manifest,
@@ -3247,7 +3336,12 @@ mod tests {
             "https://github.com/lotem/rime-octagram-data/releases/download/",
         ];
         for pack in ResourcePack::ALL {
-            for artifact in &pack.set().artifacts {
+            // 本地翻译模型接受的其他版本同样必须钉在上游的完整提交上。
+            for (set, artifact) in pack
+                .accepted_sets()
+                .iter()
+                .flat_map(|set| set.artifacts.iter().map(move |artifact| (set, artifact)))
+            {
                 let url = artifact.url.as_str();
                 let pinned_engine = url.strip_prefix(ENGINE).is_some_and(|rest| {
                     rest.split_once('/')
@@ -3272,10 +3366,10 @@ mod tests {
                     && url
                         == format!(
                         "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/{}/{}",
-                        pack.set().source_commit,
+                        set.source_commit,
                         artifact.name
                     )
-                    && crate::is_lower_hex(&pack.set().source_commit, 40);
+                    && crate::is_lower_hex(&set.source_commit, 40);
                 assert!(
                     url.starts_with(RELEASE)
                         || url.starts_with(MODEL_RELEASE)

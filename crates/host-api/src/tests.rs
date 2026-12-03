@@ -6,9 +6,12 @@ use super::*;
 
 mod ai_pinyin_alignment;
 mod bilingual_glide_selection;
+mod clipboard_commands;
 mod deferred_candidate_identity;
+mod desktop_helpcode_import;
 mod local_translation;
 mod mobile_clipboard_retention;
+mod model_reload_dedup;
 
 #[test]
 fn telemetry_test_origin_rejects_before_storage_or_network() {
@@ -71,22 +74,6 @@ fn relative_fixture_dir(prefix: &str) -> (tempfile::TempDir, std::path::PathBuf)
         }
     }
     panic!("no writable ancestor for a relative-path fixture");
-}
-
-#[test]
-fn selection_statistics_use_the_candidate_id_absolute_index() {
-    let action = Action::Select(CandidateId {
-        session: 7,
-        generation: 11,
-        index: 9,
-    });
-    assert_eq!(selected_position(&action), Some(10));
-    let action = Action::SelectAnyCandidate(CandidateId {
-        session: 7,
-        generation: 11,
-        index: 14,
-    });
-    assert_eq!(selected_position(&action), Some(15));
 }
 
 #[test]
@@ -365,12 +352,16 @@ fn local_mode_resource_gates_preserve_unrelated_modes() {
         wubi_mixed_pinyin: false,
         wubi_z_wildcard: false,
         wubi_reverse_code: true,
+        wubi_phrase_placement: 0,
         wubi_profile: 0,
         helpcode: false,
         strict_quanpin_helpcode: false,
+        helpcode_demote_first: false,
+        component_filter_backtick: false,
         show_helpcode: false,
         shuangpin_helpcode_modes: msime_engine::ShuangpinHelpcodeModes::default(),
         grid_helpcode: false,
+        precise_nine_key: false,
         helpcode_schema: "ziranma".into(),
         helpcode_trigger_key: None,
         chinese_punctuation: true,
@@ -380,6 +371,7 @@ fn local_mode_resource_gates_preserve_unrelated_modes() {
         hollow_brackets: false,
         enumeration_comma_backslash: true,
         enumeration_comma_slash: false,
+        preserve_english_punctuation: msime_engine::PreservedEnglish::NONE,
         frequency_mode: "disabled".into(),
         frequency_trigger_count: 1,
         frequency_linear_step: 1,
@@ -416,6 +408,7 @@ fn local_mode_resource_gates_preserve_unrelated_modes() {
         quick_phrase_table: Vec::new(),
         quick_phrase_candidates: false,
         quick_phrase_frequency: true,
+        quick_phrase_first: false,
         helpcode_table: None,
         helpcode_fallback_resources: None,
         custom_helpcode_root: None,
@@ -608,6 +601,33 @@ fn surface_route_boundary_resolves_panels_and_rejects_bad_buffers() {
         read(unsafe { msime_client_parse_surface_route(invalid.as_ptr(), invalid.len()) })["ok"],
         false
     );
+}
+
+/// 设成保留英文的键（#11890）不武装连按转中文：它本来就该是 ASCII。其他键照旧。
+#[test]
+fn smart_punctuation_repeat_skips_preserved_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = test_host_preferences(
+        dir.path(),
+        Preferences {
+            smart_punctuation: true,
+            smart_punctuation_repeat: true,
+            preserve_english_punctuation: vec![",".into()],
+            ..chinese_preferences()
+        },
+    );
+    let arm = |ascii: u8| {
+        let text = json!({
+            "ascii": ascii, "commit": char::from(ascii).to_string(), "timestamp_ms": 1_000,
+            "editor_generation": 3, "auto_closed_pair": false
+        })
+        .to_string();
+        // SAFETY: the buffer outlives the call.
+        read(unsafe { msime_client_smart_punctuation_arm(handle, text.as_ptr(), text.len()) })
+    };
+    assert!(arm(b',')["value"]["repeat"].is_null());
+    assert_eq!(arm(b'.')["value"]["repeat"]["committed"], ".");
+    read(msime_client_destroy(handle));
 }
 
 #[test]
@@ -1732,6 +1752,7 @@ fn mixed_input_changes_defer_until_composition_ends() {
             symbols: false,
             quick_phrase: false,
             quick_phrase_frequency: true,
+            quick_phrase_first: false,
         },
         ..Preferences::default()
     };
@@ -2020,6 +2041,30 @@ fn wubi_mixed_pinyin_reaches_engine_and_applies_after_composition() {
     assert_eq!(disabled["value"]["deferred"], false);
     SESSIONS.with(|sessions| {
         assert!(!sessions.borrow()[&handle].options.wubi_mixed_pinyin);
+    });
+    read(msime_client_destroy(handle));
+}
+
+/// 五笔造词落库位置从偏好映射进引擎选项：非默认值到 Engine，缺省照默认（0 = bottom）。
+#[test]
+fn wubi_phrase_preferences_reach_engine_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = test_host(dir.path());
+    let mut preferences = Preferences {
+        scheme: InputScheme::Wubi,
+        wubi_phrase_placement: WubiPhrasePlacement::Top,
+        ..Preferences::default()
+    };
+    update(handle, 1, &preferences);
+    SESSIONS.with(|sessions| {
+        let options = &sessions.borrow()[&handle].options;
+        assert_eq!(options.wubi_phrase_placement, 1);
+    });
+    preferences.wubi_phrase_placement = WubiPhrasePlacement::Bottom;
+    update(handle, 2, &preferences);
+    SESSIONS.with(|sessions| {
+        let options = &sessions.borrow()[&handle].options;
+        assert_eq!(options.wubi_phrase_placement, 0);
     });
     read(msime_client_destroy(handle));
 }
@@ -5369,6 +5414,7 @@ fn nine_key_digits_offer_ranked_english_across_the_host_boundary() {
                 symbols: false,
                 quick_phrase: false,
                 quick_phrase_frequency: true,
+                quick_phrase_first: false,
             },
             ..chinese_preferences()
         },
@@ -5829,7 +5875,9 @@ fn helpcode_settings_switch_independently_after_composition() {
             schema: HelpcodeSchema::Xiaohe,
             show_in_candidate_window: false,
             strict_filter: false,
+            demote_first: false,
             grid: false,
+            component_filter_backtick: false,
             modes: msime_client_core::preferences::ShuangpinHelpcodeModes::default(),
         },
         shuangpin_helpcode: HelpcodePreferences {
@@ -5838,7 +5886,9 @@ fn helpcode_settings_switch_independently_after_composition() {
             schema: HelpcodeSchema::Shouyou2,
             show_in_candidate_window: true,
             strict_filter: false,
+            demote_first: true,
             grid: false,
+            component_filter_backtick: false,
             modes: msime_client_core::preferences::ShuangpinHelpcodeModes::default(),
         },
         ..Preferences::default()
@@ -5849,6 +5899,7 @@ fn helpcode_settings_switch_independently_after_composition() {
     read(msime_client_command(handle, 3));
     SESSIONS.with(|sessions| {
         assert!(!sessions.borrow()[&handle].options.helpcode);
+        assert!(!sessions.borrow()[&handle].options.helpcode_demote_first);
         assert_eq!(sessions.borrow()[&handle].options.helpcode_schema, "xiaohe");
         assert!(!sessions.borrow()[&handle].options.show_helpcode);
         assert_eq!(
@@ -5861,6 +5912,8 @@ fn helpcode_settings_switch_independently_after_composition() {
     SESSIONS.with(|sessions| {
         assert!(sessions.borrow()[&handle].options.helpcode);
         assert!(sessions.borrow()[&handle].options.show_helpcode);
+        // 原首选退避按当前方案那一族读：双拼这一份打开了。
+        assert!(sessions.borrow()[&handle].options.helpcode_demote_first);
         assert_eq!(
             sessions.borrow()[&handle].options.helpcode_trigger_key,
             Some(b'/')
@@ -7940,6 +7993,55 @@ fn commit_candidate_by_position(handle: u64, index: usize) {
     let selected = read(msime_client_select(handle, generation, index));
     assert!(selected["value"]["commit"].is_string(), "{selected}");
 }
+/// 空格选首选是一等选词语路（命令 1 → `SelectHighlighted`），位置统计必须把它记进「第 1 条」。此前位置只认带着候选身份的 `Select`/`SelectAnyCandidate`，空格、回车、标点和五笔顶字都经命令路由，第 1 条于是长期为 0、首选命中率被算成 0%。
+#[test]
+fn space_selection_counts_the_first_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let (handle, store) = selection_statistics_host(dir.path(), true);
+    for _ in 0..3 {
+        for byte in b"nihao" {
+            read(msime_client_character(handle, *byte, false));
+        }
+        let committed = read(msime_client_command(handle, 1));
+        assert!(committed["value"]["commit"].is_string(), "{committed}");
+    }
+    assert_eq!(read(msime_client_focus(handle, false))["ok"], true);
+    let selections = store.load().unwrap().selections;
+    assert_eq!(selections.ranks[0], 3, "三个首选都该记在第 1 条");
+    assert_eq!(selections.total(), 3);
+    read(msime_client_destroy(handle));
+}
+
+/// 云候选的占位席位（来源 15，「☁」）宿主不画，用户看到的第 2 条坐在引擎第 3 格；统计按引擎座位回算会把它记成第 3 条。
+#[test]
+fn a_hidden_cloud_placeholder_does_not_shift_the_counted_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TypingStatisticsStore::new(dir.path());
+    store.set_enabled(true).unwrap();
+    let preferences = Preferences {
+        cloud_candidates: true,
+        ..chinese_preferences()
+    };
+    let handle = statistics_test_host(dir.path(), preferences);
+    assert_eq!(read(msime_client_focus(handle, true))["ok"], true);
+    let mut view = Value::Null;
+    for byte in b"nihao" {
+        view = read(msime_client_character(handle, *byte, false))["value"]["view"].clone();
+    }
+    let page = view["candidates"].as_array().unwrap();
+    assert_eq!(page[1]["text"], "☁", "云请求在途时占位席位坐在引擎第 2 格");
+    let generation = view["generation"].as_u64().unwrap();
+    // 引擎第 3 格是用户看到的第 2 条。
+    let selected = read(msime_client_select(handle, generation, 2));
+    assert!(selected["value"]["commit"].is_string(), "{selected}");
+    assert_eq!(read(msime_client_focus(handle, false))["ok"], true);
+    let selections = store.load().unwrap().selections;
+    assert_eq!(selections.ranks[1], 1, "第 2 条要记在桶 2，不是桶 3");
+    assert_eq!(selections.ranks[2], 0);
+    assert_eq!(selections.total(), 1);
+    read(msime_client_destroy(handle));
+}
+
 #[test]
 fn selection_statistics_reach_the_store_at_focus_out() {
     let dir = tempfile::tempdir().unwrap();
@@ -9511,9 +9613,14 @@ fn keyboard_reranker_prefers_the_onnx_model_when_one_is_installed() {
         Some(bundle.path())
     );
 
-    // 只装了大的时不换档，换档的预算再小、内存再少也用它；只查它打一页在上限之内，整句池也按这一页定。
+    // 只装了大的时不换档，换档的预算再小、内存再少（只要不低于两档都不加载的门槛）也用它；只查它打一页在上限之内，整句池也按这一页定。
     let large_only = widest()
-        .attach(bundle.path(), 0.0, f64::MAX, Some(0))
+        .attach(
+            bundle.path(),
+            0.0,
+            f64::MAX,
+            Some(ffi::RERANK_MODEL_MIN_AVAILABLE),
+        )
         .attached()
         .unwrap();
     assert_eq!(context(&large_only), LARGE);
@@ -9685,7 +9792,12 @@ fn keyboard_reranker_prefers_the_onnx_model_when_one_is_installed() {
     );
     // 内存不够、只能用小的时同样要过上限。
     assert!(matches!(
-        ffi::OnnxRerankers::default().attach(bundle.path(), f64::MAX, 0.0, Some(0)),
+        ffi::OnnxRerankers::default().attach(
+            bundle.path(),
+            f64::MAX,
+            0.0,
+            Some(ffi::RERANK_MODEL_MIN_AVAILABLE)
+        ),
         ffi::OnnxAttach::OverLimit(_)
     ));
 
@@ -9713,6 +9825,76 @@ fn keyboard_reranker_prefers_the_onnx_model_when_one_is_installed() {
     assert_eq!(fallback.context_length(), bundled.context_length());
     assert_ne!(fallback.context_length(), LARGE);
     assert_ne!(fallback.context_length(), SMALL);
+}
+
+/// 可用内存少于 `RERANK_MODEL_MIN_AVAILABLE` 时两档都不加载（#11852：iPad 的键盘扩展上限只有 89 MiB，偏好应用完只剩 26 MiB，还去加载小模型，键盘被系统结束）。不留结论，内存回来后照常挂；已经加载、可以共用的那一份照常共用。
+#[cfg(feature = "onnx-rerank")]
+#[test]
+fn keyboard_reranker_skips_loading_when_memory_is_too_low() {
+    let fixtures =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../onnx-rerank/tests/fixtures");
+    let install = |directory: &std::path::Path| {
+        std::fs::create_dir(directory).unwrap();
+        for name in ["lm_step.ort", "model.json", "vocab.json"] {
+            std::fs::copy(fixtures.join(name), directory.join(name)).unwrap();
+        }
+    };
+    let short = Some(ffi::RERANK_MODEL_MIN_AVAILABLE - 1);
+    let low_memory = |attach: ffi::OnnxAttach| match attach {
+        ffi::OnnxAttach::LowMemory(detail) => detail,
+        _ => panic!("nothing loads below the memory floor"),
+    };
+
+    // 一个模型都没装时不是内存的事，照旧交给随包的句子模型。
+    let empty = tempfile::tempdir().unwrap();
+    let mut rerankers = ffi::OnnxRerankers::default();
+    assert!(matches!(
+        rerankers.attach(empty.path(), f64::MAX, f64::MAX, Some(0)),
+        ffi::OnnxAttach::Unavailable
+    ));
+
+    // 只装了小的，或者两个都装了：门槛以下都不加载，诊断细节写出可用内存和门槛。
+    let bundle = tempfile::tempdir().unwrap();
+    install(&bundle.path().join(ffi::SMALL_RERANK_MODEL_DIRECTORY));
+    let detail = low_memory(rerankers.attach(bundle.path(), f64::MAX, f64::MAX, short));
+    assert!(detail.contains("needs 40 MiB"), "{detail}");
+    install(&bundle.path().join(ffi::RERANK_MODEL_DIRECTORY));
+    low_memory(rerankers.attach(bundle.path(), f64::MAX, f64::MAX, Some(0)));
+    // 不起后台线程的那条路同样当场回答，不留给后台去加载。
+    low_memory(
+        rerankers
+            .attach_cached(bundle.path(), f64::MAX, f64::MAX, short)
+            .expect("answered without loading"),
+    );
+
+    // 内存回来了照常定档位：门槛之上、大模型的门槛之下用小的。
+    let attached = rerankers
+        .attach(
+            bundle.path(),
+            f64::MAX,
+            f64::MAX,
+            Some(ffi::RERANK_MODEL_MIN_AVAILABLE),
+        )
+        .attached()
+        .unwrap();
+    assert_eq!(
+        attached.category,
+        "keyboard reranker onnx small (low memory)"
+    );
+    // 已经加载的那一份共用不多占内存，内存再少也照常共用。
+    let shared = rerankers
+        .attach(bundle.path(), f64::MAX, f64::MAX, Some(0))
+        .attached()
+        .unwrap();
+    assert!(Arc::ptr_eq(&attached.scorer, &shared.scorer));
+    assert!(shared.detail.ends_with("(shared)"), "{}", shared.detail);
+    assert!(matches!(
+        rerankers.attach_cached(bundle.path(), f64::MAX, f64::MAX, Some(0)),
+        Some(ffi::OnnxAttach::Attached(_))
+    ));
+    // 放开之后再碰到内存不够，又是一个都不加载。
+    rerankers.release(bundle.path());
+    low_memory(rerankers.attach(bundle.path(), f64::MAX, f64::MAX, short));
 }
 
 /// 整句池按自测速度定：表里的系数是 Mac 上量的，几个真机的自测值落在哪一档要与实测相符。
@@ -18835,8 +19017,11 @@ fn the_quick_phrase_candidates_preference_gates_the_host_capability() {
         rusqlite::Connection::open(directory.join("msime-pinyin.db"))
             .unwrap()
             .execute_batch(
-                "CREATE TABLE quick_parases(key TEXT,value TEXT,weight INTEGER);
-                 INSERT INTO quick_parases VALUES('dh','电话',10);",
+                "CREATE TABLE tbl_2_n(key TEXT,jp TEXT,value TEXT,weight INTEGER);
+                 INSERT INTO tbl_2_n VALUES('ni''hao','nh','你好',100);
+                 CREATE TABLE quick_parases(key TEXT,value TEXT,weight INTEGER);
+                 INSERT INTO quick_parases VALUES('nihao','短语甲',20);
+                 INSERT INTO quick_parases VALUES('nihao','短语乙',10);",
             )
             .unwrap();
     }
@@ -18854,13 +19039,24 @@ fn the_quick_phrase_candidates_preference_gates_the_host_capability() {
     assert_eq!(created["ok"], true, "{created}");
     let handle = created["value"]["session"].as_u64().unwrap();
     assert_eq!(read(msime_client_focus(handle, true))["ok"], true);
-    let rows = local_mode_candidates(handle, b"dh");
-    assert!(!rows.contains(&"电话".to_owned()), "{rows:?}");
+    let rows = local_mode_candidates(handle, b"nihao");
+    assert!(!rows.contains(&"短语甲".to_owned()), "{rows:?}");
 
     preferences.mixed_input.quick_phrase = true;
     assert_eq!(update(handle, 1, &preferences)["value"]["deferred"], false);
-    let rows = local_mode_candidates(handle, b"dh");
-    assert!(rows.contains(&"电话".to_owned()), "{rows:?}");
+    let rows = local_mode_candidates(handle, b"nihao");
+    assert_eq!(rows.first().map(String::as_str), Some("你好"));
+    assert!(rows.contains(&"短语甲".to_owned()), "{rows:?}");
+
+    preferences.mixed_input.quick_phrase_first = true;
+    assert_eq!(update(handle, 2, &preferences)["value"]["deferred"], false);
+    let prioritized = local_mode_candidates(handle, b"nihao");
+    assert_eq!(prioritized[..3], ["短语甲", "短语乙", "你好"]);
+    assert!(!local_mode_candidates(handle, b"niha").contains(&"短语甲".to_owned()));
+
+    preferences.mixed_input.quick_phrase_first = false;
+    assert_eq!(update(handle, 3, &preferences)["value"]["deferred"], false);
+    assert_eq!(local_mode_candidates(handle, b"nihao"), rows);
     assert_eq!(read(msime_client_destroy(handle))["ok"], true);
 }
 
@@ -19115,6 +19311,7 @@ fn capture_diagnostics() -> impl Drop {
     let serial = DIAGNOSTIC_SINK_SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset_model_diagnostic_dedup();
     msime_client_set_diagnostic_sink(Some(capture_diagnostic_line));
     Registered { _serial: serial }
 }
@@ -23780,6 +23977,7 @@ mod fuzzy_single;
 mod initial_learning;
 mod lifecycle_traces;
 mod plugin_authoring;
+mod precise_nine_key;
 mod quick_phrase_cursor;
 #[cfg(unix)]
 mod read_only_state;
@@ -23812,6 +24010,7 @@ fn punctuation_marks_follow_preferences_and_the_view_reports_them() {
             "brackets": "solid",
             "enumeration_comma_backslash": true,
             "enumeration_comma_slash": false,
+            "preserve_english_punctuation": [],
         })
     );
     assert_eq!(punctuation_commit(handle, b'\''), "‘");
@@ -23832,6 +24031,7 @@ fn punctuation_marks_follow_preferences_and_the_view_reports_them() {
             "brackets": "hollow",
             "enumeration_comma_backslash": true,
             "enumeration_comma_slash": false,
+            "preserve_english_punctuation": [],
         })
     );
     // 重建会话重置交替，所以从前半个开始。
@@ -23867,6 +24067,27 @@ fn punctuation_marks_follow_preferences_and_the_view_reports_them() {
         read(msime_client_punctuation_with_context(handle, b'\\', 0))["value"]["handled"],
         false
     );
+
+    // 按键保留英文（#11890）：集合经 View 报告给宿主，引擎对这些键不出中文标点；`\` 在集合里时两个顿号开关可以都关。
+    let preserved = Preferences {
+        enumeration_comma_backslash: false,
+        preserve_english_punctuation: vec!["\\".into(), "`".into()],
+        ..chinese_preferences()
+    };
+    assert_eq!(update(handle, 4, &preserved)["value"]["deferred"], false);
+    let marks = read(msime_client_view(handle))["value"]["punctuation_marks"].clone();
+    assert_eq!(marks["preserve_english_punctuation"], json!(["\\", "`"]));
+    assert_eq!(marks["enumeration_comma_backslash"], false);
+    assert_eq!(marks["enumeration_comma_slash"], false);
+    for key in *b"\\`/" {
+        assert_eq!(
+            read(msime_client_punctuation_with_context(handle, key, 0))["value"]["handled"],
+            false,
+            "key {}",
+            key as char
+        );
+    }
+    assert_eq!(punctuation_commit(handle, b'^'), "……");
     read(msime_client_destroy(handle));
 }
 
@@ -24361,6 +24582,22 @@ fn touch_quick_symbols_use_the_shared_rules_across_the_abi() {
     assert_eq!(result["value"], json!(["☆", "👩‍💻"]));
     assert_eq!(
         read(unsafe { msime_client_touch_quick_symbols(std::ptr::null(), 1) })["ok"],
+        false
+    );
+}
+
+#[test]
+fn touch_return_symbols_keep_an_empty_list_as_off_across_the_abi() {
+    let request = json!({"symbols": ["，", "，", "。", "ab", "\n"]});
+    let value = serde_json::to_vec(&request).unwrap();
+    let result = read(unsafe { msime_client_touch_return_symbols(value.as_ptr(), value.len()) });
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["value"], json!(["，", "。"]));
+    let empty = serde_json::to_vec(&json!({"symbols": ["nope"]})).unwrap();
+    let cleared = read(unsafe { msime_client_touch_return_symbols(empty.as_ptr(), empty.len()) });
+    assert_eq!(cleared["value"], json!([]));
+    assert_eq!(
+        read(unsafe { msime_client_touch_return_symbols(std::ptr::null(), 1) })["ok"],
         false
     );
 }

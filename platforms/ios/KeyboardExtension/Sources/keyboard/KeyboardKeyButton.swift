@@ -191,10 +191,9 @@ final class KeyboardKeyButton: UIButton {
     let insets = background?.backgroundInsets ?? .zero
     let rect = bounds.inset(by: UIEdgeInsets(top: insets.top, left: insets.leading, bottom: insets.bottom, right: insets.trailing))
     if let surface = background?.customView as? SkinKeySurfaceView {
-      // 与 `SkinKeySurfaceView.draw` 填充的键面相同：按它的缩放内缩，再按凸起材质的厚度上移。
+      // 与 `SkinKeySurfaceView` 填充的键面相同：按它的缩放内缩，再按凸起材质的厚度上移。
       let design = surface.design.normalized
-      let depth: CGFloat = design.keyMaterial == .raised ? 3 * surface.scale : 0
-      let face = rect.insetBy(dx: surface.scale, dy: surface.scale).inset(by: UIEdgeInsets(top: 0, left: 0, bottom: depth, right: 0))
+      let face = SkinKeySurfaceView.faceRect(in: rect, design: design, scale: surface.scale)
       shade.path = SkinKeySurfaceView.path(in: face, shape: design.keyShape ?? .rounded, radius: design.cornerRadius * surface.scale).cgPath
     } else {
       let radius = min(background?.cornerRadius ?? KeyboardTheme.current.cornerRadius, min(rect.width, rect.height) / 2)
@@ -267,6 +266,21 @@ final class KeyboardKeyButton: UIButton {
   /// 松手时输入角标。触发它的触摸被取消而不是正常结束，所以按键自身的动作不会再执行一次。
   var onCornerHint: ((String) -> Void)?
 
+  /// 长按弹出的选项（26 键字母键）：按住 `cornerHintHoldDelay` 后由控制器列出来供选择，触摸被取消，松手不再点按。
+  /// 返回空时仍走原来的「长按输入角标」。
+  var holdOptions: (() -> [String])?
+  /// 弹出选项时回调，参数是这次算好的选项。
+  var onHoldOptions: (([String]) -> Void)?
+  /// 手指横向位置（按键父视图坐标）变化时回调，控制器按气泡里选项的真实位置取最近的一项高亮。
+  /// 按下弹出时也会给一次，默认高亮的就是离手指最近的那一项。字母键才设，九键长按菜单仍靠点按钮选。
+  var onHoldOptionHighlight: ((CGPoint) -> Void)?
+  /// 长按选项弹出后松手，提交控制器当前高亮的那一项。只有字母键设；九键长按不动，松手什么也不输入。
+  var onHoldOptionCommit: (() -> Void)?
+  /// 按下时的手指位置（按键父视图坐标），长按弹出时用它选离手指最近的选项。
+  private var holdOptionPressPoint: CGPoint = .zero
+  /// 为真时长按什么也不做，松手照常点按。组字中用它把长按交还给普通输入，免得选项把拼音组字结束掉。
+  var holdSuppressed: (() -> Bool)?
+
   /// 滑动是否输入角标：「滑动输入符号」（`KeyboardLayoutPreference.swipeSymbols`）关掉时为假。长按不受它影响，与 Android 的 `bindLetterGestures` 一致。
   var swipesCornerHint = true
   var cornerHintSwipeDirection: KeyboardLayoutPreference.SwipeDirection = .up
@@ -274,6 +288,18 @@ final class KeyboardKeyButton: UIButton {
   var cornerHintSwipesEitherWay = false
   /// 14/18 键同时保留双字母横滑，因此纵向角标滑动必须明显强于横向移动；26 键保持原有判定。
   var cornerHintRequiresVerticalDominance = false
+  /// 26 键字母键的上滑、下滑各自做什么（`LetterSwipePreference`）：每次判定时现问控制器，返回 nil 表示这个方向不接。
+  /// 设了它就走双向路径，不再看 `cornerHintSwipeDirection`；「长空格」逗号和 14/18 键仍走原来的角标路径。
+  var swipeActions: ((KeyboardLayoutPreference.SwipeDirection) -> LetterSwipeAction?)?
+  /// 双向滑动判出并松手时回调，参数是动作与方向；按键自己的点按不再执行。
+  var onSwipeAction: ((LetterSwipeAction, KeyboardLayoutPreference.SwipeDirection) -> Void)?
+  /// 为真时，`swipeActions` 在某个方向返回 nil（这个方向没配动作）之后继续尝试角标滑动。
+  /// 只有「长空格」的逗号用它：它装了底行上下滑，而句号本来就该靠上下滑输入（Android 的 `commaSwipesPeriod`）。
+  /// 其余键必须保持「返回 nil 就是什么也不做」——用户把某个方向显式设成「无」时，存的是一条 `.none`，
+  /// 同样会返回 nil；若无条件回落到角标，「无」就压不住了，字母键的反方向会凭空开始输入角标。
+  var fallsBackToCornerHintWhenSwipeUnbound = false
+  /// 本次触摸已经判出的方向动作，判出后锁住，滑回原处或换方向都不改。
+  private var directionalSwipe: (action: LetterSwipeAction, direction: KeyboardLayoutPreference.SwipeDirection)?
   /// 按住是否输入角标。为假时角标只靠滑动输入，按住留给按键自己的长按菜单（`menu`），例如 14 键「长空格」的逗号：上滑或下滑输入句号，长按仍打开常用标点。
   var holdsCornerHint = true
 
@@ -368,6 +394,8 @@ final class KeyboardKeyButton: UIButton {
   /// 按下时的触摸时间戳（`UITouch.timestamp`），`cornerHintSwipesEitherWay` 用它判断这次触摸是否已经归长按。
   private var cornerHintDownTime: TimeInterval = 0
   private var cornerHintTriggered = false
+  /// 这一次触摸已经弹出长按选项。弹出后不再点按、不再接滑动，松手什么也不输入。
+  private var holdOptionsTriggered = false
   private var cornerHintHold: Timer?
 
   override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
@@ -381,14 +409,22 @@ final class KeyboardKeyButton: UIButton {
     if began, nineKeyFlickLetters != nil, nineKeyFlickEnabled?() == true {
       nineKeyFlick.begin(at: touch.location(in: nil))
     }
-    guard began, cornerHint != nil else { return began }
+    guard began, cornerHint != nil || swipeActions != nil || holdOptions != nil else { return began }
     cornerHintDown = touch.location(in: nil)
+    // 长按选项按手指在父视图里的实际横向位置选最近项，不能用按键缩放后的自身坐标。
+    holdOptionPressPoint = touch.location(in: self.superview)
     cornerHintDownTime = touch.timestamp
-    guard holdsCornerHint else { return began }
+    guard holdsCornerHint, holdSuppressed?() != true else { return began }
     cornerHintHold = Timer.scheduledTimer(withTimeInterval: Self.cornerHintHoldDelay, repeats: false) { [weak self] _ in
       MainActor.assumeIsolated {
         // 滑出按键的手指不再算按住，对应 Android 检查 `isPressed()`。
-        guard let self, self.isTracking, self.isHighlighted, !self.cornerHintTriggered, let hint = self.cornerHint else { return }
+        guard let self, self.isTracking, self.isHighlighted,
+              !self.cornerHintTriggered, !self.holdOptionsTriggered else { return }
+        if let options = self.holdOptions?(), !options.isEmpty {
+          self.triggerHoldOptions(options)
+          return
+        }
+        guard let hint = self.cornerHint else { return }
         self.triggerCornerHint(hint)
       }
     }
@@ -407,10 +443,37 @@ final class KeyboardKeyButton: UIButton {
       beginNineKeySwipe(decided, digit: digit)
       return true
     }
-    if !cornerHintTriggered, swipesCornerHint, let hint = cornerHint, cornerHintSwiped(touch) {
+    // 26 键：上滑、下滑各是一个动作，先过阈值的方向锁住这次触摸（`LetterSwipePolicy`）。
+    if let actions = swipeActions {
+      if directionalSwipe == nil, !holdOptionsTriggered, swipesCornerHint,
+         let direction = LetterSwipePolicy.direction(
+           down: cornerHintDown, current: touch.location(in: nil),
+           requiresVerticalDominance: cornerHintRequiresVerticalDominance) {
+        if let action = actions(direction) {
+          beginDirectionalSwipe(action, direction: direction)
+        } else if fallsBackToCornerHintWhenSwipeUnbound, !cornerHintTriggered,
+                  let hint = cornerHint, cornerHintSwiped(touch) {
+          // 这个方向没配置动作时回落到角标滑动。长空格逗号的句号走这条：它装了 swipeActions
+          // （底行按键统一安装），默认配置里 .punctuation 两个方向都是 none，此前角标被遮蔽。
+          // 只有显式打开回落的键（长空格逗号）才走这里，其余键的「无」仍然是不动作。
+          triggerCornerHint(hint)
+        }
+      }
+    } else if !cornerHintTriggered, !holdOptionsTriggered, swipesCornerHint, let hint = cornerHint, cornerHintSwiped(touch) {
       triggerCornerHint(hint)
     }
     return super.continueTracking(touch, with: event)
+  }
+
+  /// 判出某一方向的滑动：锁住动作，取消长按，预览气泡换成这个动作（角标显示符号，其他动作显示短名）。
+  private func beginDirectionalSwipe(_ action: LetterSwipeAction,
+                                     direction: KeyboardLayoutPreference.SwipeDirection) {
+    directionalSwipe = (action, direction)
+    touchDownLocation = nil
+    cornerHintHold?.invalidate()
+    cornerHintHold = nil
+    // 气泡只有按键那么宽，完整名字（「复制选中文字」）会被压成半个字：用短名（「复制」）。
+    previewTitleOverride = action == .symbol ? (cornerHint ?? "") : action.shortTitle()
   }
 
   private func cornerHintSwiped(_ touch: UITouch) -> Bool {
@@ -426,7 +489,13 @@ final class KeyboardKeyButton: UIButton {
   }
 
   override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-    // 判出九键滑动之后这次触摸不再是点按：键停在判出时的样子（输入数字时保持按下，弹出字母时松开），不随手指进出按键变化。
+    // 长按选项已弹出：手指仍在原键上，左右滑动改成在气泡里选离手指最近的那一项，键本身不再跟随手指变高亮
+    // （否则 UIKit 把按键画亮、按下预览又盖回选项上）。控制器按气泡按钮的真实位置换算高亮。
+    if holdOptionsTriggered, let touch = touches.first {
+      onHoldOptionHighlight?(touch.location(in: self.superview))
+      return
+    }
+    // 判出九键滑动之后，这次触摸不再是点按：键不再跟着手指进出变高亮。
     guard nineKeySwipe.gesture == .none, !nineKeyFlick.consumed else { return }
     super.touchesMoved(touches, with: event)
     if nineKeySwipe.gesture != .none { isHighlighted = nineKeySwipe.gesture == .digit }
@@ -456,6 +525,24 @@ final class KeyboardKeyButton: UIButton {
       resetCornerHint()
       touchDownLocation = nil
       if swiped == .digit { onNineKeySwipe?(.digit) }
+      return
+    }
+    if let directional = directionalSwipe {
+      // 与角标、九键滑动一样取消而不是结束这次触摸：按键自己的点按不会再触发，松手才执行滑动动作。
+      super.touchesCancelled(touches, with: event)
+      resetCornerHint()
+      touchDownLocation = nil
+      onSwipeAction?(directional.action, directional.direction)
+      return
+    }
+    // 长按选项已经在弹窗里：手指一直按着，松手把当前高亮的那一项上屏（左右滑过就换选中项），
+    // 不再输入这个字母，也不执行角标。九键长按没有 onHoldOptionCommit，维持原来松手不输入。
+    if holdOptionsTriggered {
+      let commit = onHoldOptionCommit
+      super.touchesCancelled(touches, with: event)
+      resetCornerHint()
+      touchDownLocation = nil
+      commit?()
       return
     }
     guard cornerHintTriggered, let hint = cornerHint else {
@@ -506,7 +593,8 @@ final class KeyboardKeyButton: UIButton {
       if nineKeySwipeRestingFace == nil {
         nineKeySwipeRestingFace = (configuration?.title, nineKeySwipeHint?.isHidden ?? true)
       }
-      configuration?.title = String(digit)
+      // 手指还按在键上，换字不带动画，免得「ABC」和「2」叠着渐变（同 iOS 底行的 `applyNineKeyDigitLayer`）。
+      UIView.performWithoutAnimation { configuration?.title = String(digit) }
       nineKeySwipeHint?.isHidden = true
       previewTitleOverride = String(digit)
       isHighlighted = true
@@ -521,13 +609,13 @@ final class KeyboardKeyButton: UIButton {
   private func restoreNineKeySwipeFace() {
     guard let face = nineKeySwipeRestingFace else { return }
     nineKeySwipeRestingFace = nil
-    configuration?.title = face.title
+    UIView.performWithoutAnimation { configuration?.title = face.title }
     nineKeySwipeHint?.isHidden = face.hintHidden
     previewTitleOverride = nil
   }
 
   /// 这个键所在的键区。按键的祖先里最近的 `KeyAreaStackView`；不在键区里（面板、候选栏）时为 nil。
-  private var keyArea: KeyAreaStackView? {
+  var keyArea: KeyAreaStackView? {
     var node = superview
     while let current = node {
       if let area = current as? KeyAreaStackView { return area }
@@ -545,15 +633,35 @@ final class KeyboardKeyButton: UIButton {
     previewTitleOverride = hint
   }
 
+  /// 按住满半秒且有选项：收起按下预览，把选项交给控制器。手指仍按在原键上，左右滑动接着在气泡里选，
+  /// 松手提交高亮项；弹出时按按下位置先选离手指最近的选项。
+  private func triggerHoldOptions(_ options: [String]) {
+    touchDownLocation = nil
+    holdOptionsTriggered = true
+    cornerHintHold?.invalidate()
+    cornerHintHold = nil
+    previewTitleOverride = nil
+    // 键面还按着，预览气泡必须马上消失：选项就在上方，两个气泡叠着会挡住被按的键。
+    isHighlighted = false
+    removePressPreview()
+    onHoldOptions?(options)
+    // 控制器还没建好气泡时记下手指位置，布局完成后按气泡按钮的真实位置选最近的一项。
+    onHoldOptionHighlight?(holdOptionPressPoint)
+  }
+
   private func resetCornerHint() {
     cornerHintHold?.invalidate()
     cornerHintHold = nil
     cornerHintTriggered = false
+    holdOptionsTriggered = false
+    holdOptionPressPoint = .zero
+    directionalSwipe = nil
     previewTitleOverride = nil
   }
 
   private func updatePressPreview() {
-    guard showsPressPreview, isHighlighted, isEnabled, traitCollection.userInterfaceIdiom == .phone,
+    guard showsPressPreview, isHighlighted, !holdOptionsTriggered, isEnabled,
+          traitCollection.userInterfaceIdiom == .phone,
           let title = previewTitleOverride ?? configuration?.title, !title.isEmpty, let host = pressPreviewHost else {
       removePressPreview()
       return

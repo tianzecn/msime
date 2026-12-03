@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use crate::dictionary::DictRow;
 use crate::error::Result;
 use crate::helpcode::{
-    filter_candidates_with_double_helpcodes_preserving_order,
-    filter_candidates_with_single_helpcode,
-    reorder_candidates_with_single_helpcode_preserving_first, HelpcodeKeymap,
+    filter_candidates_with_single_helpcode, filter_double_helpcode_candidates,
+    reorder_single_helpcode_candidates, HelpcodeKeymap,
 };
 use crate::lattice::decode::PinnedSpan;
+use crate::local::chaizi::component_filter;
 use crate::paths::RuntimePaths;
 use crate::pinyin::active_helpcode::{detect_active_helpcode_length, strip_active_helpcodes};
 use crate::pinyin::segment::{cut_pinyin_by_mode, join_segments, split_segments, CutMode};
@@ -37,7 +37,7 @@ impl QuanpinEngine {
         self.dictionary.offensive_words()
     }
 
-    /// Double helpcode: query the base and keep matches; single: query the base and reorder; otherwise query the raw input with its segmentation, mask and fuzzy options (QE:39-81). Empty for an invalid request.
+    /// Double helpcode: query the base and keep matches; single: query the base and reorder; otherwise query the raw input with its segmentation, mask and fuzzy options (QE:39-81). Empty for an invalid request. 带部件辅助段（`QueryRequest::component_filter_parts`）时，再只留末字的部件对得上的行。
     ///
     /// Without a keymap every helpcode matches nothing: a double helpcode leaves no rows and a single one leaves the order alone. The reference fell back to a process-wide default table here, which the port does not keep; the session always passes the keymap it loaded.
     pub fn query(
@@ -60,6 +60,33 @@ impl QuanpinEngine {
         self.dictionary
             .set_rescoring_context(&request.rescoring_context);
 
+        let rows = self.query_rows(request, keymap);
+        if request.component_filter_parts.is_empty() {
+            return rows;
+        }
+        // 部件辅助段只筛选，不改顺序（#11804）；反引号前的拼音已经由 `query_rows` 查完。
+        let mut rows = rows;
+        if request.raw_input.len() == 1 {
+            // 单字母音节（`a`、`e`）的首屏只有 24 行，筛之前补全，要找的生僻字往往在后面。
+            self.dictionary.complete_initial_candidates(
+                &request.raw_input,
+                &request.segmentation,
+                request_autocorrect_mask(
+                    request.enable_quanpin_autocorrect_transposition,
+                    request.enable_quanpin_autocorrect_neighbor,
+                ),
+                &mut rows,
+            );
+        }
+        component_filter(rows, &request.component_filter_parts)
+    }
+
+    /// `query` 在部件辅助段筛选之前的那一步：辅助码筛选或重排，没有辅助码时按原文查。
+    fn query_rows(
+        &mut self,
+        request: &QueryRequest,
+        keymap: Option<&HelpcodeKeymap>,
+    ) -> Vec<WordItem> {
         let types = request_autocorrect_mask(
             request.enable_quanpin_autocorrect_transposition,
             request.enable_quanpin_autocorrect_neighbor,
@@ -99,12 +126,13 @@ impl QuanpinEngine {
         }
         let empty = HelpcodeKeymap::default();
         let keymap = keymap.unwrap_or(&empty);
+        let demote_first = request.helpcode_demote_first;
         if helpcode_length == 2 {
-            filter_candidates_with_double_helpcodes_preserving_order(rows, codes, keymap)
+            filter_double_helpcode_candidates(rows, codes, keymap, demote_first)
         } else if request.strict_quanpin_helpcode {
             filter_candidates_with_single_helpcode(rows, codes, keymap)
         } else {
-            reorder_candidates_with_single_helpcode_preserving_first(rows, codes, keymap)
+            reorder_single_helpcode_candidates(rows, codes, keymap, demote_first)
         }
     }
 
@@ -115,6 +143,7 @@ impl QuanpinEngine {
         candidates: &mut Vec<WordItem>,
     ) -> bool {
         if request.scheme != SchemeType::Quanpin
+            || !request.component_filter_parts.is_empty()
             || (request.enable_quanpin_helpcode
                 && detect_active_helpcode_length(&request.raw_input, &request.raw_input_with_cases)
                     > 0)
@@ -386,6 +415,11 @@ mod tests {
         let mut engine = QuanpinEngine::new(&fixture.paths);
         let rows = engine.query(&request("niS"), Some(&keymap));
         assert_eq!(words(&rows), ["你", "拟"]);
+        // 打开原首选退避后，命中的原首选退到其他命中行之后。
+        let mut demoting = request("niS");
+        demoting.helpcode_demote_first = true;
+        let rows = engine.query(&demoting, Some(&keymap));
+        assert_eq!(words(&rows), ["拟", "你"]);
     }
 
     #[test]
@@ -402,6 +436,10 @@ mod tests {
         let mut engine = QuanpinEngine::new(&fixture.paths);
         let rows = engine.query(&request("nihaoRN"), Some(&keymap));
         assert_eq!(words(&rows), ["你好", "拟好"]);
+        let mut demoting = request("nihaoRN");
+        demoting.helpcode_demote_first = true;
+        let rows = engine.query(&demoting, Some(&keymap));
+        assert_eq!(words(&rows), ["拟好", "你好"]);
     }
 
     /// With the keyboard model loaded the trimmed context is part of the series slot: an online row is read back only under the context it was stored with, and a store lands in the slot of the last query's context. Fails if `query` stops passing the request's context to the dictionary. Needs the keyboard model in `MSIME_EVAL_RESOURCES`.

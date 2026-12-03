@@ -136,7 +136,8 @@ impl InputSession {
             {
                 let code = self.engine.request().raw_input.clone();
                 // 调频开着时整组按学下来的槽位放；没有记录（或调频关掉）时落在首页尾部，普通候选不满一页时接在它们后面。
-                let slot = (self.quick_phrase_frequency
+                let slot = (!self.quick_phrase_first
+                    && self.quick_phrase_frequency
                     && self.frequency.mode != FrequencyAdjustmentMode::Disabled)
                     .then(|| {
                         crate::user_dictionary::ranking::quick_phrase_slot(
@@ -200,12 +201,17 @@ impl InputSession {
                 // 先复制原始行到可复用的显示缓冲，再按索引原地重排，避免重新分配每个字符串。
                 clone_candidate_rows(&decoded, &mut reranked);
                 order.reorder(&mut reranked);
-                self.mixed_candidates = self.mixed_from(reranked, japanese.as_ref());
+                let mixed = self.mixed_from(reranked, japanese.as_ref());
+                self.mixed_candidates = self.apply_component_filter(mixed);
                 // 学习使用字典给出的顺序，因此另存未重排的混排列表。
-                self.ranking_candidates = Some(self.mixed_from(decoded, japanese.as_ref()));
+                let ranking = self.mixed_from(decoded, japanese.as_ref());
+                self.ranking_candidates = Some(self.apply_component_filter(ranking));
                 self.personal_reranked = true;
             }
-            None => self.mixed_candidates = self.mixed_from(decoded, japanese.as_ref()),
+            None => {
+                let mixed = self.mixed_from(decoded, japanese.as_ref());
+                self.mixed_candidates = self.apply_component_filter(mixed);
+            }
         }
     }
 
@@ -252,6 +258,7 @@ impl InputSession {
         }
         self.local_candidates = candidates;
         self.insert_cached_plugin_rows();
+        self.insert_cached_clipboard_rows();
         // After the positions, so the synthetic row is never moved.
         self.add_local_fallback_candidate();
         if self.local_mode == LocalInputMode::Url {
@@ -615,6 +622,24 @@ impl InputSession {
             return KeyResult::handled()
                 .with_diagnostic(Some(diagnostics::REMOVAL_NOT_PERSISTED.to_owned()));
         }
+        // 学词时几版同时插行，删除也要对称：当前版已在上面删掉，其余版本按各自码表独立推导四码，日志里确有学词行的才删行并写墓碑。
+        if wubi {
+            let profile = self.engine.wubi_input_options().profile;
+            if crate::user_dictionary::wubi_learning::delete_other_learned_kinds(
+                &dictionary,
+                self.journal_path(),
+                kind,
+                profile,
+                &selected.word,
+            )
+            .is_err()
+            {
+                // 当前版已经删掉并提交，照样刷新缓存，不然删掉的词还留在候选里。
+                let _ = self.refresh_after_candidate_change();
+                return KeyResult::handled()
+                    .with_diagnostic(Some(diagnostics::REMOVAL_NOT_PERSISTED.to_owned()));
+            }
+        }
         KeyResult::handled().with_diagnostic(self.refresh_after_candidate_change())
     }
 
@@ -829,7 +854,7 @@ impl InputSession {
         if self.local_mode == LocalInputMode::None {
             keep_expressive_rows_off_the_lead(&mut mixed);
         }
-        // 放在最后：网址补全不参与固定位置，也不被挪开。光标后编辑里选中网址补全会进入网址模式，同样不加。
+        // 光标后编辑里选中网址补全会进入网址模式，此时不加。
         if !self.caret_edit.active {
             self.insert_url_scheme_completions(&mut mixed);
         }
@@ -854,6 +879,25 @@ impl InputSession {
             }
         }
         self.insert_multilingual_row(&mut mixed);
+        let code = self.engine.request().raw_input.as_str();
+        if self.quick_phrase_first && self.local_mode == LocalInputMode::None {
+            // 最后合并，避免英文首选、固定排位和异步候选的占位拆开快捷短语组。码表写了位置的行不属于这一组，留给下面按名次摆放。
+            let phrases: Vec<_> = mixed
+                .extract_if(.., |item| {
+                    item.source == CandidateSource::QuickPhrase
+                        && self
+                            .queries
+                            .quick_phrase_position(code, &item.word)
+                            .is_none()
+                })
+                .collect();
+            mixed.splice(..0, phrases);
+        }
+        // 放在「快捷短语放最前」之后：名次按最终列表计算，不被整组前移推开。
+        if !self.prefix_active && self.local_mode == LocalInputMode::None {
+            self.queries
+                .apply_quick_phrase_positions(code, &mut mixed, |row| self.is_url_completion(row));
+        }
         mixed
     }
 
@@ -880,6 +924,21 @@ impl InputSession {
         };
         let menu = self.local_mode_options.date_time_menu.then_some(keyword);
         insert_inline_date_time(items, anchor, kind, raw, || self.local_now(), menu);
+    }
+
+    /// 这一行是 `insert_inline_date_time` 接在关键词后面的日期时间值，不是词网格读法。它和整句读法一样是 `Generated`、没有规范读音，但只是按关键词查出的值；当成读法时整句降位按字数挪它（年月日行与 ISO 行同为十个字的 2026年12月1日，ISO 行被提到「📅日期」入口前面），重排器也会拿它和词库词比较。快照因此标它不回答整段按键。
+    pub(super) fn is_date_time_value(&self, item: &WordItem) -> bool {
+        if item.source != CandidateSource::Generated || !item.canonical_pinyin.is_empty() {
+            return false;
+        }
+        let raw = self.engine.request().raw_input.as_str();
+        item.pinyin.as_str() == raw
+            && inline_date_time_keyword(|keyword| {
+                raw.bytes()
+                    .filter(|&byte| byte != b'\'')
+                    .eq(keyword.bytes())
+            })
+            .is_some()
     }
 }
 

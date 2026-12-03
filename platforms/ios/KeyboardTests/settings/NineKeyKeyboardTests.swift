@@ -125,10 +125,11 @@ final class NineKeyKeyboardTests: XCTestCase {
     }
   }
 
+  /// 全键盘字母层（26/14/18 键）的隐藏中/英开关：空格吃掉语言键的份额，回车宽度不变。九键外框和数字页豁免这个开关，另见 `testHiddenLanguageKeyDoesNotAffectNineKeyFrameOrNumberPad`。
   func testHidingLanguageKeyExpandsSpaceAndReloadsAcrossPhoneLayouts() throws {
     let previous = InputSchemePreference.scheme
     defer { InputSchemePreference.scheme = previous }
-    for scheme in [ChineseInputScheme.quanpin, .fourteenKey, .eighteenKey, .nineKey] {
+    for scheme in [ChineseInputScheme.quanpin, .fourteenKey, .eighteenKey] {
       InputSchemePreference.scheme = scheme
       for width in [320.0, 414.0] {
         KeyboardLayoutPreference.hideLanguageKey = false
@@ -172,6 +173,62 @@ final class NineKeyKeyboardTests: XCTestCase {
         controller.view.layoutIfNeeded()
         XCTAssertFalse(language.isHidden)
         XCTAssertEqual(space.bounds.width, originalSpace.width, accuracy: 0.5)
+      }
+    }
+  }
+
+  /// 「隐藏中/英键」的生效范围（用户确认）：全拼 26、双拼 26、14/18 键等全键盘字母层照常隐藏；
+  /// 「123」数字页和「全拼 9 键」豁免。数字页的中/英 键改作句点、右列中间键是 =；藏掉它会丢掉
+  /// 小数点输入、空格被拉宽、中间键退回 .（用户反馈的显示异常）。
+  func testHiddenLanguageKeyDoesNotAffectNineKeyFrameOrNumberPad() throws {
+    let previousScheme = InputSchemePreference.scheme
+    // 双拼 26 键要显式设成 26 键布局：它默认取 26，但测试宿主可能残留别的选择。
+    let previousShuangpinLayout = TouchShuangpinLayoutPreference.layout
+    defer {
+      InputSchemePreference.scheme = previousScheme
+      TouchShuangpinLayoutPreference.layout = previousShuangpinLayout
+      KeyboardLayoutPreference.hideLanguageKey = false
+    }
+    TouchShuangpinLayoutPreference.layout = .twentySixKey
+    // 每个方案先量开关关闭时的字母层/数字层空格宽度，再验证开关打开后豁免层不变。
+    typealias Widths = (letter: CGFloat, digits: CGFloat)
+    var baseline: [ChineseInputScheme: Widths] = [:]
+    // nineKey = 全拼 9 键（九键外框，豁免）；quanpin / shuangpin = 全拼/双拼 26 键（全键盘字母层，照常隐藏）。
+    for scheme in [ChineseInputScheme.nineKey, .quanpin, .shuangpin] {
+      InputSchemePreference.scheme = scheme
+      for hidden in [false, true] {
+        KeyboardLayoutPreference.hideLanguageKey = hidden
+        let controller = KeyboardViewController()
+        controller.loadViewIfNeeded()
+        controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: KeyboardViewController.defaultKeyboardHeight)
+        controller.viewWillAppear(false)
+        controller.view.layoutIfNeeded()
+        let label = "\(scheme.rawValue) hidesLanguage=\(hidden)"
+        // 字母层：九键外框豁免、中/英 键始终在；全拼/双拼 26 键是全键盘字母层，照开关隐藏。
+        let letterLanguage = try button("bottomLanguageKey", in: controller)
+        XCTAssertEqual(letterLanguage.isHidden, scheme != .nineKey && hidden, "字母层 \(label)")
+        let letterSpaceWidth = try button("spaceKey", in: controller).bounds.width
+        // 数字层：不论方案、不论开关，中/英 键都改作句点键，右列中间键是 =。
+        try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
+        controller.view.layoutIfNeeded()
+        let numberLanguage = try button("bottomLanguageKey", in: controller)
+        XCTAssertFalse(numberLanguage.isHidden, "数字层 \(label)")
+        XCTAssertEqual(numberLanguage.configuration?.title, ".", "数字层 \(label)")
+        XCTAssertEqual(try button("nineKeyMiddleKey", in: controller).configuration?.title, "=", "数字层 \(label)")
+        let numberSpaceWidth = try button("spaceKey", in: controller).bounds.width
+        if !hidden {
+          baseline[scheme] = Widths(letter: letterSpaceWidth, digits: numberSpaceWidth)
+        } else {
+          // 数字层（九键自己的和全拼/双拼借来的）都豁免：空格宽度开关前后不变。
+          XCTAssertEqual(numberSpaceWidth, baseline[scheme]?.digits ?? -1, accuracy: 1, "数字层空格 \(label)")
+          // 字母层只有九键外框豁免；全拼/双拼 26 键是全键盘字母层，空格本就该被拉宽。
+          if scheme == .nineKey {
+            XCTAssertEqual(letterSpaceWidth, baseline[scheme]?.letter ?? -1, accuracy: 1, "九键字母层空格 \(label)")
+          } else {
+            XCTAssertGreaterThan(letterSpaceWidth, baseline[scheme]?.letter ?? -1, "全键盘字母层空格被拉宽 \(label)")
+          }
+        }
+        controller.viewDidDisappear(false)
       }
     }
   }
@@ -302,8 +359,9 @@ final class NineKeyKeyboardTests: XCTestCase {
     XCTAssertTrue(descendants(controller.view).filter {
       $0.accessibilityLabel == "符号 1" && !($0.superview?.isHidden ?? true)
     }.isEmpty)
-    XCTAssertTrue(try XCTUnwrap(descendants(controller.view).first { $0.accessibilityIdentifier == "symbolLayerRow0" }).isHidden,
-                  "the grid keeps its digits instead of the 123 layer")
+    // #+= 层第一次要画时才建，没建过时不在视图树里，也算没画出来。
+    XCTAssertFalse(descendants(controller.view).contains { $0.accessibilityIdentifier == "symbolLayerRow0" && !$0.isHidden },
+                   "the grid keeps its digits instead of the 123 layer")
     // 数字层上底行的 中/英 键改作句点键，分词键改输入等号。
     XCTAssertEqual(try button("nineKeyMiddleKey", in: controller).configuration?.title, "=")
     XCTAssertEqual(try button("bottomLanguageKey", in: controller).configuration?.title, ".")
@@ -1027,6 +1085,40 @@ final class NineKeyKeyboardTests: XCTestCase {
     for face in ["…", "€", "·", "£"] {
       XCTAssertEqual(SymbolLayerLayout.input(for: face, chinese: false, chinesePunctuation: true), Input.literal(face), face)
     }
+  }
+
+  /// 日语方案的符号层键面与上屏来自同一张日文表：键面画什么，就送对应的 ASCII 键给引擎写出它。
+  func testJapaneseSymbolLayerFacesRouteBackToTheirAsciiKeys() {
+    typealias Input = SymbolLayerLayout.Input
+    XCTAssertEqual(KeyboardViewController.japaneseSymbolFaces, [
+      ",": "、", "\\": "、", ".": "。", "[": "「", "]": "」", "{": "『", "}": "』",
+      "/": "・", "~": "〜", "?": "？", "!": "！", "(": "（", ")": "）", ":": "：", ";": "；",
+    ])
+    XCTAssertEqual(KeyboardViewController.japaneseSymbolFace("@"), "@")
+
+    // 123 / #+= 两页的标点键面都是日文写法。
+    let rows = SymbolLayerLayout.characterRows(more: false, chinese: true, japanese: true)
+    XCTAssertEqual(rows[0], ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"])
+    XCTAssertEqual(rows[1], ["-", "・", "：", "；", "（", "）", "¥", "@", "「", "」"])
+    XCTAssertEqual(rows[2], ["。", "、", "・", "？", "！"])
+    let moreRows = SymbolLayerLayout.characterRows(more: true, chinese: true, japanese: true)
+    XCTAssertEqual(moreRows[0], ["「", "」", "『", "』", "#", "%", "^", "*", "+", "="])
+    XCTAssertEqual(moreRows[1], ["_", "、", "|", "〜", "『", "』", "€", "&", "・", "…"])
+    // 非日文方案不受影响，japanese 只在 chinese 为真时生效。
+    XCTAssertEqual(SymbolLayerLayout.characterRows(more: false, chinese: true)[1], ["-", "/", "：", "；", "（", "）", "¥", "@", "“", "”"])
+    XCTAssertEqual(SymbolLayerLayout.characterRows(more: false, chinese: false, japanese: true)[2], [".", ",", "?", "!", "…"])
+
+    // 每个日文键面映射回它的 ASCII 键，引擎写出同一个字；标点关闭时按键面原样插入。
+    let faces = ["。": ".", "、": "\\", "・": "/", "？": "?", "！": "!", "「": "[", "」": "]",
+                 "『": "{", "』": "}", "〜": "~", "（": "(", "）": ")", "：": ":", "；": ";"]
+    for (face, key) in faces {
+      XCTAssertEqual(SymbolLayerLayout.input(for: face, chinese: true, japanese: true, chinesePunctuation: true), Input.symbol(key), face)
+      XCTAssertEqual(SymbolLayerLayout.input(for: face, chinese: true, japanese: true, chinesePunctuation: false), Input.literal(face), face)
+    }
+    // 表外的键面（数字、网址符号）与中英文层一致。
+    XCTAssertEqual(SymbolLayerLayout.input(for: "1", chinese: true, japanese: true, chinesePunctuation: true), Input.symbol("1"))
+    XCTAssertEqual(SymbolLayerLayout.input(for: "@", chinese: true, japanese: true, chinesePunctuation: true), Input.symbol("@"))
+    XCTAssertEqual(SymbolLayerLayout.input(for: "…", chinese: true, japanese: true, chinesePunctuation: true), Input.literal("…"))
   }
 
   /// 设计稿的符号层只剩 #+= 那一页：数字入口画数字九宫格时它不画，#+= 页上除大千注音外所有键面都画它；大千的 #+= 是共享的每排十键符号行。
@@ -2392,7 +2484,7 @@ final class NineKeyKeyboardTests: XCTestCase {
             let stroke = try button("strokeKeyh", in: controller)
             XCTAssertEqual(shown(stroke), !symbols)
             XCTAssertEqual(shown(try button("nineKey6", in: controller)), symbols)
-            XCTAssertFalse(shown(try button("symbolLayerKey0_0", in: controller)))
+            XCTAssertFalse(descendants(controller.view).contains { $0.accessibilityIdentifier == "symbolLayerKey0_0" && shown($0) })
             if !symbols { XCTAssertGreaterThan(stroke.bounds.height, reference) }
             XCTAssertTrue(shown(try button("nineKeyDelete", in: controller)))
             if !symbols { XCTAssertEqual(try button("nineKeyMiddleKey", in: controller).configuration?.title, "重输") }
@@ -2405,7 +2497,7 @@ final class NineKeyKeyboardTests: XCTestCase {
             XCTAssertTrue(shown(digit), "\(scheme)")
             XCTAssertEqual(digit.configuration?.title, "6", "\(scheme)")
             XCTAssertEqual(digit.bounds.height, reference, accuracy: 0.5, "\(scheme)")
-            XCTAssertFalse(shown(try button("symbolLayerKey0_0", in: controller)), "\(scheme)")
+            XCTAssertFalse(descendants(controller.view).contains { $0.accessibilityIdentifier == "symbolLayerKey0_0" && shown($0) }, "\(scheme)")
           }
           XCTAssertEqual(controller.view.constraints.first { $0.identifier == "keyboardHeight" }?.constant,
                          keyboardHeight, "\(scheme)")
@@ -2433,13 +2525,15 @@ final class NineKeyKeyboardTests: XCTestCase {
           XCTAssertEqual(punctuation.isHidden, symbols || [.nineKey, .nineKeyShuangpin, .japaneseNineKey, .stroke].contains(scheme), "\(scheme)")
           if !punctuation.isHidden {
             XCTAssertEqual(punctuation.configuration?.title, scheme.isJapanese ? "、" : scheme.writesAsciiPunctuation ? "," : "，")
-            // 手机底行按相对空格键的比例分配宽度：， 占一份；26 键底行（中文和其他语言）的空格左边有句号，空格占三份，14/18 键和大千的空格占四份。
+            // 手机底行按相对空格键的比例分配宽度：， 占一份；26 键底行（中文和其他语言）的空格左边有句号，123 与回车等宽后空格占 2.35 份，14/18 键的空格占 3.35 份。
             let space = try button("spaceKey", in: controller)
             let secondary = ![.handwriting, .fourteenKey, .eighteenKey, .zhuyin].contains(scheme)
             if secondary { XCTAssertFalse(try button("bottomPeriodKey", in: controller).isHidden, "\(scheme)") }
-            let spaceWeight = secondary ? KeyboardViewController.englishPhoneSpaceWeight : KeyboardViewController.phoneSpaceWeight
+            let spaceWeight = secondary
+              ? KeyboardViewController.englishActionSpaceWeight : KeyboardViewController.phoneActionSpaceWeight
             XCTAssertEqual(punctuation.bounds.width, space.bounds.width / spaceWeight, accuracy: 0.5, "\(scheme)")
-            XCTAssertGreaterThanOrEqual(space.bounds.width, 79.2)
+            // 123 与回车等宽后 26 键底行的空格比原来窄了 0.65 份（320pt 宽的屏上约 64pt），仍要放得下麦克风和方案名。
+            XCTAssertGreaterThanOrEqual(space.bounds.width, 60)
             XCTAssertEqual(punctuation.menu?.children.count, secondary ? nil : 7)
             XCTAssertEqual((punctuation as? KeyboardKeyButton)?.cornerHint != nil, secondary)
           }
@@ -2987,6 +3081,59 @@ final class NineKeyKeyboardTests: XCTestCase {
     XCTAssertTrue(bridge.suspendDictionarySession())
   }
 
+  /// 键盘在 `viewDidLoad` 末尾提前在输入线程上建会话，`resume` 时接过来，不再在第一帧前同步建（iPhone XR 上约 125 ms）。提前建好的会话同样持着词库租约：接过来之后照常打字，挂起期间偏好变了就丢掉它重建，没接过来就挂起或者桥被释放时都要放掉它的锁（#10634）。
+  func testAPrewarmedSessionIsAdoptedOnResumeAndAlwaysReleased() throws {
+    let state = FileManager.default.temporaryDirectory
+      .appendingPathComponent("msime-prewarmed-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: state) }
+    let locks = try dictionaryLockFiles(stateRoot: state)
+    func prewarmed(_ bridge: MetasequoiaInputSessionBridge) {
+      bridge.prewarmDictionarySession()
+      // 建会话排在输入线程上；排在它后面的空任务返回时它已经建完。
+      MSIMEInputThread.shared.sync {}
+    }
+    let suspended = MetasequoiaInputSessionBridge(stateRoot: state, startsSuspended: true)
+
+    // 网格是会话状态、不在建会话的选项里：挂起时设下，接过来之后重放到这个会话上。
+    XCTAssertNil(suspended.switchToNineKey().diagnosticText)
+    prewarmed(suspended)
+    XCTAssertTrue(suspended.dictionarySessionSuspended, "a prewarmed session is not the keyboard's until it resumes")
+    XCTAssertTrue(suspended.holdsSession)
+    XCTAssertFalse(locks.allSatisfy(exclusiveLockAvailable), "a prewarmed session holds its dictionary lease")
+    try suspended.resumeDictionarySession()
+    XCTAssertTrue(suspended.resumedPrewarmedSession, "resume created a second session instead of adopting the prewarmed one")
+    var snapshot = suspended.cancel()
+    for digit in "64426" { snapshot = suspended.handleCharacter(String(digit)) }
+    XCTAssertNil(snapshot.diagnosticText)
+    XCTAssertTrue(snapshot.candidates.contains("你好"), "nine-key set before the prewarmed session was adopted did not reach it")
+    _ = suspended.cancel()
+    XCTAssertTrue(suspended.suspendDictionarySession())
+    XCTAssertTrue(locks.allSatisfy(exclusiveLockAvailable), "suspending did not hand the lease back")
+
+    // 提前建好之后偏好变了：选项对不上，丢掉它重新建，不能留着一个没人管的会话。
+    XCTAssertTrue(suspended.setLearningEnabled(false))
+    prewarmed(suspended)
+    XCTAssertTrue(suspended.setLearningEnabled(true))
+    try suspended.resumeDictionarySession()
+    XCTAssertFalse(suspended.resumedPrewarmedSession, "a session prepared with older preferences was adopted")
+    XCTAssertTrue(suspended.suspendDictionarySession())
+    XCTAssertTrue(locks.allSatisfy(exclusiveLockAvailable), "the discarded prewarmed session kept its lease")
+
+    // 键盘一直没出现：挂起放掉它。
+    prewarmed(suspended)
+    XCTAssertTrue(suspended.suspendDictionarySession())
+    XCTAssertFalse(suspended.holdsSession)
+    XCTAssertTrue(locks.allSatisfy(exclusiveLockAvailable), "suspending did not release a session that was never adopted")
+
+    // 桥被释放时也放掉。
+    do {
+      let released = MetasequoiaInputSessionBridge(stateRoot: state, startsSuspended: true)
+      prewarmed(released)
+      XCTAssertFalse(locks.allSatisfy(exclusiveLockAvailable))
+    }
+    XCTAssertTrue(locks.allSatisfy(exclusiveLockAvailable), "releasing the bridge did not release its prewarmed session")
+  }
+
   /// 恢复阶段建会话失败时，下一次按键必须继续显示建会话的原因，不能把它覆盖成泛化的「尚未准备完成」。
   func testResumeFailureKeepsItsDiagnosticForTheNextKey() throws {
     let state = FileManager.default.temporaryDirectory
@@ -3038,7 +3185,7 @@ final class NineKeyKeyboardTests: XCTestCase {
     XCTAssertFalse(bridge.holdsSession)
   }
 
-  /// 键盘控制器在出现之前不持锁、收起之后不再持锁，中间正常打字；收起之后才到的 `viewDidAppear` 不把会话建回来。
+  /// 键盘控制器在 `viewDidLoad` 末尾提前建会话：出现之前开着 expiring activity 持锁，一直不出现就在 `prewarmedSessionLifetime` 之后放掉；出现之后正常打字，收起之后不再持锁；收起之后才到的 `viewDidAppear` 不把会话建回来。
   func testKeyboardHoldsTheDictionaryLeaseOnlyWhileItIsShown() throws {
     let previous = InputSchemePreference.scheme
     defer { InputSchemePreference.scheme = previous }
@@ -3051,17 +3198,35 @@ final class NineKeyKeyboardTests: XCTestCase {
     }
     XCTAssertTrue(locks.allSatisfy(exclusiveLockAvailable), "precondition: another session still holds the shared lease")
 
+    let lifetime = KeyboardViewController.prewarmedSessionLifetime
+    defer { KeyboardViewController.prewarmedSessionLifetime = lifetime }
+    KeyboardViewController.prewarmedSessionLifetime = 0.3
+    func waitUntilReleased() {
+      let released = Date().addingTimeInterval(5)
+      while !locks.allSatisfy(exclusiveLockAvailable) && Date() < released {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+      }
+    }
+
+    // 建好却一直没出现的键盘：提前建的会话持着租约，到期放掉。
+    let unshown = KeyboardViewController()
+    unshown.loadViewIfNeeded()
+    MSIMEInputThread.shared.sync {}
+    XCTAssertFalse(locks.allSatisfy(exclusiveLockAvailable), "the keyboard did not prewarm its session")
+    waitUntilReleased()
+    XCTAssertTrue(locks.allSatisfy(exclusiveLockAvailable), "a keyboard that never appeared kept its prewarmed session")
+
     let controller = KeyboardViewController()
     controller.loadViewIfNeeded()
     controller.view.frame = CGRect(x: 0, y: 0, width: 414, height: KeyboardViewController.defaultKeyboardHeight)
     controller.applyInputContext(keyboardType: .default, documentIdentifier: UUID())
     controller.view.layoutIfNeeded()
-    XCTAssertTrue(locks.allSatisfy(exclusiveLockAvailable), "the keyboard took the dictionary lease before it appeared")
     let diagnostic = try XCTUnwrap(
       descendants(controller.view).first { $0.accessibilityIdentifier == "diagnosticLabel" } as? UILabel)
     XCTAssertTrue(diagnostic.isHidden, "a keyboard not yet shown reported: \(diagnostic.text ?? "")")
 
     controller.viewWillAppear(false)
+    XCTAssertTrue(controller.session.resumedPrewarmedSession, "the first appearance built its session again")
     XCTAssertFalse(locks.allSatisfy(exclusiveLockAvailable), "a shown keyboard has a session")
     controller.view.layoutIfNeeded()
     for letter in "nihao" {
@@ -3074,6 +3239,9 @@ final class NineKeyKeyboardTests: XCTestCase {
     XCTAssertTrue(try XCTUnwrap(button("candidate-1", in: controller).configuration?.title).contains("你好"))
     controller.viewDidAppear(false)
     XCTAssertTrue(maintenanceTimerRunning(controller), "a shown keyboard runs its two-second dictionary maintenance")
+    // 出现之后过了预建的期限也不放锁。
+    RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+    XCTAssertFalse(locks.allSatisfy(exclusiveLockAvailable), "the prewarm deadline released the session of a shown keyboard")
 
     controller.viewWillDisappear(false)
     XCTAssertTrue(locks.allSatisfy(exclusiveLockAvailable), "the keyboard kept the lease after it was put away")
@@ -3990,7 +4158,7 @@ final class NineKeyKeyboardTests: XCTestCase {
     let globe = controller.needsInputModeSwitchKey ? ["inputModeSwitchButton"] : []
     XCTAssertEqual(visible, ["layoutToggleButton"] + globe + ["symbolPanelKey", "bottomPeriodKey", "spaceKey", "quickPunctuationKey", "bottomLanguageKey", "returnKey"])
     let space = try button("spaceKey", in: controller).bounds.width
-    let unit = space / KeyboardViewController.englishPhoneSpaceWeight
+    let unit = space / KeyboardViewController.englishActionSpaceWeight
     XCTAssertEqual(KeyboardViewController.englishPhoneSpaceWeight, KeyboardViewController.phoneSpaceWeight - 1)
     XCTAssertEqual(try button("bottomPeriodKey", in: controller).bounds.width, unit, accuracy: 0.5)
     XCTAssertEqual(try button("bottomPeriodKey", in: controller).configuration?.title, "。")
@@ -3998,7 +4166,7 @@ final class NineKeyKeyboardTests: XCTestCase {
     XCTAssertEqual(try button("quickPunctuationKey", in: controller).bounds.width, unit, accuracy: 0.5)
     XCTAssertEqual(try button("symbolPanelKey", in: controller).bounds.width, unit * 1.05, accuracy: 0.5)
     XCTAssertEqual(try button("symbolPanelKey", in: controller).configuration?.title, "符")
-    XCTAssertEqual(try button("layoutToggleButton", in: controller).bounds.width, unit * 1.25, accuracy: 0.5)
+    XCTAssertEqual(try button("layoutToggleButton", in: controller).bounds.width, unit * 1.9, accuracy: 0.5)
     XCTAssertEqual(try button("bottomLanguageKey", in: controller).bounds.width, unit * 1.05, accuracy: 0.5)
     XCTAssertEqual(try button("returnKey", in: controller).bounds.width, unit * 1.9, accuracy: 0.5)
     // 123 和 中 用 15pt medium 字重。
@@ -4023,8 +4191,8 @@ final class NineKeyKeyboardTests: XCTestCase {
     XCTAssertNotNil(comma.onCornerHint)
     XCTAssertEqual(comma.cornerHint, ".")
     XCTAssertFalse(comma.swipesCornerHint)
-    // 逗号仍与 123 保持 1 : 1.25，每一份与中文下相同。
-    let englishUnit = try button("layoutToggleButton", in: controller).bounds.width / 1.25
+    // 逗号仍与 123 保持 1 : 1.9，每一份与中文下相同。
+    let englishUnit = try button("layoutToggleButton", in: controller).bounds.width / TouchBottomRowLayout.letterLayerWeight
     XCTAssertEqual(comma.bounds.width, englishUnit, accuracy: 0.5)
     XCTAssertEqual(englishUnit, unit, accuracy: 0.5)
     XCTAssertEqual(try button("spaceKey", in: controller).bounds.width, space, accuracy: 0.01)
@@ -4093,15 +4261,15 @@ final class NineKeyKeyboardTests: XCTestCase {
         "英文底行的句点紧挨空格左边、逗号紧挨空格右边（\(Int(width))pt）")
       XCTAssertEqual(try button("bottomPeriodKey", in: controller).configuration?.title, ".")
       XCTAssertEqual(try button("quickPunctuationKey", in: controller).configuration?.title, ",")
-      // 句点与逗号同宽，123、符、中、回车保持中文 26 键的份额，空格让出一份。
-      let unit = try button("layoutToggleButton", in: controller).bounds.width / 1.25
+      // 句点与逗号同宽，123、符、中、回车保持中文 26 键的份额（123 与回车等宽），空格让出一份。
+      let unit = try button("layoutToggleButton", in: controller).bounds.width / TouchBottomRowLayout.letterLayerWeight
       XCTAssertEqual(try button("bottomPeriodKey", in: controller).bounds.width, unit, accuracy: 0.5)
       XCTAssertEqual(try button("quickPunctuationKey", in: controller).bounds.width, unit, accuracy: 0.5)
       XCTAssertEqual(try button("symbolPanelKey", in: controller).bounds.width, unit * 1.05, accuracy: 0.5)
       XCTAssertEqual(try button("bottomLanguageKey", in: controller).bounds.width, unit * 1.05, accuracy: 0.5)
       XCTAssertEqual(try button("returnKey", in: controller).bounds.width, unit * 1.9, accuracy: 0.5)
       XCTAssertEqual(try button("spaceKey", in: controller).bounds.width,
-                     unit * (KeyboardViewController.phoneSpaceWeight - 1), accuracy: 0.5)
+                     unit * KeyboardViewController.englishActionSpaceWeight, accuracy: 0.5)
       // 切回中文：句点键收起，26 键中文底行与九键底行恢复原样。
       try button("bottomLanguageKey", in: controller).sendActions(for: .primaryActionTriggered)
       window.layoutIfNeeded()
@@ -4198,13 +4366,15 @@ final class NineKeyKeyboardTests: XCTestCase {
     XCTAssertNil(space.configuration?.image)
     let zeroWidth = zero.bounds.width
     let spaceWidth = space.bounds.width
-    // 隐藏中/英时它的份额并进 0，空格宽度不变。
+    // 数字层豁免隐藏中/英开关：语言键仍在、印句点，0 和空格宽度都不变。
     KeyboardLayoutPreference.hideLanguageKey = true
     try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
     try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
     controller.view.layoutIfNeeded()
-    XCTAssertTrue(try button("bottomLanguageKey", in: controller).isHidden)
-    XCTAssertGreaterThan(zero.bounds.width, zeroWidth)
+    let numberLanguage = try button("bottomLanguageKey", in: controller)
+    XCTAssertFalse(numberLanguage.isHidden)
+    XCTAssertEqual(numberLanguage.configuration?.title, ".")
+    XCTAssertEqual(zero.bounds.width, zeroWidth, accuracy: 1)
     XCTAssertEqual(space.bounds.width, spaceWidth, accuracy: 1)
     KeyboardLayoutPreference.hideLanguageKey = false
     try button("layoutToggleButton", in: controller).sendActions(for: .primaryActionTriggered)
@@ -4769,8 +4939,9 @@ final class NineKeyKeyboardTests: XCTestCase {
       let expectedLabel = !english && scheme == .stroke ? "切换到笔画"
         : !english && scheme.isMandarinNineKey ? "切换到字母" : "切换到字母键盘"
       XCTAssertEqual(toggle.accessibilityLabel, expectedLabel, context)
-      XCTAssertFalse(shown(try view("symbolLayerRow0", in: controller)), context)
-      XCTAssertFalse(shown(try view("japaneseNineKey", in: controller)), context)
+      // #+= 层和假名九键第一次要画时才建，没建过时不在视图树里，也算没画出来。
+      XCTAssertFalse(descendants(controller.view).contains { $0.accessibilityIdentifier == "symbolLayerRow0" && shown($0) }, context)
+      XCTAssertFalse(descendants(controller.view).contains { $0.accessibilityIdentifier == "japaneseNineKey" && shown($0) }, context)
       XCTAssertTrue(shown(try view("nineKeySidebar", in: controller)), context)
       for digit in 1...9 {
         let key = try button("nineKey\(digit)", in: controller)
@@ -4807,7 +4978,7 @@ final class NineKeyKeyboardTests: XCTestCase {
       XCTAssertEqual(toggle.configuration?.title, moreTitle, "#+= \(context)")
       if scheme == .zhuyin && !english {
         // 大千的 #+= 是共享的每排十键符号行（1–0 一排，有 ; : / - ( ) @），⌫ 在底行，底行的 123 回到数字九宫格。括号和分号的键面跟着「中文标点」换，这里只认不换键面的几个。
-        XCTAssertFalse(shown(try view("symbolLayerRow0", in: controller)), context)
+        XCTAssertFalse(descendants(controller.view).contains { $0.accessibilityIdentifier == "symbolLayerRow0" && shown($0) }, context)
         for symbol in ["1", "0", "@", "-"] {
           XCTAssertNotNil(descendants(controller.view).first { $0.accessibilityLabel == "符号 \(symbol)" && shown($0) },
                           "\(symbol) \(context)")

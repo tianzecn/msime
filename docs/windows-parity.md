@@ -11,7 +11,7 @@
 对照使用的是固定对象，不是某个仓库当天的 HEAD：
 
 - 来源：`metasequoiaime/MSIME-Windows` 的提交 `345cb87a3822f6ad7013bb29506fe3d856c1931a`。所有 reference 门禁统一经 `scripts/reference_source.py` 读取这个对象（`PINNED_SHA`），不跟随相邻检出的当前分支或可变远端 tip；环境变量 `MSIME_REFERENCE_DIR` 只覆盖检出位置，不能覆盖版本。检出存在但缺这个对象时，脚本判定为无效的验证环境并指出恢复命令，而不是回落到一个可变分支。
-- 目标：`metasequoiaime/msime` 的 `develop`。
+- 目标：`metasequoiaime/msime` 的 `main`。
 - Engine：来源把 C++ Engine 以 `engine/` 在自己树内维护；本仓库的输入引擎是移植成 Rust 的 `crates/engine`，不再取回或锁定任何 Engine 源码归档，也没有 overlay 这一层。下文各批次里提到的 `engine-lock.json`、`scripts/fetch_engine.py`、`vendor/MSIME-Engine`、`scripts/apply_engine_*.py` 与 `crates/engine-bridge`，是移植之前的做法，作为当时的记录保留；那些 overlay 承接的行为现在都直接写在 `crates/engine` 的对应模块里。两个 Engine 不因目录名或协议名相同而视为内容相同。
 
 来源的功能入口以该提交的 `README.md`「功能简介」「核心功能指南」、`ui-html/webview2/settings/ime-settings/src/modules/sidebar.ts`、`server/src/settings/settings_app.cpp`、`installer/default_config/config.default.toml` 和 `engine/contracts/webview/messages.json` 交叉核对。README 只是入口索引，真正的判据是后面几道逐字段、逐动作、逐文件的检查。
@@ -111,7 +111,7 @@
 - **辅助码**：单码调序与双码筛选按来源规格逐条核对，全拼与双拼两套方案及候选窗显示都在；五笔的逐键提示按共享 `wubi_code_hint` 显示严格前缀的剩余编码，回退与本地模式不标注。来源没有这个开关，它的逐键提示只是让前缀候选排在精确匹配之后；剩余编码提示是本仓各宿主共有的补充，Windows 从 2026-09-23 起才真正读取它（此前这句写在这里，宿主里却没有任何代码读这个偏好）。
 - **八个快捷模式**（K/T/U/E/M/J/Y/R）：带锁定词库的 `ServerSession` 回归逐个验证 Shift 入口、候选生成与选词提交。Unicode 模式的数字键是「打码位」而不是选词序号，判断分在两层——引擎报 handled，运行时只把引擎拒绝的数字落到选词；这个组合有真引擎回归覆盖。未输完或无匹配的快捷模式输入（含只按了 Y 或 R）按来源 `PrepareCandidateList` 的做法显示原文（含前缀字母）作为唯一一条 Fallback 候选，空格上屏它，由 `scripts/apply_engine_local_mode_fallback.py` 进入锁定 Engine。日语方案下接管空格做「変換」的宿主都认这条例外：唯一候选的 `source` 为 9（`CandidateSource::Fallback`）时不开始转换，空格走普通上屏路径把原文提交——macOS `JapaneseSpaceCommitsFallback`、Linux IBus 与 Fcitx5 共用的 `JapaneseConversion::space`、Android `JapaneseSpacePolicy`、HarmonyOS `JapaneseSpacePolicy`（2in1 硬件空格在转换不接管时交给 `commitHighlighted`，触摸空格交给 `press(0x20)`）、iOS `KeyboardViewController.japaneseSpaceConverts`、Windows Server 的 `ReplyComposer::japanese_space`（与 Linux 共用 `shared/input/JapaneseConversion.h`）。
 - **中英文状态**：按应用 / 全局的作用域是纯决策函数并有 `windows-mode-authority` 覆盖；标点重复与成对补全随配置帧下发并由 `windows-tsf-config-frames` 钉住；CapsLock 由 Server 持有并经 `CapsLockChanged` 帧下发；热更新有 `preference_monitor` 用例。macOS 上切到其他输入源（ABC 或其他输入法）会同时清空按应用与全局记忆的模式，切回时两种作用域都从 `default_ime_mode` 开始，对应来源 `ActivateEx` 重新写入 KEYBOARD_OPENCLOSE 与 `ClientDeactivated` 复位 `g_authoritative_cn_mode`；本输入法自身模式间的切换不触发复位，由 `shortcut` 原生测试的 `TestInputSourceModeReset` 钉住。
-- **日语**：`-` 交给长音符输入而不是翻页，`-`/`=` 不再用作翻页键，TSF 与 Server 两侧保持一致，且这条走的是物理按键到真实 Engine 的完整路径。（2026-09-23 更正：此前 Server 一侧并不一致。`ServerSession::navigate` 用 `local_mode == "japanese"` 判日语，而日语是方案（`scheme` 3）不是本地模式，这个分支从未生效，开了 `-`/`=` 翻页时 Server 仍会翻页；`=` 在 TSF 里是组字中的标点，Server 却不认；空缓冲区的 `-` TSF 当输入开组字，Server 的 `edit` 只在已有组字时接；开了 `-`/`=` 以词定字时 `-` 被当成取字键吞掉。现在四处都按 `scheme == 3` 判：不翻页、`=`/`+`/`_` 走候选标点、空缓冲区 `-` 进 Engine、以词定字跳过长音符 `-`（`=` 仍取末字，与来源 `WordToCharacterDirection` 一致）。回归：`tests/input/japanese_keys.cpp` 用真实 Engine 走 `configured_key`，另有 `edit_policy`、`punctuation_policy`、`word_character_policy` 的纯函数用例。）
+- **日语**：`-` 交给长音符输入而不是翻页，TSF 与 Server 两侧保持一致，且这条走的是物理按键到真实 Engine 的完整路径。`=` 与来源不同：来源的 `IsJapaneseDisabledPagingKey` 让 `-`/`=` 都不翻页，本仓按维护者决定（#12004）只保留 `-` 给长音，开着「减号/等号翻页」时主键盘裸 `=` 在所有宿主上都翻到下一页，关掉时照旧是标点；Shift 的 `+` 和小键盘加号不受影响（`.agents/notes/implemented/feature/2026-11-30-japanese-equal-key-pages.md`）。（2026-09-23 更正：此前 Server 一侧并不一致。`ServerSession::navigate` 用 `local_mode == "japanese"` 判日语，而日语是方案（`scheme` 3）不是本地模式，这个分支从未生效，开了 `-`/`=` 翻页时 Server 仍会翻页；`=` 在 TSF 里是组字中的标点，Server 却不认；空缓冲区的 `-` TSF 当输入开组字，Server 的 `edit` 只在已有组字时接；开了 `-`/`=` 以词定字时 `-` 被当成取字键吞掉。现在四处都按 `scheme == 3` 判：`-` 不翻页、`+`/`_` 和关掉翻页时的 `=` 走候选标点、空缓冲区 `-` 进 Engine、以词定字跳过长音符 `-`（`=` 仍取末字，与来源 `WordToCharacterDirection` 一致）。回归：`tests/input/japanese_keys.cpp` 用真实 Engine 走 `configured_key`，另有 `edit_policy`、`punctuation_policy`、`word_character_policy` 的纯函数用例。）
 - **日语不做简繁转换**：来源 `CandidateTextForOutput` 在日语方案下原样输出假名与汉字。本仓 `ReplyComposer` 此前只看简繁开关，开着繁体时日语候选与上屏也被 OpenCC 转换。现在按 `traditional_projection`（开关打开且方案不是日语）决定，开关本身不动，切回中文方案即恢复繁体输出；`tests/input/japanese_keys.cpp` 钉住。
 - **凭据测试**（本仓库新增的功能）：豆包走独立 WebSocket 握手，传输可注入，生产 WSS 不跟随重定向，连接阶段 5 秒、总时限 15 秒，消息与累计响应上限 1 MiB、最多 64 条消息，只发送一秒合成 PCM 静音并要求有效终态 JSON，不回传服务端诊断或识别文本；批量 ASR（OpenAI、SiliconFlow、Groq）用内存生成的一秒 16 kHz 单声道 PCM16 静音 WAV 以 multipart 上传，不访问麦克风，HTTPS、禁止重定向、5 秒连接 / 15 秒请求、256 KiB 响应上限；翻译侧要求真实译文字段而不是把任意 HTTP 2xx 当成功，自定义服务保留 HTTP/HTTPS 但禁止重定向。新版豆包 API Key 与旧版 App ID/Access Token 互斥，新版忽略残留 App ID。
 - **语音**：五个语音快捷键开关、录音提示音与静音其他声音、豆包的整句流式与双向流式两个识别接口（设置页给带名字的下拉，选中即写入 `asr_endpoint`，地址不属于两个预设时显示「自定义地址」）都在。录音设备按稳定设备 ID 枚举、保存并透传给 `AudioCapture::start`。语音会话的代际由 `VoiceSessionEpoch.h` 持有，取消与失焦的旧结果不交付。
@@ -280,7 +280,7 @@
 ### Windows 发布流水线产出真实安装包（2026-09-23）
 
 - 流水线：`.github/workflows/release-windows.yml`（MSVC，Visual Studio 18 2026）按 `installer/Package-SimplySign.ps1` 的顺序走完 `Build-Client.ps1` → `Collect-Notices.ps1` → `Prepare-PackageFiles.ps1` → 签 payload → `Compile-Installer.ps1` → 签安装包。原生依赖按 `platforms/windows/vcpkg.json` 的 baseline 装进 x64/x86 两个前缀并缓存；Inno Setup 固定 6.7.1，`ChineseSimplified.isl` 取自同版本标签并校验 SHA-256。
-- 签名：仓库变量 `WINDOWS_SIGNING_PROVIDER=signpath` 打开时，`main` 和 `develop` 上的运行经 SignPath 签名：六个版本的本项目二进制（`installer/SignPath-PackageBinaries.ps1` 认定）合成一次签名请求，签好放回暂存包后编译安装包，六个安装包再合成一次请求，每次都要审批人在 SignPath 里批准。SignPath 的开源项目要求签名请求之前的每个 job 都在 GitHub 托管 runner 上，所以这时构建从 Depot 换到 `windows-2025`。vcpkg、Windows App SDK、ONNX Runtime 和 sherpa-onnx 的 DLL 保持上游原样，SignPath Foundation 不签上游代码。变量不设置时跳过这两步，发布未签名的安装包，代码签名证书是只在发布机上的 Certum SimplySign 卡，签名仍是本地步骤。范围、角色和流程见 [Code signing policy](code-signing-policy.md)。
+- 签名：仓库变量 `WINDOWS_SIGNING_PROVIDER=signpath` 打开时，发版 tag 上的运行经 SignPath 签名：六个版本的本项目二进制（`installer/SignPath-PackageBinaries.ps1` 认定）合成一次签名请求，签好放回暂存包后编译安装包，六个安装包再合成一次请求，每次都要审批人在 SignPath 里批准。SignPath 的开源项目要求签名请求之前的每个 job 都在 GitHub 托管 runner 上，所以这时构建从 Depot 换到 `windows-2025`。vcpkg、Windows App SDK、ONNX Runtime 和 sherpa-onnx 的 DLL 保持上游原样，SignPath Foundation 不签上游代码。变量不设置时跳过这两步，发布未签名的安装包，代码签名证书是只在发布机上的 Certum SimplySign 卡，签名仍是本地步骤。范围、角色和流程见 [Code signing policy](code-signing-policy.md)。
 - 产物：每个版本的 `<installer_base_name>_v<版本>.exe` 与 `.sha256` 作为 workflow artifact 上传；`publish` 输入默认打开，创建 `windows-v<版本>` Release（关掉则只上传 artifact）；构建“Use workflow from”所选分支或标签上的那个提交。
 - 第一次在 MSVC 上完整构建暴露并修掉的问题：Engine overlay 脚本按 ANSI 代码页读写 UTF-8 源；engine-bridge 的 MSVC 编译拿不到 vcpkg 头文件；strict 目标的 `/W4 /WX` 窄化、遮蔽与 `getenv` 弃用告警；TSF 引入 Engine 管道契约时被 SDK 的 `max` 宏改写；PowerShell 调 pnpm（`.cmd`）时 Tauri `--config` 的内联 JSON 丢了引号；`Collect-Notices.ps1` 按整个文件比较 Engine 标记；安装脚本 `[Code]` 里有先用后声明的 `UserConfigPath` 和保留字 `Protected`。
 - 证据：https://github.com/metasequoiaime/msime/actions/runs/35815935438 成功，artifact `msime-windows-0.1.0` 内含 201 MB 的 `MetasequoiaIME_Setup_v0.1.0.exe`，下载后 `.sha256` 校验通过。安装包尚未在真实 Windows 上安装验收。Rust crate 与 npm 包的补充声明已由 #650 收进通知集合，随后的发布运行 https://github.com/metasequoiaime/msime/actions/runs/35830590535（`publish=false`）成功。
@@ -578,7 +578,7 @@ macOS 缺后半条。`ShouldRoutePhysicalCandidateDigit` 明确把 Unicode 模�
 
 同组其余四项没有缺口，一并记下判据：候选窗的固定位置项本仓已按来源的 `#379AD3` 单独着色（`InputController.mm` 的 `candidateFixed`，与来源 `candidate_view_model.h` 同值），不与高亮合并；悬浮工具栏可见性 `configured_enabled && !fullscreen && ime_active` 与来源 `floating_toolbar_visibility_policy.h` 逐项相同（`MetasequoiaFloatingToolbarShouldShow`），`ime_active` 也与来源同义地跟随输入法的选中而不是客户端焦点：`activateServer:` 置位，用户切到别的输入源时由 `MSIMEInputSourceMonitor` 的 `switchedAway` 调 `deactivateForInputSourceSwitch` 清除（对应来源 TIP Deactivate 发出的 `WM_IMEDEACTIVATE`）；客户端失焦（IMK `deactivateServer:`）对应来源的 `ClientSuspended`，不改变工具栏可见性，所以切换应用、点桌面或没有输入框的窗口时工具栏留在原处，属主控制器被释放时立即隐藏（`dealloc` 调 `deactivateForDelegate:`），每次应用激活时 `refreshVisibility` 再检查一次属主作为兜底；`candidate_size_estimator` 是 Direct2D 的度量工具，macOS 侧由 `CandidateRowFit.h` 和原生面板用例覆盖，属实现形态差异；翻页键的六组开关（minus/equal、逗号句号、方括号、Tab、PageUp/Down、方向键）macOS 全部消费；开关关闭时，Tab/Shift+Tab、PageUp/PageDown 与 ↑/↓ 在候选可见期间照样被吞掉，不发任何命令、不结束组字，候选原样保留——来源在任何候选模式下都把这几个键交给 Server（`CompositionProcessorEngine.cpp` 的 `FUNCTION_SERVER_CANDIDATE_KEY`），Server 以 `IsCandidateNavigationKey` 认出后默认回 `NavigationIgnored`，只有对应的 `GetConfigured*Enabled()` 为真才翻页或移动（`server/src/ipc/event_listener.cpp`）；候选不可见时这些键仍交还应用。另有 Home/End 落在当前页首尾。（**这句在 2026-09-21 的第二十五批被推翻**：来源不是没有 Home/End，而是在客户端一侧把它们分类成 `FUNCTION_MOVE_PAGE_TOP/BOTTOM`，选的是整份列表的首末项。见该批。）
 
-方向键与来源一致，不再按候选窗朝向适配：组字时 ↑/↓ 移候选高亮，←/→ 移光标（全拼和双拼里是整句改字的光标，`MSIME_CONVERSION_LEFT/RIGHT`）；韩文汉字列表或注音列表打开时四个方向键都移高亮，与 `korean_hanja_key` 相同。macOS 原来按朝向决定（竖排认 ↑/↓，横排认 ←/→），2026-10-10 起与 Windows、Linux 统一，见 [整句改字](../.agents/notes/implemented/feature/2026-10-10-sentence-conversion-edit.md)。
+方向键与来源一致，不再按候选窗朝向适配：组字时 ↑/↓ 移候选高亮，←/→ 按字母移拼音光标（全拼和双拼也是，`MSIME_MOVE_LEFT/RIGHT`，与 macOS 相同；Windows 不再用普通左右键进整句改字，见 [普通左右键按字母移拼音光标](../.agents/notes/implemented/bug-fix/2026-12-01-windows-plain-arrow-pinyin-caret.md)）；韩文汉字列表或注音列表打开时四个方向键都移高亮，与 `korean_hanja_key` 相同。macOS 原来按朝向决定（竖排认 ↑/↓，横排认 ←/→），2026-10-10 起与 Windows、Linux 统一，见 [整句改字](../.agents/notes/implemented/feature/2026-10-10-sentence-conversion-edit.md)。
 
 增量记录（2026-09-20，视觉层）：文字各层比完，转到最影响「看起来一不一样」的东西——配色与度量。结论是这一层**本来就是精确移植**：
 
@@ -2000,13 +2000,13 @@ Windows 的安装位置、资源目录和用户状态目录可能包含中文、
 
 与来源的差异：来源由 `ClipboardMonitor` 在后台记录每次复制；HarmonyOS 只把剪贴板读取权限给系统应用，本宿主也不在后台记录，所以这一页和手机一样用「保存当前」按钮手动保存。设置里关闭剪贴板历史时这一页只显示提示，来源的「启用」按钮不照搬，开关统一留在设置页。
 
-### HarmonyOS 2in1：全屏应用上隐藏悬浮工具栏
+### HarmonyOS 2in1：全屏编辑器上照常显示悬浮工具栏（有意的差异）
 
-来源的窗口钩子（`window_hook.cpp` 的 `OnWinEvent`）在前台窗口全屏时隐藏悬浮工具栏，退出全屏后按配置恢复，游戏或视频画面上不会压着一条没人在用的状态栏。HarmonyOS 以前在 2in1 上始终显示工具栏。
+来源的窗口钩子（`window_hook.cpp` 的 `OnWinEvent`）在前台窗口全屏时隐藏悬浮工具栏，退出全屏后按配置恢复，游戏或视频画面上不会压着一条没人在用的状态栏；Linux 宿主按 `_NET_WM_STATE_FULLSCREEN` 做同样的事。HarmonyOS 有意不跟：
 
-- 现在编辑框每次获得焦点时，都用 `InputClient.getCallingWindowInfo()` 查询所在窗口的状态：`WindowStatusType.FULL_SCREEN` 时隐藏工具栏，焦点回到非全屏窗口时再显示。
-- HarmonyOS 不会主动通知输入法窗口状态的变化，只能在查询时拿到，所以编辑框保持焦点期间才进入全屏的窗口，要到下一次聚焦时才会生效。
-- 工具栏被设置关闭后再重新打开时，隐藏标记会随之清掉，不会把新开的工具栏误当成已隐藏。
+- 编辑器每次绑定（`inputStart`，以及键盘面板创建期间到达、创建完成后才挂载的编辑器）都请求显示工具栏，调用窗口是 `WindowStatusType.FULL_SCREEN` 时也一样，不再查询 `InputClient.getCallingWindowInfo()`。
+- 理由：这条路径只在有编辑器绑定、也就是用户正在打字时才会走到，「不挡住没人在用的视频或游戏」那条理由不成立；全屏应用里打字的用户同样要用工具栏。这是维护者确认的平台差异，也是反馈者要的行为。之前一版按窗口状态在全屏时隐藏，已撤回。
+- 宿主不缓存工具栏是否可见：系统切换窗口时可能自行收起状态面板，所以每次绑定都重新请求显示，见[编辑器重新聚焦时恢复鸿蒙悬浮工具栏](../.agents/notes/implemented/bug-fix/2026-11-19-harmony-toolbar-refocus.md)。
 - 手机没有悬浮工具栏，这一改动不涉及手机。
 
 ### HarmonyOS 2in1：行内预编辑（`tsf_preedit_style`）

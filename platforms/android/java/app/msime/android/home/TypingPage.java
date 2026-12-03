@@ -403,6 +403,10 @@ public final class TypingPage extends ReloadingDetailPage {
             boolean strictFilter = helpcode != null && helpcode.optBoolean("strict_filter", false);
             aux.toggle(shuangpin ? "双拼一码严格筛选" : "全拼一码严格筛选", null,
                 strictFilter, checked -> saveHelpcode(family, shuangpin, "strict_filter", checked)).help("关闭时一码只把匹配项前移；打开后排除辅助码不匹配的候选，两码始终严格筛选");
+            // 原首选后移（偏好 `demote_first`，默认关）：缺字段读作关。
+            boolean demoteFirst = helpcode != null && helpcode.optBoolean("demote_first", false);
+            aux.toggle((shuangpin ? "双拼" : "全拼") + "辅助码命中时原首选后移", null,
+                demoteFirst, checked -> saveHelpcode(family, shuangpin, "demote_first", checked)).help("打开后，输入辅助码前的首选也命中时，退到其他命中的候选之后；关闭时保持原有顺序");
             // 十四／十八键的网格辅助码（偏好 `grid`，默认关）：入口是上滑分词键，和下面只管 26 键的触发方式无关，所以排在共用的几行之后、触发方式之前。方案、候选栏显示和一码严格筛选对它同样生效。
             boolean grid = helpcode != null && helpcode.optBoolean("grid", false);
             aux.toggle(shuangpin ? "双拼 14/18 键辅助码" : "全拼 14/18 键辅助码", null,
@@ -425,7 +429,8 @@ public final class TypingPage extends ReloadingDetailPage {
         InputFeatureToggle gloss = InputFeatureToggle.CANDIDATE_ENGLISH_GLOSS;
         boolean glossOn = preferences.optBoolean(gloss.key(), gloss.enabledByDefault());
         String targetLanguage = InputViewValuePolicy.textOr(preferences, "translation_target_language", "en");
-        translation.toggle("离线英文释义", null,
+        // 开关管所有目标语言的离线释义，不只英语；名字与隐私页同一行共用 InputFeatureToggle 的标题。
+        translation.toggle(gloss.title(), null,
             glossOn, checked -> savePreferences(values -> values.put(gloss.key(), checked),
                 () -> { if (checked) ensureGlosses(targetLanguage, state); })).help("给候选词标注离线释义；英语释义随应用自带，其他目标语言要下载离线释义词典");
         InputFeatureToggle pronunciation = InputFeatureToggle.CANDIDATE_PRONUNCIATION;

@@ -112,12 +112,14 @@ public static class SettingsWindowProbe {
 . (Join-Path $PSScriptRoot 'settings_wheel.ps1')
 . (Join-Path $PSScriptRoot 'settings_snapshot.ps1')
 . (Join-Path $PSScriptRoot 'settings_scheme_resources.ps1')
+. (Join-Path $PSScriptRoot 'settings_info_tip.ps1')
 $programPath = (Resolve-Path -LiteralPath $Program).Path
 New-Item -ItemType Directory -Force $OutputDirectory | Out-Null
 $outputPath = (Resolve-Path -LiteralPath $OutputDirectory).Path
 $state = Join-Path ([IO.Path]::GetTempPath()) ('msime-settings-ui-' + [Guid]::NewGuid())
 $oldState = $env:MSIME_CLIENT_STATE_DIR
 $oldHostOptions = $env:MSIME_CLIENT_HOST_OPTIONS
+$oldResourcePackFill = $env:MSIME_SETTINGS_NO_RESOURCE_PACK_FILL
 $pages = @('typing', 'lexicon', 'shortcuts', 'expression', 'voice', 'osk', 'themes', 'candidate', 'toolbar', 'clip', 'ai', 'plugins', 'stats', 'account', 'dev', 'about')
 $process = $null
 # 用仓库许可明确的合成皮肤验证真实设置卡片；颜色块让缺图和旧模式都能被屏幕像素发现。
@@ -303,6 +305,44 @@ function Assert-NativeInput($window, [IntPtr]$handle) {
     } finally {
         [SettingsWindowProbe]::WheelRouting($routing)
         [SettingsWindowProbe]::SetCursorPos($cursor.X, $cursor.Y) | Out-Null
+    }
+}
+# 内容页行数超过一屏时会虚拟化，滚出视口的行不在 UIA 树里；展开、收起下拉框后重画还会把滚动位置带回顶部。先直接取，取不到或在视口外再滚正文按 20% 一档找，仍然没有就返回 $null 交给调用方判空。$find 收一个 content 元素，返回它下面第一个匹配的子元素。
+function Find-ScrolledElement($window, [scriptblock]$find, [int]$seconds = 10) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
+    do {
+        try {
+            $content = Find-ById $window 'settings-content'
+            if ($content) {
+                $control = & $find $content
+                if ($control -and -not $control.Current.IsOffscreen) { return $control }
+                $pattern = $null
+                if ($content.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$pattern) -and $pattern.Current.VerticallyScrollable) {
+                    foreach ($percent in @(0, 20, 40, 60, 80, 100)) {
+                        $pattern.SetScrollPercent(-1, $percent)
+                        Start-Sleep -Milliseconds 200
+                        $control = & $find $content
+                        if ($control -and -not $control.Current.IsOffscreen) { return $control }
+                    }
+                }
+            }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {
+            # 页面重建时旧节点会失效，下一轮重新取。
+        }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $deadline)
+    return $null
+}
+function Find-ScrolledControl($window, [string]$id, [int]$seconds = 10) {
+    return Find-ScrolledElement $window { param($content) Find-ById $content $id } $seconds
+}
+# 只给没有 AutomationId、只能按读屏名称取的控件用（例如标题为「学习选词习惯」的开关）。
+function Find-ScrolledNamedToggle($window, [string]$name) {
+    return Find-ScrolledElement $window {
+        param($content)
+        $nameCondition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $name)
+        $toggleCondition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::IsTogglePatternAvailableProperty, $true)
+        $content.FindFirst([System.Windows.Automation.TreeScope]::Descendants, (New-Object System.Windows.Automation.AndCondition($nameCondition, $toggleCondition)))
     }
 }
 function Find-ByName($parent, [string]$name) {
@@ -739,7 +779,8 @@ function Assert-CandidatePageSize($window, [string]$screenshotPrefix) {
     Write-Host '候选数量滑块、右侧数值、保存及切页恢复验证通过'
 }
 function Select-ComboChoice($window, [string]$id, [string]$label) {
-    $combo = Find-ById $window $id
+    # 展开的列表收起后，内容页可能把刚滚到的行虚拟化掉；按需滚回同一行再取。
+    $combo = Find-ScrolledControl $window $id
     if (-not $combo) { throw "Missing combo: $id" }
     $combo.SetFocus()
     $combo.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
@@ -1344,6 +1385,8 @@ function Save-Window($element, [string]$file) {
 try {
     New-Item -ItemType Directory -Force $state | Out-Null
     $env:MSIME_CLIENT_STATE_DIR = $state
+    # 切到五笔等方案时设置应用会在后台补下载方案词库（#12011）；这里的合成窗口不联网，也要让后面的五笔码表断言看到「未安装」。
+    $env:MSIME_SETTINGS_NO_RESOURCE_PACK_FILL = '1'
     if ($VoiceHotkeyOnly) {
         if (-not [SettingsWindowProbe]::SetDllDirectory([IO.Path]::GetDirectoryName($programPath))) { throw 'Settings DLL path could not be set' }
         $defaults = [SettingsWindowProbe]::DefaultPreferences() | ConvertFrom-Json
@@ -1363,6 +1406,7 @@ try {
     $defaults = [SettingsWindowProbe]::DefaultPreferences() | ConvertFrom-Json
     if (-not $defaults.ok) { throw 'Default preferences could not be loaded' }
     $themes = if ($InputOnly) { @('light') } else { @('light', 'dark') }
+    $infoTipChecked = $false
     foreach ($theme in $themes) {
         $preferences = $defaults.value
         $preferences.theme = $theme
@@ -1508,6 +1552,20 @@ try {
                 }
                 Save-Window $window "$theme-$width-$page.png"
                 Write-Host "$theme $width $page rendered"
+                if ($page -eq 'themes') {
+                    # 主题轮播照共享页的 ThemeCarousel：「‹」「›」在卡片左右两侧，导航行只有圆点、计数和「回到当前」。把导航行滚进视口再截一张，首屏截不到卡片底部和导航行。
+                    $back = Find-ScrolledControl $window 'theme-carousel-current'
+                    if (-not $back) { throw 'Theme carousel is missing 回到当前' }
+                    $content = Find-ById $window 'settings-content'
+                    $flip = Find-ById $content 'theme-carousel'
+                    $previous = Find-ByName $content '上一个主题'
+                    $next = Find-ByName $content '下一个主题'
+                    if (-not $flip -or -not $previous -or -not $next) { throw 'Theme carousel or its arrows are missing' }
+                    $card = $flip.Current.BoundingRectangle
+                    if ($previous.Current.BoundingRectangle.Right -gt $card.Left + 1 -or $next.Current.BoundingRectangle.Left -lt $card.Right - 1) { throw 'Theme carousel arrows are not beside the card' }
+                    if ($back.Current.BoundingRectangle.Top -lt $card.Bottom) { throw 'Theme carousel navigation is not below the card' }
+                    Save-Window $window "$theme-$width-themes-carousel.png"
+                }
                 if ($page -eq 'plugins' -and $theme -eq 'light' -and $width -eq 1000) {
                     # 插件编辑器只在第一轮走一遍：保存的包留在合成数据目录里，后几轮的插件库照常列出它。
                     Assert-PluginEditor $window "$theme-$width"
@@ -1795,6 +1853,8 @@ try {
             Assert-PinyinAutocorrect $window $scheme
         }
         Assert-CanvasPreview $window $theme
+        # 「?」气泡的收起交互只在第一轮走一次：每轮要十几次真实鼠标点击，重复两轮只会拖长冒烟测试。
+        if (-not $infoTipChecked) { Assert-InfoTipDismissal $window; $infoTipChecked = $true }
         # 侧栏搜索照 macOS：有查询时页面列表整个换成结果列表，名字匹配的页面排在最前，设置行的第二行（读屏帮助文本）是「页 › 标签 › 分组」；查不到时写「没有匹配的设置」；Esc 清空查询，页面列表回来。
         $search = Find-ById $window 'settings-search'
         $condition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
@@ -2154,6 +2214,56 @@ try {
         Save-Window $window 'wubi-lookup-wubixsj.png'
         Write-Host 'New century Wubi: selected, saved and looked up in its own column'
     }
+    # 五笔自造词位置（#11863）：与「学习选词习惯」同组，只在五笔方案且学习开启时出现。切到「候选与联想」，默认不写进偏好；选「同码词前」读回 top，再把学习关掉确认整行不再生成、开回来又出现。
+    Select-PageTab $window 'input-tab-candidates' '学习选词习惯'
+    $placement = Find-ScrolledControl $window 'wubi-phrase-placement'
+    if (-not $placement) { throw 'Wubi phrase placement selector is outside the window' }
+    $saved = (Read-SettingsSnapshotText (Join-Path $state 'preferences.json')) | ConvertFrom-Json
+    if ($saved.preferences.PSObject.Properties['wubi_phrase_placement']) { throw 'Wubi phrase placement must be omitted at the default bottom' }
+    Save-Window $window 'wubi-phrase-placement.png'
+    $placement.SetFocus()
+    $placement.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Expand()
+    $itemCondition = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    do {
+        Start-Sleep -Milliseconds 200
+        $placements = @($placement.FindAll([System.Windows.Automation.TreeScope]::Descendants, $itemCondition) | ForEach-Object { $_.Current.Name })
+    } while ($placements.Count -lt 2 -and [DateTime]::UtcNow -lt $deadline)
+    if (($placements -join '|') -ne '同码词后|同码词前') { throw "Wubi phrase placements are wrong: $($placements -join ', ')" }
+    Start-Sleep -Milliseconds 300
+    Save-Window $window 'wubi-phrase-placement-options.png'
+    $placement.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern).Collapse()
+    Select-ComboChoice $window 'wubi-phrase-placement' '同码词前'
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    do {
+        Start-Sleep -Milliseconds 200
+        $saved = (Read-SettingsSnapshotText (Join-Path $state 'preferences.json')) | ConvertFrom-Json
+        $field = $saved.preferences.PSObject.Properties['wubi_phrase_placement']
+    } while ((!$field -or $field.Value -ne 'top') -and [DateTime]::UtcNow -lt $deadline)
+    if (!$field -or $field.Value -ne 'top') { throw 'Wubi phrase placement was not saved: top' }
+    # 关掉学习后这一行不再生成，开回来又出现。
+    foreach ($expected in @($false, $true)) {
+        # 切页、保存都会重画正文；开关和它的位置行可能已经被虚拟化，按需滚回来。
+        $learning = Find-ScrolledNamedToggle $window '学习选词习惯'
+        if (-not $learning) { throw 'Missing 学习选词习惯 switch' }
+        $learning.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle()
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        do {
+            Start-Sleep -Milliseconds 200
+            $saved = (Read-SettingsSnapshotText (Join-Path $state 'preferences.json')) | ConvertFrom-Json
+        } while ($saved.preferences.learning -ne $expected -and [DateTime]::UtcNow -lt $deadline)
+        if ($saved.preferences.learning -ne $expected) { throw "学习选词习惯 was not saved as $expected" }
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        do {
+            Start-Sleep -Milliseconds 200
+            # 出现时要确认它真的排进了正文（不是被虚拟化掉）；消失时整棵树里都不该再有它。
+            $placement = if ($expected) { Find-ScrolledControl $window 'wubi-phrase-placement' 2 } else { Find-ById $window 'wubi-phrase-placement' }
+            $settled = if ($expected) { $null -ne $placement } else { $null -eq $placement }
+        } while (-not $settled -and [DateTime]::UtcNow -lt $deadline)
+        if ($expected -and -not $placement) { throw 'Wubi phrase placement did not return after learning was on again' }
+        if (-not $expected -and $placement) { throw 'Wubi phrase placement stayed after learning was off' }
+    }
+    Write-Host 'Wubi phrase placement: default omitted, top saved, hidden with learning off'
     $process.CloseMainWindow() | Out-Null
     if (-not $process.WaitForExit(10000)) { throw 'Settings window failed to close' }
     if ($process.ExitCode -ne 0) { throw "Settings exited with $($process.ExitCode)" }
@@ -2170,6 +2280,7 @@ try {
     if ($process -and -not $process.HasExited) { Stop-Process -Id $process.Id -Force }
     [SettingsWindowProbe]::SetDllDirectory($null) | Out-Null
     $env:MSIME_CLIENT_STATE_DIR = $oldState
+    $env:MSIME_SETTINGS_NO_RESOURCE_PACK_FILL = $oldResourcePackFill
     Remove-Item -LiteralPath $state -Recurse -Force -ErrorAction SilentlyContinue
 }
 

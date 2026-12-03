@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Private.h"
+#include "../Global/CandidateAnchorPolicy.h"
 
 class CMetasequoiaIME;
 
@@ -24,6 +25,10 @@ class CTfTextLayoutSink : public ITfTextLayoutSink
     VOID _EndLayout();
 
     HRESULT _GetTextExt(_Out_ RECT *lpRect, _Out_ POINT *lpAnchor);
+    // 组字范围量不到、这次组字也还没有位置时，按光标范围、系统光标、编辑区矩形的顺序找一个位置（后两个只在宿主答了「被裁成空」时才用）。找到就写入 lpRect 与 lpAnchor 并返回 true；都找不到返回 false，调用方照旧收起候选窗。
+    bool _ResolveFallbackAnchor(_In_ ITfContextView *pContextView, TfEditCookie ec,
+                                Global::CandidateExtentResult result, _Out_ RECT *lpRect, _Out_ POINT *lpAnchor,
+                                _In_ const wchar_t *reason);
     ITfContext *_GetContextDocument()
     {
         return _pContextDocument;
@@ -35,6 +40,13 @@ class CTfTextLayoutSink : public ITfTextLayoutSink
     void _MarkAnchorValid()
     {
         _hasValidAnchor = true;
+    }
+
+    // 这个 layout 会话（同一次组字）是否已经量到过可用锚点。按键路径据此决定空 extent 是
+    // 「先收起、等排版完成」还是「把窗口留在上次的位置」。
+    bool _HasValidAnchor() const
+    {
+        return _hasValidAnchor;
     }
 
     virtual VOID _LayoutChangeNotification(_In_ RECT *lpRect) = 0;

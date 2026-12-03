@@ -468,6 +468,8 @@ if ! grep -qF 'SharedStateMirror.localFingerprints.fingerprint(' <<< "$fingerpri
   echo "Shared state fingerprints, the focus-time preference revision check and the snapshot queue pass and poll must skip work when nothing changed" >&2
   exit 1
 fi
+# 候选画布换场景、迟到的旧解码和清除场景：在 node 下执行 `CandidateCanvasFrame` 的实际重载方法，不运行 ArkUI 渲染。
+node "$here/candidate-canvas-frame-reload.test.cjs"
 # 候选皮肤位图在候选条放手后停放一份，同一套皮肤不再每个词重新解码；停放规则由 candidate-canvas-lease.test.ts 覆盖。解码器和扩展能力是 ArkTS，这里钉住接线：解码器经 CandidateCanvasLeaseCache 取用和放手，键盘收起、停止输入和销毁时 trim。
 frame_ets="$ets/keyboard/candidate/CandidateCanvasFrame.ets"
 hidden_body=$(sed -n '/^  private readonly keyboardHidden: () => void = (): void => {$/,/^  };$/p' "$ability_ets")
@@ -962,6 +964,19 @@ done
 node "$here/telemetry-adapter.test.cjs"
 node "$here/shared-dictionary-resources-adapter.test.cjs"
 node "$here/ai-candidate-response-adapter.test.cjs"
+node "$here/candidate-canvas-reload-adapter.test.cjs"
+node "$here/skin-import-adapter.test.cjs"
+node "$here/skin-folder-napi.test.cjs"
+# 固定目录 fd 的递归暂存必须拒绝替换和超限；只使用合成文件。
+skin_test_out="$repo_root/target/harmony-tests/skin-folder-fd"
+mkdir -p "$skin_test_out"
+"${CXX:-c++}" -std=c++17 -O1 -Wall -Wextra -Werror "$here/skin-folder-fd.test.cpp" -o "$skin_test_out/test"
+skin_scratch=$(mktemp -d "$skin_test_out/fixture.XXXXXX")
+trap 'rm -rf "$skin_scratch"' EXIT
+"$skin_test_out/test" "$skin_scratch"
+rm -rf "$skin_scratch"
+trap - EXIT
+node "$here/candidate-identity-adapter.test.cjs"
 node "$here/cloud-clipboard-receive-adapter.test.cjs"
 node "$here/nine-key-flick-panel-adapter.test.cjs"
 node "$here/custom-shuangpin-panel-adapter.test.cjs"
@@ -969,6 +984,7 @@ node "$here/shuangpin-separator-adapter.test.cjs"
 node "$here/letter-width-panel-adapter.test.cjs"
 node "$here/letter-width-row-adapter.test.cjs"
 node "$here/touch-shuangpin-panel-adapter.test.cjs"
+node "$here/toolbar-setup-adapter.test.cjs"
 bash "$here/check-native-capture.sh"
 # The key-sound renderer is plain C++ over miniaudio with no NAPI in it, so the build machine's compiler checks what it writes and what it refuses.
 out="$repo_root/target/harmony-tests"

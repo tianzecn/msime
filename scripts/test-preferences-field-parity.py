@@ -37,6 +37,8 @@ RUST_ONLY: dict[str, set[str]] = {
         "keyboard_reranker_migrated",
         # 快捷符号当前只有 iOS 原生设置页提供编辑，其他宿主保留共享字段，不在 React 设置页重复增加入口。
         "touch_quick_punctuation_symbols",
+        # 「输入后返回主键盘」只在 iOS 原生键盘页提供编辑，其他宿主没有这组符号页，React 设置页不显示。
+        "touch_return_to_letters_symbols",
         # 日语九键连点切换只在 Android 原生输入设置页提供，其他宿主保留共享字段，React 设置页不显示。
         "touch_japanese_toggle_input",
         # 文本编辑触控板仅由 Android 原生设置页呈现，其他宿主保留文档字段，不在 React 页提供无效入口。
@@ -48,8 +50,12 @@ RUST_ONLY: dict[str, set[str]] = {
         "android_keyboard_skin_dark",
         # 组字时保留 Shift 只由 Android 与 iOS 的原生键盘设置页提供，其他宿主没有触屏全拼 26 键，React 设置页不显示。
         "touch_quanpin_shift",
+        # 全拼九键精确拼写只在 Android 与 iOS 的原生键盘设置页提供。
+        "touch_nine_key_precise",
         # 词库 WebDAV 同步（#9880）的核心先合入，各平台的设置界面随之后的平台 PR 接入。
         "dictionary_sync_webdav",
+        # 五笔自造词落库位置（#11863）：共享 Rust 与 host-api 先行，AGENTS.md 禁止向 React 新增设置；控件在 Windows、iOS 的原生设置页，以及 macOS 输入菜单「更多设置…」打开的原生设置窗口（shared/settings-ui）的「输入」组里，冻结的 AppKit 回退窗口不加，其余宿主随各自原生设置页接入。
+        "wubi_phrase_placement",
         # 崩溃上报授权代次是共享基础的本机内部状态；平台设置入口留给后续各宿主 PR，不在共享 React 页提前暴露。
         "usage_reporting_consent",
         # 候选字重（#10748）：packages/ui 迁移期只修缺陷，控件只在 Windows 原生设置页；macOS 随原生设置迁移再加，期间经 MCP 或偏好文档设置。
@@ -62,9 +68,22 @@ RUST_ONLY: dict[str, set[str]] = {
         "touch_fourteen_key_letter_widths",
         # WebDAV 设置同步连接属于本机凭据配置；原生设置页尚未在六端开放，packages/ui 迁移期不新增设置入口。
         "settings_sync_webdav",
+        # macOS 设置应用后台下载更新包（#11681）：共享 Rust 与宿主行为先行；packages/ui 迁移期不加新设置，冻结的 AppKit 回退窗口也不加，开关在 macOS 输入菜单「更多设置…」打开的原生设置窗口（shared/settings-ui）的「更新」组里。
+        "update_auto_download",
+        # 按键保留英文（#11890）：规则在 client-core 与 View，六个宿主都读；控件在 Windows、iOS、Android 的原生标点设置，以及 macOS 输入菜单「更多设置…」打开的原生设置窗口（shared/settings-ui）里。packages/ui 迁移期只修缺陷、不加新设置，冻结的 AppKit 回退窗口也不加控件，Linux、HarmonyOS 的入口随各自原生设置迁移接入，期间经偏好文档设置。
+        "preserve_english_punctuation",
 
     },
-    "KeybindingPreferences": set(),
+    "KeybindingPreferences": {
+        # 单按 Shift 进入大写英文（#11846）只由 macOS 宿主读取；控件在 macOS 输入菜单「更多设置…」打开的原生设置窗口（shared/settings-ui 的「按键」组）里。packages/ui 迁移期只修缺陷、不加新设置，冻结的 AppKit 回退窗口也不加控件。
+        "shift_tap_uppercase_english",
+        # 长按左 Option 打开水杉表情面板（#11859）同样只由 macOS 宿主读取，控件在同一个原生设置窗口的「按键」组里。
+        "symbol_panel_left_option_hold",
+        # 选中文字造词（#11949）由 Windows、macOS、Linux 的输入宿主读取；录键控件在 Windows 原生设置的「快捷键」页和 macOS 输入菜单「更多设置…」打开的原生设置窗口（shared/settings-ui 的「按键」组）。packages/ui 迁移期只修缺陷、不加新设置，冻结的 AppKit 回退窗口也不加，Linux 随原生设置迁移接入，期间经偏好文档设置。
+        "add_selected_word",
+        # 打开云剪贴板的快捷键（#11677）：录键在 Windows 原生设置「剪贴板」页和 macOS 原生设置窗口（shared/settings-ui）的「按键」组里；packages/ui 迁移期只修缺陷、不加新设置，Linux 的录键随 Linux 原生设置迁移接入，期间经偏好文档设置。
+        "open_cloud_clipboard",
+    },
     "LocalModePreferences": {
         # 组字后按 / 转超级简拼（#10860）只在 Windows 与 iOS 的原生设置页提供开关；packages/ui 只修缺陷、不加新设置，macOS、Linux、HarmonyOS 按默认开，等原生设置迁移时补上。
         "super_jianpin_slash",
@@ -91,6 +110,10 @@ RUST_ONLY: dict[str, set[str]] = {
     "HelpcodePreferences": {
         # 14/18 键辅助码（上滑分词键放下分隔符）只有 Android 键盘有入口，开关只在 Android 原生「输入 › 辅助码」里；桌面没有字母网格，React 设置页不显示。见 .agents/notes/implemented/feature/2026-11-04-grid-helpcode.md。
         "grid",
+        # 全拼反引号后按部件拼音筛选（#11804）的开关在 iOS 原生「辅助码」页，以及 macOS 输入菜单「更多设置…」打开的原生设置窗口（shared/settings-ui）的「输入」组；packages/ui 迁移期只修缺陷、不加新设置，冻结的 AppKit 回退窗口也不加控件。
+        "component_filter_backtick",
+        # 辅助码命中时原首选后移（默认关）的开关在 WinUI、Win7、Android、iOS 的原生辅助码设置里；packages/ui 迁移期只修缺陷、不加新设置，macOS、Linux、HarmonyOS 暂时只能改偏好文件。见 .agents/notes/implemented/feature/2026-12-02-helpcode-demote-first-toggle.md。
+        "demote_first",
     },
 }
 

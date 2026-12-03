@@ -43,12 +43,16 @@ fn options(root: &Path) -> EngineOptions {
         wubi_mixed_pinyin: false,
         wubi_z_wildcard: false,
         wubi_reverse_code: true,
+        wubi_phrase_placement: 0,
         wubi_profile: 0,
         helpcode: false,
         strict_quanpin_helpcode: false,
+        helpcode_demote_first: false,
+        component_filter_backtick: false,
         show_helpcode: true,
         shuangpin_helpcode_modes: crate::types::ShuangpinHelpcodeModes::default(),
         grid_helpcode: false,
+        precise_nine_key: false,
         helpcode_schema: "ziranma".into(),
         helpcode_trigger_key: None,
         chinese_punctuation: true,
@@ -58,6 +62,7 @@ fn options(root: &Path) -> EngineOptions {
         hollow_brackets: false,
         enumeration_comma_backslash: true,
         enumeration_comma_slash: false,
+        preserve_english_punctuation: crate::punctuation::PreservedEnglish::NONE,
         frequency_mode: "promote".into(),
         frequency_trigger_count: 1,
         frequency_linear_step: 1,
@@ -94,6 +99,7 @@ fn options(root: &Path) -> EngineOptions {
         quick_phrase_table: Vec::new(),
         quick_phrase_candidates: false,
         quick_phrase_frequency: true,
+        quick_phrase_first: false,
         helpcode_table: None,
         helpcode_fallback_resources: None,
         custom_helpcode_root: None,
@@ -3688,6 +3694,7 @@ pub(super) fn generated_mode_options(root: &Path) -> EngineOptions {
     value.quick_phrase_table = vec![QuickPhraseEntry {
         key: "dh".into(),
         text: "电话".into(),
+        position: None,
     }];
     value
 }

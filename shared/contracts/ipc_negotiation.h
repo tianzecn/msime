@@ -34,6 +34,13 @@ constexpr std::uint32_t GroupedPanelKeys = 1u << 11;
 constexpr std::uint32_t OrderedPreferences = 1u << 12;
 // 可选：提交帧携带模板尾段长度，固定包长与正文容量保持，见 quick_phrase_cursor_pipe.h。
 constexpr std::uint32_t QuickPhraseCursor = 1u << 13;
+// 可选：中日英循环切换（`keybindings.trilingual_cycle`）。循环里要换方案的那一步（中文去日文、英文回中文），TIP 发一个 TrilingualCycleToJapanese 或 TrilingualCycleToChinese 的 KeyEvent，Server 和 Ctrl+Shift+J 一样在工作线程上写偏好、不改组字、不回复，再按 OrderedPreferences 回报修订。中英开关由 TIP 自己换，不在这个请求里。协商不到时（新 TIP 配旧 Server）TIP 不循环，「切换中英文」照旧是二态切换。和 JapaneseToggleShortcut 一样不放进 Capabilities 和 RequiredCapabilities。
+constexpr std::uint32_t TrilingualCycle = 1u << 14;
+// 两个请求的 keycode 是 Windows 保留、不对应任何实体键的虚拟键码 0x0A 和 0x0B，修饰键固定 Ctrl+Shift，任何真实按键都不会和它们相同。
+constexpr std::uint32_t TrilingualCycleToJapanese = 0x0Au;
+constexpr std::uint32_t TrilingualCycleToChinese = 0x0Bu;
+// 可选：TIP 认出用户录的「打开云剪贴板」快捷键（偏好 keybindings.open_cloud_clipboard）后，发一个没有回复的 Main 事件 FanyImePipeEventType::OpenCloudClipboard，Server 照托盘「云剪贴板」那一行打开面板。TIP 只在协商到这一位之后才吃这个组合键；协商不到时（新 TIP 配旧 Server）把它交给应用，旧 Server 也不会收到它不认识、会当作非法帧断开连接的事件。和 JapaneseToggleShortcut 一样不放进 Capabilities 和 RequiredCapabilities。
+constexpr std::uint32_t CloudClipboardShortcut = 1u << 15;
 constexpr std::uint32_t Capabilities = RequestIds | FocusEpochs | FramedVoice;
 constexpr std::uint32_t RequiredCapabilities = RequestIds | FocusEpochs;
 
@@ -106,6 +113,17 @@ constexpr bool IsCharacterSetShortcut(std::uint32_t keycode, std::uint32_t modif
 constexpr bool IsJapaneseToggleShortcut(std::uint32_t keycode, std::uint32_t modifiers)
 {
     return keycode == 'J' && (modifiers & 7u) == 3u;
+}
+
+constexpr bool IsTrilingualCycleRequest(std::uint32_t keycode, std::uint32_t modifiers)
+{
+    return (keycode == TrilingualCycleToJapanese || keycode == TrilingualCycleToChinese) && (modifiers & 7u) == 3u;
+}
+
+// 换方案的两种按键请求：Ctrl+Shift+J 和中日英循环。两者都由 Server 写偏好，协商到 OrderedPreferences 时都回报修订，TIP 在应用之前挡住后续按键。
+constexpr bool IsSchemeSwitchRequest(std::uint32_t keycode, std::uint32_t modifiers)
+{
+    return IsJapaneseToggleShortcut(keycode, modifiers) || IsTrilingualCycleRequest(keycode, modifiers);
 }
 
 inline bool AcceptReply(const FanyImeNamedpipeDataToTsf &reply, std::uint64_t expected_request)

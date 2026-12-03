@@ -16,12 +16,15 @@
 #include "../../common/DictionaryQuiesceLease.h"
 #include <msctf.h>
 #include <string>
+#include <utility>
 #include <fmt/xchar.h>
 #include "Ipc.h"
 #include "FanyUtils.h"
 #include "FanyLog.h"
 #include "../../common/SecondThirdCandidatePolicy.h"
 #include "../../common/WubiCandidateSelectionPolicy.h"
+#include "../../common/PreservedEnglishPunctuation.h"
+#include "../../common/TrilingualCycle.h"
 
 //////////////////////////////////////////////////////////////////////
 //
@@ -701,10 +704,8 @@ bool IsJapaneseLongVowelKey(UINT uCode, WCHAR wch)
            Global::InputModeScheme.load(std::memory_order_relaxed) == msime::windows::scheme::Japanese;
 }
 
-// In Japanese mode '=' and non-long-vowel '-' are punctuation rather than
-// candidate paging keys, but only while an existing composition/candidate is
-// active. With an empty buffer the host application still owns punctuation.
-bool IsJapaneseMinusEqualPunctuationKey(UINT uCode, WCHAR wch, BOOL fComposing, CANDIDATE_MODE candidateMode,
+// 日语组字时，裸等号有候选就交给 Server 按翻页偏好处理，其他非长音键仍走标点。
+bool IsJapaneseMinusEqualCompositionKey(UINT uCode, WCHAR wch, BOOL fComposing, CANDIDATE_MODE candidateMode,
                                         DWORD_PTR keystrokeLength)
 {
     if (uCode != VK_OEM_MINUS && uCode != VK_OEM_PLUS)
@@ -768,6 +769,10 @@ bool IsManualPinyinSeparatorInComposition(WCHAR wch, BOOL fComposing, CANDIDATE_
 const WCHAR *CCompositionProcessorEngine::GetPunctuation(WCHAR wch)
 {
     // 所有调用点（空闲标点、候选带标点、英文模式、智能标点重复）都经过这里，所以样式只在这一处换字。
+    // 保留英文的键（#11890）出键本身，不查表，也就不推进引号交替和书名号嵌套。
+    if (const WCHAR *preserved = msime::windows::preserved_english_text(
+            wch, Global::PreservedEnglishPunctuation.load(std::memory_order_relaxed)))
+        return preserved;
     return Global::StyledPunctuation(_GetContractPunctuation(wch),
                                      Global::CornerQuotes.load(std::memory_order_relaxed),
                                      Global::HollowBrackets.load(std::memory_order_relaxed));
@@ -1188,18 +1193,33 @@ void CCompositionProcessorEngine::OnPreservedKey( //
                 return;
             }
         }
-        BOOL isOpen = FALSE;
+        BOOL wasOpen = FALSE;
         CCompartment CompartmentKeyboardOpen(pThreadMgr, tfClientId, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE);
-        CompartmentKeyboardOpen._GetCompartmentBOOL(isOpen);
-        isOpen = isOpen ? FALSE : TRUE;
+        CompartmentKeyboardOpen._GetCompartmentBOOL(wasOpen);
+        BOOL isOpen = wasOpen ? FALSE : TRUE;
+        // 中日英循环（keybindings.trilingual_cycle）：顺序问共享状态机（common/TrilingualCycle.h → msime_client_language_cycle）。只有协商到 TrilingualCycle 的 Server 能换方案，本版本也要同时提供中文方案和日语；否则照旧二态切换，Server 不可用时（notifyServer 为假）也一样。中文去日文时中英开关不动，下面照旧原样上屏正在组的字、让 Server 清掉它那边的组字；换方案的请求记在这里，由 _DispatchPreservedKey 发出。
+        _trilingualCycleRequest = 0;
+        const bool composing = _pTextService && _pTextService->_IsComposing();
+        if (const int target = TrilingualCycleTarget(wasOpen, composing, notifyServer != FALSE); target >= 0)
+        {
+            const auto mode = static_cast<msime::windows::cycle::Mode>(target);
+            isOpen = msime::windows::cycle::OpenAfter(mode) ? TRUE : FALSE;
+            _trilingualCycleRequest =
+                msime::windows::cycle::SchemeRequest(mode, Global::InputModeScheme.load(std::memory_order_relaxed));
+        }
         ReleaseConfiguredImeModeDefense();
         FanyUtils::RefreshPunctuationLockFromConfig();
 
         // Closing CN→EN while composing: keep KEYBOARD_OPENCLOSE open until
         // after EndComposition. CUAS/Win32 EDIT double-commits if we close
         // first and finalize later (Ctrl+Space / Chrome are fine).
-        const BOOL deferCloseUntilCompositionCommit = !isOpen && _pTextService && _pTextService->_IsComposing();
-        if (deferCloseUntilCompositionCommit)
+        const BOOL deferCloseUntilCompositionCommit = !isOpen && composing;
+        if (isOpen == wasOpen)
+        {
+            // 循环从中文去日文：中英开关和标点都不动，只换方案。
+            _hasPendingImeModeAfterCompositionCommit = FALSE;
+        }
+        else if (deferCloseUntilCompositionCommit)
         {
             _pendingImeModeAfterCompositionCommit = isOpen;
             _hasPendingImeModeAfterCompositionCommit = TRUE;
@@ -1267,6 +1287,21 @@ void CCompositionProcessorEngine::OnPreservedKey( //
         *pIsEaten = FALSE;
     }
     *pIsEaten = TRUE;
+}
+
+std::uint32_t CCompositionProcessorEngine::TakeTrilingualCycleRequest()
+{
+    return std::exchange(_trilingualCycleRequest, 0u);
+}
+
+int CCompositionProcessorEngine::TrilingualCycleTarget(BOOL open, bool composing, bool serverAvailable) const
+{
+    if (!serverAvailable || !msime::windows::scheme::offers_japanese_toggle() || !SupportsTrilingualCycle() ||
+        !FanyUtils::ReadConfiguredSwitchLanguageHotkeys().trilingual_cycle)
+        return -1;
+    const auto step = msime::windows::cycle::Next(true, open != FALSE, Global::InputModeScheme.load(std::memory_order_relaxed),
+                                                  composing);
+    return step ? static_cast<int>(step->mode) : -1;
 }
 
 //+---------------------------------------------------------------------------
@@ -2402,13 +2437,14 @@ BOOL CCompositionProcessorEngine::IsVirtualKeyNeed( //
         return TRUE;
     }
 
-    if (IsJapaneseMinusEqualPunctuationKey(uCode, pwch ? *pwch : 0, fComposing, candidateMode,
+    if (IsJapaneseMinusEqualCompositionKey(uCode, pwch ? *pwch : 0, fComposing, candidateMode,
                                            composition.rawInput.size()))
     {
         if (pKeyState)
         {
-            pKeyState->Category = CATEGORY_COMPOSING;
-            pKeyState->Function = FUNCTION_PUNCTUATION;
+            const bool equal = msime::windows::scheme::JapaneseEqualKey(uCode, pwch ? *pwch : 0);
+            pKeyState->Category = equal ? CATEGORY_CANDIDATE : CATEGORY_COMPOSING;
+            pKeyState->Function = equal ? FUNCTION_SERVER_CANDIDATE_KEY : FUNCTION_PUNCTUATION;
         }
         return TRUE;
     }

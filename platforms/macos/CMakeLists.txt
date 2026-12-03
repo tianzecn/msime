@@ -92,6 +92,10 @@ add_executable(desktop-settings-launcher-test tests/settings/DesktopSettingsLaun
 target_compile_options(desktop-settings-launcher-test PRIVATE -fobjc-arc -UNDEBUG -Wall -Wextra -Werror)
 target_link_libraries(desktop-settings-launcher-test PRIVATE "-framework AppKit")
 add_test(NAME desktop-settings-launcher COMMAND desktop-settings-launcher-test)
+add_executable(native-settings-launcher-test tests/settings/NativeSettingsLauncherTest.mm)
+target_compile_options(native-settings-launcher-test PRIVATE -fobjc-arc -UNDEBUG -Wall -Wextra -Werror)
+target_link_libraries(native-settings-launcher-test PRIVATE "-framework AppKit")
+add_test(NAME native-settings-launcher COMMAND native-settings-launcher-test)
 add_executable(shared-keyboard-host-test ../../crates/host-macos/native/keyboard_test.mm)
 target_compile_options(shared-keyboard-host-test PRIVATE -fobjc-arc -UNDEBUG -Wall -Wextra -Werror)
 target_link_libraries(shared-keyboard-host-test PRIVATE "-framework AppKit" "-framework CoreGraphics")
@@ -202,6 +206,7 @@ file(GLOB_RECURSE MSIME_BACKEND_SWIFT CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/../../shared/backend/content/*.swift"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../shared/backend/storage/*.swift"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../shared/backend-ui/*.swift"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../../shared/settings-ui/*.swift"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../shared/backend/rust/*"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../crates/host-api/include/msime_client.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/*.swift")
@@ -596,6 +601,23 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/desktop-cloud-provider-te
 add_custom_target(desktop-cloud-provider-test-build ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/desktop-cloud-provider-test")
 add_test(NAME desktop-cloud-provider COMMAND "${CMAKE_CURRENT_BINARY_DIR}/desktop-cloud-provider-test")
 set_tests_properties(desktop-cloud-provider PROPERTIES TIMEOUT 30)
+# 原生设置页（shared/settings-ui）的存储、分组、单实例，以及后端把三个入口接到 Rust 函数表的那一层；Rust 是替身，存储测试用按 msime_client.h 回答的闭包，函数表用 tests/core/FakeRustTable.swift。
+file(GLOB_RECURSE MSIME_NATIVE_SETTINGS_UI_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../shared/settings-ui/*.swift")
+list(FILTER MSIME_NATIVE_SETTINGS_UI_SOURCES EXCLUDE REGEX "/Package\\.swift$")
+set(MSIME_NATIVE_SETTINGS_UI_TEST_SOURCES ${MSIME_BACKEND_RUST_ACCOUNT_SOURCES}
+  src/backend/settings/NativeSettingsRustCall.swift src/backend/settings/MacSystemShortcutProbe.swift tests/settings/NativeSettingsUITest.swift
+  tests/settings/NativeSettingsWubiPlacementTest.swift)
+list(TRANSFORM MSIME_NATIVE_SETTINGS_UI_TEST_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/native-settings-ui-test"
+  COMMAND "${MSIME_XCRUN}" swiftc -Onone -parse-as-library
+    -target "${CMAKE_HOST_SYSTEM_PROCESSOR}-apple-macosx${CMAKE_OSX_DEPLOYMENT_TARGET}"
+    -I "${CMAKE_CURRENT_SOURCE_DIR}/../../shared/backend/rust"
+    ${MSIME_NATIVE_SETTINGS_UI_SOURCES} ${MSIME_NATIVE_SETTINGS_UI_TEST_SOURCES} -o "${CMAKE_CURRENT_BINARY_DIR}/native-settings-ui-test"
+  DEPENDS ${MSIME_NATIVE_SETTINGS_UI_SOURCES} ${MSIME_NATIVE_SETTINGS_UI_TEST_SOURCES}
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../shared/backend/rust/MSIMERustClient.h" VERBATIM)
+add_custom_target(native-settings-ui-test-build ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/native-settings-ui-test")
+add_test(NAME native-settings-ui COMMAND "${CMAKE_CURRENT_BINARY_DIR}/native-settings-ui-test")
+set_tests_properties(native-settings-ui PROPERTIES TIMEOUT 30)
 # The account backend harness compiles the whole Swift backend with its test entry point, the same source list build_backend_swift.sh links into the dylib, so the script owns the list rather than a second copy here.
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/backend-account-swift-test"
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_backend_account_swift.sh" "${CMAKE_CURRENT_BINARY_DIR}/backend-account-swift-test"
@@ -969,6 +991,12 @@ target_compile_options(quick-phrase-hotkey-preferences-test PRIVATE -fobjc-arc -
 target_link_libraries(quick-phrase-hotkey-preferences-test PRIVATE apple-client "-framework AppKit")
 add_test(NAME quick-phrase-hotkey-preferences COMMAND quick-phrase-hotkey-preferences-test)
 
+# 原生设置窗口在另一个进程里写的六个键，输入法进程保存外观时不会从滞后的缓存里改回去（shared/settings-ui）。不建窗口。
+add_executable(native-keys-preserved-test tests/settings/NativeKeysPreservedTest.mm src/settings/AppearancePreferences.mm src/core/BoundedFileReader.mm src/candidate/CandidateSkin.cpp src/candidate/CandidateSkinPreviewView.mm src/candidate/SkinSettingsView.mm src/candidate/CandidateSkinAppearance.mm src/cloud/TranslationSettingsWindow.mm src/core/AISettingsWindow.mm)
+target_compile_options(native-keys-preserved-test PRIVATE -fobjc-arc -Wall -Wextra -Werror -UNDEBUG)
+target_link_libraries(native-keys-preserved-test PRIVATE apple-client "-framework AppKit")
+add_test(NAME native-keys-preserved COMMAND native-keys-preserved-test)
+
 # 候选窗外观的出厂回退值（只读 getter，不建窗口）。回退漂移过一次 `Segoe UI`／字号 16。
 add_executable(candidate-appearance-defaults-test tests/settings/CandidateAppearanceDefaultsTest.mm src/settings/AppearancePreferences.mm src/core/BoundedFileReader.mm src/candidate/CandidateSkin.cpp src/candidate/CandidateSkinPreviewView.mm src/candidate/SkinSettingsView.mm src/candidate/CandidateSkinAppearance.mm)
 target_compile_options(candidate-appearance-defaults-test PRIVATE -fobjc-arc -Wall -Wextra -Werror -UNDEBUG)
@@ -1177,6 +1205,8 @@ target_link_libraries(MSIMEClientInputMethod PRIVATE "-framework AudioToolbox")
 target_link_libraries(shortcut-test PRIVATE "-framework AVFoundation" "-framework Speech" "-framework CoreGraphics" "-framework CoreText" "-framework CoreAudio" "-framework UniformTypeIdentifiers")
 add_test(NAME shortcut COMMAND shortcut-test)
 add_test(NAME quick-phrase-hotkey COMMAND shortcut-test --quick-phrase-hotkey)
+add_test(NAME add-selected-word-hotkey COMMAND shortcut-test --add-selected-word-hotkey)
+add_test(NAME cloud-clipboard-hotkey COMMAND shortcut-test --cloud-clipboard-hotkey)
 add_test(NAME caps-lock COMMAND shortcut-test --caps-lock)
 add_test(NAME shortcut-expanded-scroll COMMAND shortcut-test --expanded-scroll)
 add_test(NAME shortcut-vim-mode COMMAND shortcut-test --vim-mode)
@@ -1211,6 +1241,10 @@ add_executable(voice-hold-shortcut-test tests/voice/VoiceHoldShortcutTest.mm)
 target_compile_options(voice-hold-shortcut-test PRIVATE -fobjc-arc -Wall -Wextra -Werror -UNDEBUG)
 target_link_libraries(voice-hold-shortcut-test PRIVATE "-framework AppKit")
 add_test(NAME voice-hold-shortcut COMMAND voice-hold-shortcut-test)
+add_executable(left-option-hold-test tests/input/LeftOptionHoldTest.mm)
+target_compile_options(left-option-hold-test PRIVATE -fobjc-arc -Wall -Wextra -Werror -UNDEBUG)
+target_link_libraries(left-option-hold-test PRIVATE "-framework AppKit")
+add_test(NAME left-option-hold COMMAND left-option-hold-test)
 add_executable(toggle-hotkeys-test tests/input/ToggleHotkeysTest.cpp)
 target_compile_options(toggle-hotkeys-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 target_link_libraries(toggle-hotkeys-test PRIVATE apple-client)
@@ -1557,6 +1591,12 @@ add_test(
           "${MSIME_INFO_PLIST_TEMPLATE}"
           "${MSIME_LOCALIZED_RESOURCES}"
           "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+# 系统的「使用大写锁定键切换 ABC」只认声明了 TICapsLockLanguageSwitchCapable 的输入源；缺键或写成假都静默不生效，用户关掉水杉自己的 Caps Lock 切换后就切不回输入源。
+add_test(
+  NAME info-plist-caps-lock
+  COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/settings/info_plist_caps_lock.py"
+          "${MSIME_INFO_PLIST_TEMPLATE}")
 add_test(
   NAME entitlements-guard
   COMMAND "${Python3_EXECUTABLE}"
@@ -1565,7 +1605,7 @@ add_test(
           "${CMAKE_CURRENT_SOURCE_DIR}/scripts/install.sh")
 add_executable(input-source-registration-test tests/input/InputSourceRegistrationTests.mm src/input/InputSourceRegistration.mm src/core/DiagnosticLog.cpp)
 target_compile_options(input-source-registration-test PRIVATE -fobjc-arc -Wall -Wextra -Werror -UNDEBUG)
-target_link_libraries(input-source-registration-test PRIVATE "-framework AppKit" "-framework Carbon" "-framework Foundation")
+target_link_libraries(input-source-registration-test PRIVATE "-framework AppKit" "-framework Carbon" "-framework CoreGraphics" "-framework Foundation")
 add_test(NAME input-source-registration COMMAND input-source-registration-test)
 # The page-size rules had a test file and no target: it had never been built, let alone run, which is
 # how a clamp that rewrote the shared default stayed in place.
@@ -1751,7 +1791,12 @@ foreach(msime_test IN LISTS msime_tests)
 endforeach()
 
 # 控制器测试直接包含 InputController.mm，适配器及分组窗口的有界文件读取随共用的 apple-client 链接。
-target_sources(apple-client PRIVATE src/cloud/EmbeddedTranslationBatch.mm src/translation/LocalTranslationWindow.mm src/dictionary/DictionaryCollectionsWindow.mm src/core/BoundedFileReader.mm)
+target_sources(apple-client PRIVATE
+  src/cloud/EmbeddedTranslationBatch.mm
+  src/translation/LocalTranslationWindow.mm
+  src/dictionary/DictionaryCollectionsWindow.mm
+  src/dictionary/DictionaryCollectionWordsSheet.mm
+  src/core/BoundedFileReader.mm)
 
 include(../common/tests/embedded_translation.cmake)
 

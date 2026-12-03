@@ -575,11 +575,11 @@ void translationPreferenceChangesIncludeAccount() {
   require(FcitxState::translationPreferencesChanged(before, after),
           "改翻译范围要作废进行中的翻译请求和记下的回答");
 }
-// 「仅当前高亮」的高亮行（视图的 translation_reserved）：原生画布拿到要留的释义行数，classicui 在回答到之前用不上屏的全角空格行占住译文的位置；别的行、已有译文的行和不预留时都不加。
+// 「仅当前高亮」的高亮行（视图的 translation_reserved）：原生画布拿到要留的释义行数，classicui 在回答到之前用不上屏的全角空格行占住译文的位置；别的行、已有译文的行和不预留时都不加。横排（#11821）不加占位行，释义也接在同一行，整条候选条始终一行。
 void reservedTranslationRow() {
-  const auto word = [](Json candidate, int reserved) {
+  const auto word = [](Json candidate, int reserved, bool vertical = true) {
     candidate["id"] = Json{{"session", 1}, {"generation", 1}, {"index", 0}};
-    return FcitxCandidate(nullptr, candidate, false, false, std::string(), 0, 0, reserved);
+    return FcitxCandidate(nullptr, candidate, false, false, std::string(), 0, 0, reserved, {}, vertical);
   };
   const auto shown = [](const FcitxCandidate &candidate) -> const fcitx::Text & {
     return static_cast<const fcitx::CandidateWord &>(candidate).text();
@@ -590,19 +590,26 @@ void reservedTranslationRow() {
   require(shown(waiting).toString() == "你\n\u3000" && shown(waiting).splitByLine().size() == 2 &&
               shown(waiting).formatAt(shown(waiting).size() - 1) ==
                   fcitx::TextFormatFlags(fcitx::TextFormatFlag::DontCommit),
-          "classicui 用一行不上屏的占位留住还没到的译文");
+          "竖排 classicui 用一行不上屏的占位留住还没到的译文");
   require(waiting.text() == "你", "占位不进上屏文字");
   require(shown(word(Json{{"text", "你"}, {"translation_reserved", true}}, 2)).splitByLine().size() == 3,
           "两种目标语言留两行");
   const auto answered = word(Json{{"text", "你"}, {"translation", "you"}, {"translation_reserved", true}}, 1);
   require(shown(answered).toString() == "你\nyou" && answered.display().reserved_gloss_lines == 1,
-          "译文到了就不再加占位");
+          "竖排译文到了就不再加占位");
   const auto other = word(Json{{"text", "拟"}}, 1);
   require(shown(other).toString() == "拟" && other.display().reserved_gloss_lines == 0,
           "非高亮行不留");
   const auto off = word(Json{{"text", "你"}, {"translation_reserved", true}}, 0);
   require(shown(off).toString() == "你" && off.display().reserved_gloss_lines == 0,
           "没有译文服务和离线释义时不留");
+  const auto horizontal = word(Json{{"text", "你"}, {"translation_reserved", true}}, 1, false);
+  require(shown(horizontal).toString() == "你" && shown(horizontal).splitByLine().size() == 1,
+          "横排不留占位行，避免整条候选条变高、序号掉到第二行");
+  const auto horizontalAnswered = word(Json{{"text", "你"}, {"translation", "you"}, {"translation_reserved", true}}, 1, false);
+  require(shown(horizontalAnswered).toString() == "你 · you" && shown(horizontalAnswered).splitByLine().size() == 1,
+          "横排把释义接在候选字后面同一行");
+  require(horizontalAnswered.text() == "你", "横排的释义也不进上屏文字");
 }
 
 // 「显示读音」：读音在它那一行释义下面单独一行，classicui 和原生画布拿到同一份；没有释义时不画读音，选词的文字不带它。
@@ -1390,6 +1397,54 @@ int cloudClipboardResultFencing() {
   return 0;
 }
 
+// 连续打字时每次视图更新都会再调一次 `scheduleAsyncPoll()`；已排好的轮询不能被一直往后推，否则按键间隔短于 250ms 时异步结果永远等不到推进。
+int asyncPollFiresWhileRescheduled() {
+  char temporary[] = "/tmp/msime-fcitx-async-poll-XXXXXX";
+  const auto *directory = mkdtemp(temporary);
+  require(directory != nullptr, "创建合成异步轮询测试目录");
+  for (const auto *name : {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"})
+    setenv(name, directory, 1);
+  {
+    char program[] = "msime-async-poll-test";
+    char disabled[] = "--disable=all";
+    char *args[] = {program, disabled, nullptr};
+    fcitx::Instance instance(2, args);
+    instance.initialize();
+    FixtureContext ic(instance.inputContextManager());
+    ic.focusIn();
+    auto &loop = instance.eventLoop();
+    FcitxState state(ic, nullptr, loop, false);
+    // 一个一直没完成的偏好读取让轮询保持有事可做；`pollAsyncState()` 每跑一次都会清掉 `composition_async_dirty_`，以此计数。
+    std::promise<Json> never;
+    state.preferences_job_ = never.get_future().share();
+    int ticks = 0;
+    int polls = 0;
+    // 每 100ms 模拟一次按键：标记视图已变、再排一次轮询，共 1.2 秒。
+    auto typing = loop.addTimeEvent(
+        CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + 100'000, 1000,
+        [&](fcitx::EventSourceTime *timer, uint64_t) {
+          if (ticks > 0 && !state.composition_async_dirty_) ++polls;
+          if (++ticks > 12) {
+            timer->setEnabled(false);
+            loop.exit();
+            return true;
+          }
+          state.composition_async_dirty_ = true;
+          state.scheduleAsyncPoll();
+          timer->setNextInterval(100'000);
+          timer->setOneShot();
+          return true;
+        });
+    loop.exec();
+    require(polls >= 3, "连续按键反复排轮询时，250ms 一拍的异步轮询仍要按时触发");
+    state.preferences_job_ = {};
+    never.set_value(Json());
+  }
+  std::filesystem::remove_all(directory);
+  std::cout << "Fcitx5 连续按键下异步轮询按时触发回归通过\n";
+  return 0;
+}
+
 int candidateRuntimeFontUnits() {
   char pattern[] = "/tmp/msime-font-runtime-XXXXXX";
   const auto *directory = mkdtemp(pattern);
@@ -1422,6 +1477,7 @@ int main(int argc, char **argv) {
   try {
     if (argc == 2 && std::string(argv[1]) == "--font-runtime") return candidateRuntimeFontUnits();
     if (argc == 2 && std::string(argv[1]) == "--cloud-clipboard") return cloudClipboardResultFencing();
+    if (argc == 2 && std::string(argv[1]) == "--async-poll") return asyncPollFiresWhileRescheduled();
     if (argc == 2 && std::string(argv[1]) == "--theme-priority") return candidateThemePriority();
     if (argc == 2 && std::string(argv[1]) == "--theme-canvas") return candidateThemeCanvas();
 #ifdef MSIME_FCITX5_HINT_FONT
@@ -1461,6 +1517,7 @@ int main(int argc, char **argv) {
     emojiGroupResultFencing();
     require(argc == 2 || (argc == 3 && (std::string(argv[2]) == "--helpcode-trigger" ||
                                        std::string(argv[2]) == "--voice-hotkey" ||
+                                       std::string(argv[2]) == "--cloud-clipboard-hotkey" ||
                                        std::string(argv[2]) == "--voice-close" ||
                                        std::string(argv[2]) == "--ai" ||
                                        std::string(argv[2]) == "--ctrl-space" ||
@@ -1473,7 +1530,7 @@ int main(int argc, char **argv) {
                                        std::string(argv[2]) == "--smart-abc" ||
                                        std::string(argv[2]) == "--punctuation-context" ||
                                        std::string(argv[2]) == "--prediction")),
-            "usage: fcitx5-native-test <verified-resources> [--voice-hotkey|--voice-close|--ai|--ctrl-space|--modifier-focus|--mode-field-hints|--caps-lock|--app-rules|--japanese-toggle|--local-modes|--smart-abc|--punctuation-context|--prediction|--helpcode-trigger]");
+            "usage: fcitx5-native-test <verified-resources> [--voice-hotkey|--cloud-clipboard-hotkey|--voice-close|--ai|--ctrl-space|--modifier-focus|--mode-field-hints|--caps-lock|--app-rules|--japanese-toggle|--local-modes|--smart-abc|--punctuation-context|--prediction|--helpcode-trigger]");
     const bool ai = argc == 3 && std::string(argv[2]) == "--ai";
     const std::string suggestion = ai ? "合成候选" : "在线";
     char temporary[] = "/tmp/msime-fcitx5-test-XXXXXX";
@@ -1553,6 +1610,8 @@ int main(int argc, char **argv) {
       options["voice_provider_socket"] = customSocket;
       options["preferences"]["keybindings"]["toggle_voice_input"] = "Ctrl+Alt+KeyQ";
     }
+    if (argc == 3 && std::string(argv[2]) == "--cloud-clipboard-hotkey")
+      options["preferences"]["keybindings"]["open_cloud_clipboard"] = "Ctrl+Alt+KeyV";
 
     const auto path = std::string(directory) + "/runtime-options.json";
     // 设置页的做法：先写偏好存储，再把同一份偏好抄进 runtime options。新会话以存储为准，所以夹具要生效的偏好两边都写；`edit` 同时改存储和 `options`。
@@ -2009,6 +2068,61 @@ int main(int argc, char **argv) {
       state->close();
       removeFixtureTree(directory);
       std::cout << "Fcitx5 跨焦点修饰键手势与恢复通过\n";
+      return 0;
+    }
+    if (argc == 3 && std::string(argv[2]) == "--cloud-clipboard-hotkey") {
+      // #11677：打开云剪贴板的快捷键走真实 Fcitx 输入上下文，替身启动器记下每次打开的路由。原始 X 键码 55 对应物理 V；布局给出 k 时仍须命中同一录键位置。
+      const auto routeScript = std::string(directory) + "/cloud-clipboard-route.sh";
+      const auto routeLog = std::string(directory) + "/cloud-clipboard-routes";
+      std::ofstream(routeScript) << "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"" << routeLog << "\"\n";
+      require(chmod(routeScript.c_str(), 0700) == 0, "cloud clipboard route helper permissions");
+      setenv("MSIME_CLIENT_SETTINGS_COMMAND", routeScript.c_str(), 1);
+      const auto routes = [&] {
+        std::vector<std::string> lines;
+        std::ifstream file(routeLog);
+        for (std::string line; std::getline(file, line);) lines.push_back(line);
+        return lines;
+      };
+      const auto waitRoutes = [&](size_t count) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (routes().size() < count && std::chrono::steady_clock::now() < deadline)
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return routes().size() == count;
+      };
+      const auto chord = [&](bool release = false, bool shift = false) {
+        auto modifiers = fcitx::KeyStates{fcitx::KeyState::Ctrl, fcitx::KeyState::Alt};
+        if (shift) modifiers |= fcitx::KeyState::Shift;
+        if (release) modifiers = fcitx::KeyStates{};
+        fcitx::KeyEvent event(&ic, fcitx::Key(FcitxKey_k, modifiers, 55), release);
+        engine.keyEvent(entry, event);
+        return event.accepted();
+      };
+      require(!chord(false, true), "云剪贴板快捷键接受了多余 Shift");
+      require(chord(), "Fcitx5 未接收非美式布局的物理云剪贴板键");
+      require(waitRoutes(1) && routes().front() == "--route=cloud-clipboard", "云剪贴板快捷键没有打开云剪贴板面板");
+      require(chord(), "Fcitx5 未吞掉云剪贴板键的自动重复");
+      require(chord(true), "Fcitx5 未消费修饰键先松开的云剪贴板键释放");
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      require(routes().size() == 1, "云剪贴板键的自动重复又开了一次面板");
+      require(chord() && chord(true) && waitRoutes(2), "第二次按云剪贴板键没有打开面板");
+      // 中文态正在输入时，和 macOS 一样先把组字上屏，再打开面板。
+      if (!state->input_enabled_) require(state->toggleInputMode(), "云剪贴板组字用例切换中文态");
+      require(state->input_enabled_, "云剪贴板组字用例没能切到中文态");
+      for (const auto sym : {FcitxKey_n, FcitxKey_i}) {
+        fcitx::KeyEvent letter(&ic, fcitx::Key(sym));
+        engine.keyEvent(entry, letter);
+      }
+      require(ic.inputPanel().clientPreedit().toString() == "ni", "云剪贴板组字用例没有组字");
+      const auto committedBefore = ic.committed;
+      require(chord() && chord(true), "组字中的云剪贴板键没有被接下");
+      require(ic.committed.size() > committedBefore.size() && ic.inputPanel().clientPreedit().toString().empty(),
+              "云剪贴板键没有先把组字上屏");
+      require(waitRoutes(3), "组字中的云剪贴板键没有打开面板");
+      unsetenv("MSIME_CLIENT_SETTINGS_COMMAND");
+      blur();
+      close(voiceServer);
+      removeFixtureTree(directory);
+      std::cout << "Fcitx5 打开云剪贴板的物理键、修饰键、重复与松键通过\n";
       return 0;
     }
     if (customVoiceProvider) {
@@ -4727,10 +4841,27 @@ int main(int argc, char **argv) {
       const auto savedPreferences = state->preferences_;
       state->preferences_["tsf_preedit_style"] = "raw";
       state->preferences_["candidate_preedit_style"] = "empty";
+      // 缺字段按开：应用不支持行内预编辑时，候选窗口预编辑关着也照样代画正在输入的编码（#12025）。
+      state->preferences_.erase("inline_preedit_fallback");
+      state->render();
+      require(ic.inputPanel().preedit().toString() == "n",
+              "the inline preedit fallback is on by default for clients without inline support");
+      state->preferences_["inline_preedit_fallback"] = true;
+      state->render();
+      require(ic.inputPanel().preedit().toString() == "n",
+              "the inline preedit fallback draws the panel preedit even with candidate preedit hidden");
+      state->preferences_["inline_preedit_fallback"] = false;
       state->render();
       require(ic.inputPanel().preedit().empty(),
-              "hidden candidate preedit does not fall back to a panel preedit "
+              "with the fallback off, hidden candidate preedit does not fall back to a panel preedit "
               "for clients without inline support");
+      // 支持客户端预编辑的应用不受这个开关影响：编码只进客户端预编辑，面板不重复画。
+      state->preferences_["inline_preedit_fallback"] = true;
+      ic.setCapabilityFlags(fcitx::CapabilityFlag::Preedit);
+      state->render();
+      require(ic.inputPanel().preedit().empty() && ic.inputPanel().clientPreedit().toString() == "n",
+              "the fallback leaves clients with inline support on client preedit");
+      ic.setCapabilityFlags(fcitx::CapabilityFlag::NoFlag);
       state->preferences_ = savedPreferences;
       state->render();
       require(ic.inputPanel().preedit().toString() == "n",
@@ -5458,6 +5589,24 @@ int main(int argc, char **argv) {
     require(state->view_.at("editing_text") == "ko-", "minus extends romaji instead of paging");
     require(state->view_.at("reading") == "こー", "Engine resolves Japanese long vowel");
     require(key(FcitxKey_Escape), "cancel Japanese composition");
+    // 日语只把 - 留给长音；开着「减号/等号翻页」时 = 翻到下一页并保留组字，关掉时 = 照旧交给 Engine，不再翻页（#12004）。
+    {
+      const auto committedBeforeEqual = ic.committed;
+      require(key(FcitxKey_k) && key(FcitxKey_o) && key(FcitxKey_u) &&
+                  state->view_.value("page", size_t{0}) == 0 && state->view_.value("page_count", size_t{0}) > 1,
+              "Japanese kou composes a multi-page candidate list");
+      require(state->navigation_.value("minus_equal", true), "minus/equal paging is on by default");
+      require(key(FcitxKey_equal) && state->view_.value("page", size_t{0}) == 1 &&
+                  state->view_.at("editing_text") == "kou" && ic.committed == committedBeforeEqual,
+              "Japanese equal pages forward and keeps the composition");
+      state->navigation_["minus_equal"] = false;
+      require(key(FcitxKey_equal) &&
+                  (state->view_.at("editing_text") != "kou" || ic.committed != committedBeforeEqual),
+              "with minus/equal paging off Japanese equal goes to the Engine instead of paging");
+      state->navigation_["minus_equal"] = true;
+      if (!state->view_.at("editing_text").get<std::string>().empty())
+        require(key(FcitxKey_Escape), "cancel the Japanese equal composition");
+    }
     state->close();
     state->clearPanel();
     // Korean composes Dubeolsik jamo into a Hangul syllable drawn inline. Starting a new syllable commits the previous one, the keys that end a syllable commit it and still do their own work in the application, and punctuation stays ASCII.

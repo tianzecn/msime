@@ -31,7 +31,12 @@
 #include "../../common/SecondThirdCandidatePolicy.h"
 #include "../../common/WubiCandidateSelectionPolicy.h"
 #include "../../common/VimMode.h"
+#include "../../common/TrilingualCycle.h"
 #include "../../src/input/ModifierHotkeyPolicy.h"
+#include "../../src/input/ToggleHotkeyChord.h"
+#include "../../../common/ToggleHotkeyChord.h"
+#include "../HostConfiguration.h"
+#include "../../compat/WindowsVersion.h"
 #include <atomic>
 #include <chrono>
 #include "../../../../shared/contracts/ipc_negotiation.h"
@@ -303,12 +308,6 @@ void ApplyDeferredKeyState(DeferredShadowState &shadow, const _KEYSTROKE_STATE &
         clearComposition();
         break;
     case FUNCTION_MOVE_LEFT:
-        // 全拼和双拼的左右键可能进入整句改字，之后的空格和数字是钉住一段而不是上屏，这里推算不出来，交回真实状态。
-        if (msime::windows::scheme::EditsSentence(Global::InputModeScheme.load(std::memory_order_relaxed)))
-        {
-            shadow.projectionValid = false;
-            break;
-        }
         if (shadow.caret > 0)
         {
             --shadow.caret;
@@ -332,11 +331,6 @@ void ApplyDeferredKeyState(DeferredShadowState &shadow, const _KEYSTROKE_STATE &
         }
         break;
     case FUNCTION_MOVE_RIGHT:
-        if (msime::windows::scheme::EditsSentence(Global::InputModeScheme.load(std::memory_order_relaxed)))
-        {
-            shadow.projectionValid = false;
-            break;
-        }
         if (shadow.caret < shadow.rawInput.size())
         {
             ++shadow.caret;
@@ -923,6 +917,62 @@ bool CMetasequoiaIME::_MatchChordInputHotkey(WPARAM wParam, _Out_ GUID *hotkeyGu
         return true;
     }
     return false;
+}
+
+bool CMetasequoiaIME::_MatchCloudClipboardHotkey(WPARAM wParam)
+{
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    const bool win = (GetKeyState(VK_LWIN) & 0x8000) != 0 || (GetKeyState(VK_RWIN) & 0x8000) != 0;
+    // 每次按下都走到这里：不带 Ctrl、Alt 或 Win 的打字键先挡掉，不碰偏好。
+    if (!Global::MayBeCloudClipboardChord(ctrl, alt, win) ||
+        !Global::CloudClipboardHotkeyAllowed(SupportsCloudClipboardShortcut(), _IsKeyboardDisabled() != FALSE,
+                                             _IsSecureMode() != FALSE))
+    {
+        return false;
+    }
+    auto configuration = msime::tsf::cached_host_configuration();
+    if (!configuration)
+    {
+        return false;
+    }
+    if (configuration != _cloudClipboardChordSource)
+    {
+        // 写法只在 Rust 里解析，这里拿规范主键名换成虚拟键。
+        _cloudClipboardChord = {};
+        if (configuration->preferences.is_object())
+        {
+            const auto decoded = msime::host_api::decode_toggle_hotkey(configuration->preferences, "cloud_clipboard");
+            _cloudClipboardChord = {msime::windows::toggle_key_code(decoded.key), decoded.ctrl, decoded.alt,
+                                    decoded.shift, decoded.meta};
+        }
+        _cloudClipboardChordSource = std::move(configuration);
+    }
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const UINT code = LOWORD(wParam);
+    if (!Global::CloudClipboardChordMatches(_cloudClipboardChord, code, ctrl, alt, shift, win))
+    {
+        return false;
+    }
+    if (!ctrl || !alt || win)
+    {
+        return true;
+    }
+    // Ctrl+Alt 也是 AltGr：这个组合键在当前布局上按出字符（或是死键）时是打字，交给应用。只在组合键已经命中时才问布局。Windows 10 1607 起 ToUnicode 的 0x4 标志不动死键状态；更早的系统问一次就会吃掉死键，所以不问，Ctrl+Alt 的组合键一律交给应用，宁可快捷键不灵也不吞字符。
+    const auto &version = msime::windows::compat::kernel_version();
+    if (!version || version->dwMajorVersion < 10 || (version->dwMajorVersion == 10 && version->dwBuildNumber < 14393))
+    {
+        return false;
+    }
+    BYTE keyboardState[256] = {};
+    if (!GetKeyboardState(keyboardState))
+    {
+        return false;
+    }
+    WCHAR character[4] = {};
+    const int produced =
+        ToUnicode(code, MapVirtualKey(code, MAPVK_VK_TO_VSC), keyboardState, character, ARRAYSIZE(character), 0x4);
+    return !Global::CloudClipboardChordTypesCharacter(ctrl, alt, win, produced > 1 ? 1 : produced, character[0]);
 }
 
 bool CMetasequoiaIME::_MatchModifierReleaseHotkey(WPARAM wParam, _Out_ GUID *hotkeyGuid)
@@ -1710,9 +1760,18 @@ void CMetasequoiaIME::_ApplyDeferredPreservedKeyProjection(REFGUID preservedKey)
     switch (_pCompositionProcessorEngine->GetPreservedKeyAction(preservedKey))
     {
     case CCompositionProcessorEngine::PreservedKeyAction::ToggleImeMode:
+    {
         FanyUtils::RefreshPunctuationLockFromConfig();
-        _deferredProjectedImeOpen = !_deferredProjectedImeOpen;
-        _deferredProjectedPunctuationOpen = Global::ResolveImeModePunctuationOpen(_deferredProjectedImeOpen) != FALSE;
+        // 中日英循环从中文去日文时中英开关和标点不动（CCompositionProcessorEngine::OnPreservedKey 同一条规则），组字照样结束。
+        const int cycleTarget = _pCompositionProcessorEngine->TrilingualCycleTarget(
+            _deferredProjectedImeOpen ? TRUE : FALSE, _deferredProjectedInputLength > 0, !_serverUnavailableFallbackActive);
+        const bool nextOpen = cycleTarget < 0 ? !_deferredProjectedImeOpen
+                                              : msime::windows::cycle::OpenAfter(static_cast<msime::windows::cycle::Mode>(cycleTarget));
+        if (nextOpen != _deferredProjectedImeOpen)
+        {
+            _deferredProjectedImeOpen = !_deferredProjectedImeOpen;
+            _deferredProjectedPunctuationOpen = Global::ResolveImeModePunctuationOpen(_deferredProjectedImeOpen) != FALSE;
+        }
         _deferredProjectedInputLength = 0;
         _deferredProjectedRawInput.clear();
         _deferredProjectedCaret = 0;
@@ -1722,6 +1781,7 @@ void CMetasequoiaIME::_ApplyDeferredPreservedKeyProjection(REFGUID preservedKey)
         _deferredProjectedPhraseActive = false;
         _deferredProjectedKoreanHanjaListOpen = false;
         break;
+    }
     case CCompositionProcessorEngine::PreservedKeyAction::ToggleDoubleSingleByteMode:
         _deferredProjectedDoubleSingleByteOpen = !_deferredProjectedDoubleSingleByteOpen;
         break;
@@ -2257,7 +2317,8 @@ bool CMetasequoiaIME::_ClassifyDeferredKeyDown(_In_ ITfContext *pContext, WPARAM
             {
                 return setKeyState(CATEGORY_COMPOSING, FUNCTION_INPUT);
             }
-            if (Global::InputModeScheme.load(std::memory_order_relaxed) == msime::windows::scheme::Japanese)
+            if (scheme == msime::windows::scheme::Japanese &&
+                !msime::windows::scheme::JapaneseEqualKey(*classifiedCode, *classifiedWch))
             {
                 return *classifiedCode == VK_OEM_MINUS && *classifiedWch == L'-'
                            ? setKeyState(CATEGORY_COMPOSING, FUNCTION_INPUT)
@@ -2588,6 +2649,18 @@ STDAPI CMetasequoiaIME::OnTestKeyDown(ITfContext *pContext, WPARAM wParam, LPARA
     if (IsShiftVk(LOWORD(wParam)))
     {
         *pIsEaten = FALSE;
+        return S_OK;
+    }
+    // 选中文字造词：只认领，读选区在 OnKeyDown。
+    if (_MatchSelectionWordShortcut(wParam))
+    {
+        *pIsEaten = TRUE;
+        return S_OK;
+    }
+    // 「打开云剪贴板」不改组字，排在等待中的按键前面也无妨，所以在排队判断之前认；OnKeyDown 用同一条规则。
+    if (_MatchCloudClipboardHotkey(wParam))
+    {
+        *pIsEaten = TRUE;
         return S_OK;
     }
 
@@ -3357,6 +3430,14 @@ STDAPI CMetasequoiaIME::OnKeyDown(ITfContext *pContext, WPARAM wParam, LPARAM lP
     case msime::tsf::PredictionKeyAction::None:
         break;
     }
+    // 选中文字造词（#11949）：没有组字时读选区交给 Server；按住不放的重复只吞掉，不重复打开窗口。
+    if (_MatchSelectionWordShortcut(wParam))
+    {
+        if (!IsAutoRepeat(lParam))
+            _RequestSelectionWord(pContext);
+        *pIsEaten = TRUE;
+        return S_OK;
+    }
     const uint64_t focusGeneration = _deferredKeyFocusGeneration;
     // 派发前取：排队的 Esc 在派发里入队，之后才看就分不清它是不是插在别的按键后面。
     const bool deferredKeysPending = _HasDeferredKeyBarrier();
@@ -3398,6 +3479,18 @@ CMetasequoiaIME::KeyDownDispatchResult CMetasequoiaIME::_DispatchKeyDown(
             *pIsEaten = FALSE;
             return KeyDownDispatchResult::Complete;
         }
+    }
+
+    // 和 OnTestKeyDown 同一条规则吃下「打开云剪贴板」；长按的重复不再发，面板只打开一次。
+    if (translatedWch == nullptr && prevalidatedKeyState == nullptr && _MatchCloudClipboardHotkey(wParam))
+    {
+        *pIsEaten = TRUE;
+        if (!IsAutoRepeat(lParam))
+        {
+            SendOpenCloudClipboardToServerViaNamedPipe();
+        }
+        if (deferredReplayToken != 0) _CompleteDeferredKeyReplay(deferredReplayToken);
+        return KeyDownDispatchResult::Complete;
     }
 
     _KEYSTROKE_STATE KeystrokeState = {};
@@ -4033,6 +4126,11 @@ void CMetasequoiaIME::_DispatchPreservedKey(_In_ ITfContext *pContext, REFGUID p
         isPrevalidated ? TRUE : FALSE,                  //
         _serverUnavailableFallbackActive ? FALSE : TRUE //
     );
+    // 中日英循环要换方案时，排在 OnPreservedKey 发出的 Shift（Server 清掉它那边的组字）之后、本地原样上屏之前发出。
+    if (const std::uint32_t cycleRequest = _pCompositionProcessorEngine->TakeTrilingualCycleRequest())
+    {
+        _SendTrilingualCycleRequest(cycleRequest);
+    }
 
     if (pNeedToggleIMEMode && expectedFocusGeneration == _deferredKeyFocusGeneration)
     {
@@ -4054,6 +4152,29 @@ void CMetasequoiaIME::_DispatchPreservedKey(_In_ ITfContext *pContext, REFGUID p
         _InvokeKeyHandler(pContext, code, wch, (DWORD)0, KeystrokeState, FANY_IME_NO_REQUEST_ID, {}, 0, 0, 0,
                           deferredReplayToken);
     }
+}
+
+// 和 Ctrl+Shift+J 一样作为不读回复的 KeyEvent 发出（修饰键固定 Ctrl+Shift，见 FanyImeProtocol::IsTrilingualCycleRequest），Server 在工作线程上写偏好。协商到 OrderedPreferences 时开偏好屏障，后续按键等新方案应用之后再处理。投递失败不重发：含糊的投递在重连后再发一次可能换两次方案，这一次只换了中英开关，再按一下就能补上。
+void CMetasequoiaIME::_SendTrilingualCycleRequest(std::uint32_t keycode)
+{
+    WriteDataToNamedPipe(keycode, L'\0', 0b011u, nullptr, 0, L"", 0b000111);
+    const bool ordered = SupportsOrderedPreferences();
+    if (ordered)
+    {
+        _preferenceBarrier.begin(_expectedWorkerFocusToken.load(std::memory_order_acquire));
+        _preferenceTransitionStarted = GetTickCount64();
+        SetTimer(_msgWndHandle, TIMER_PREFERENCE_TRANSITION, 10, nullptr);
+    }
+    uint64_t requestId = FANY_IME_NO_REQUEST_ID;
+    const KeyEventSendResult sendResult = SendKeyEventToUIProcess(&requestId);
+    if (ordered)
+    {
+        if (sendResult == KeyEventSendResult::Sent)
+            _preferenceBarrier.sent(requestId);
+        else
+            MarkNamedpipeSessionDirtyForOwner(this);
+    }
+    ClearNamedpipeDataIfExists();
 }
 
 //+---------------------------------------------------------------------------

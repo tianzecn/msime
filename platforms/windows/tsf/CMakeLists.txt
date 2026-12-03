@@ -253,6 +253,15 @@ else()
   target_compile_options(msime-tsf-candidate-focus-policy-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 endif()
 add_test(NAME msime-tsf-candidate-focus-policy COMMAND msime-tsf-candidate-focus-policy-test)
+# 候选锚点：量不到组字范围时保留、找退路还是收起，以及退路的先后。
+add_executable(msime-tsf-candidate-anchor-policy-test tests/input/candidate_anchor_policy.cpp)
+target_compile_features(msime-tsf-candidate-anchor-policy-test PRIVATE cxx_std_17)
+if(MSVC)
+  target_compile_options(msime-tsf-candidate-anchor-policy-test PRIVATE /UNDEBUG /W4 /WX /utf-8)
+else()
+  target_compile_options(msime-tsf-candidate-anchor-policy-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+endif()
+add_test(NAME msime-tsf-candidate-anchor-policy COMMAND msime-tsf-candidate-anchor-policy-test)
 add_executable(msime-tsf-korean-key-test tests/input/korean_key.cpp)
 target_compile_features(msime-tsf-korean-key-test PRIVATE cxx_std_17)
 target_include_directories(msime-tsf-korean-key-test PRIVATE ../../../crates/host-api/include)
@@ -297,6 +306,15 @@ else()
   target_compile_options(msime-tsf-fullwidth-chord-policy-test PRIVATE -Wall -Wextra -Werror)
 endif()
 add_test(NAME msime-tsf-fullwidth-chord-policy COMMAND msime-tsf-fullwidth-chord-policy-test)
+# 打开云剪贴板的快捷键（#11677）：主键和修饰键精确相等、协商到 CloudClipboardShortcut、键盘没停用时才吃。
+add_executable(msime-tsf-cloud-clipboard-hotkey-policy-test tests/input/cloud_clipboard_hotkey_policy.cpp)
+target_compile_features(msime-tsf-cloud-clipboard-hotkey-policy-test PRIVATE cxx_std_17)
+if(MSVC)
+  target_compile_options(msime-tsf-cloud-clipboard-hotkey-policy-test PRIVATE /W4 /WX /utf-8)
+else()
+  target_compile_options(msime-tsf-cloud-clipboard-hotkey-policy-test PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME msime-tsf-cloud-clipboard-hotkey-policy COMMAND msime-tsf-cloud-clipboard-hotkey-policy-test)
 # 候选列表开着时哪些键带 CandidateActive 发给 Server：释义列、Ctrl+Enter 和释义页认的键，不含裸回车、以词定字和恢复上一段的键。
 add_executable(msime-tsf-candidate-active-key-policy-test tests/input/candidate_active_key_policy.cpp)
 target_compile_features(msime-tsf-candidate-active-key-policy-test PRIVATE cxx_std_17)
@@ -359,6 +377,15 @@ else()
   target_compile_options(msime-tsf-japanese-toggle-test PRIVATE -Wall -Wextra -Werror)
 endif()
 add_test(NAME msime-tsf-japanese-toggle COMMAND msime-tsf-japanese-toggle-test ${CMAKE_CURRENT_SOURCE_DIR})
+# 中日英循环切换：TSF 和 Server 里的接线检查源码，翻译层和写回规则另有可执行的测试。
+add_executable(msime-tsf-trilingual-cycle-test tests/input/trilingual_cycle.cpp)
+target_compile_features(msime-tsf-trilingual-cycle-test PRIVATE cxx_std_17)
+if(MSVC)
+  target_compile_options(msime-tsf-trilingual-cycle-test PRIVATE /W4 /WX /utf-8)
+else()
+  target_compile_options(msime-tsf-trilingual-cycle-test PRIVATE -Wall -Wextra -Werror)
+endif()
+add_test(NAME msime-tsf-trilingual-cycle COMMAND msime-tsf-trilingual-cycle-test ${CMAKE_CURRENT_SOURCE_DIR})
 add_executable(msime-tsf-smart-punctuation-focus-wiring-test tests/input/smart_punctuation_focus_wiring.cpp)
 target_compile_features(msime-tsf-smart-punctuation-focus-wiring-test PRIVATE cxx_std_17)
 add_test(NAME msime-tsf-smart-punctuation-focus-wiring COMMAND msime-tsf-smart-punctuation-focus-wiring-test ${CMAKE_CURRENT_SOURCE_DIR})
@@ -437,7 +464,7 @@ add_library(msime-tsf SHARED
   IPC/Ipc.cpp IPC/PassthroughStatisticsQueue.cpp IPC/KeyPressStatisticsQueue.cpp
   IPC/PassthroughKeySoundQueue.cpp
   Key/KeyEventSink.cpp Key/KeyHandler.cpp Key/KeyHandlerEditSession.cpp
-  Key/KeyStateCategory.cpp
+  Key/KeyStateCategory.cpp Key/SelectionWordShortcut.cpp
   LanguageBar/LanguageBar.cpp
   Register/Register.cpp Register/RegKey.cpp
   Tf/TfInputProcessorProfile.cpp Tf/TfTextLayoutSink.cpp

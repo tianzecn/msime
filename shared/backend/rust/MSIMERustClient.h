@@ -39,6 +39,12 @@ typedef struct msime_rust_client {
   msime_rust_client_json_entry account_settings_apply;
   msime_rust_client_json_entry account_ios_settings_export;
   msime_rust_client_json_entry account_ios_settings_apply;
+  /* 原生设置页（shared/settings-ui）的三个入口，追加在表尾：读偏好快照（`msime_client_preferences_load_json`）、按修订号写字段级补丁（`msime_client_preferences_patch`）、各行的显示与可用规则（`msime_client_settings_controls`）。请求和响应见 msime_client.h。 */
+  msime_rust_client_json_entry preferences_load;
+  msime_rust_client_json_entry preferences_patch;
+  msime_rust_client_json_entry settings_controls;
+  /* 原生设置页录快捷键时的试写（`msime_client_check_toggle_hotkey`），追加在表尾：按共享偏好的语法、规范化和冲突表检查一个组合键，不写文档。 */
+  msime_rust_client_json_entry check_toggle_hotkey;
 } msime_rust_client;
 
 /* 用本进程链进来的 msime_client_* 填一张完整的表。只在链接了 Rust 宿主库的代码里调用：macOS 输入法的 input_method_main.mm，以及 iOS App 和测试（Swift 经 CMSIMEClient 调这个内联函数）。macOS 的后端 dylib 和 shared/backend 的 swift test 没有这些符号，不能调用它。 */
@@ -68,6 +74,10 @@ static inline msime_rust_client msime_rust_client_linked(void) {
       msime_client_account_settings_apply,
       msime_client_account_ios_settings_export,
       msime_client_account_ios_settings_apply,
+      msime_client_preferences_load_json,
+      msime_client_preferences_patch,
+      msime_client_settings_controls,
+      msime_client_check_toggle_hotkey,
   };
   return table;
 }

@@ -70,6 +70,11 @@ impl CandidateSource {
         self == Self::CloudPending
     }
 
+    /// 宿主不画的占位席位：云候选的占位行（固定云候选位置用的「☁」）和已退役的 AI 占位行。桌面端和移动端画候选、编号时都跳过它们，见 `SelectionFact::visible_position`。
+    pub fn is_placeholder_seat(self) -> bool {
+        matches!(self, Self::AiPending | Self::CloudPending)
+    }
+
     /// AI 行：AI 候选和已退役的占位行。
     pub fn holds_ai_seat(self) -> bool {
         matches!(self, Self::AiSuggestion | Self::AiPending)
@@ -892,8 +897,9 @@ pub mod fuzzy_rule {
     pub const IN_ING: u32 = 1 << 8;
     pub const IAN_IANG: u32 = 1 << 9;
     pub const UAN_UANG: u32 = 1 << 10;
+    pub const UN_ONG: u32 = 1 << 11;
     /// Every defined rule; the host masks its preference with this.
-    pub const ALL: u32 = 0x7ff;
+    pub const ALL: u32 = 0xfff;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1051,8 +1057,7 @@ pub struct QueryRequest {
     /// Lowercased, apostrophes kept.
     pub raw_input: String,
     pub raw_input_with_cases: String,
-    /// 输入串里带辅助码段（'`' 句中、'|' 末尾）时，`raw_input` / `raw_input_with_cases` 是每段换成
-    /// `'`（末尾的末尾段去掉）的去段串，原串（用户敲的原样）在这里。没有段时为空。
+    /// 输入串里带辅助码段（双拼 '`' 句中、'|' 末尾）时，`raw_input` / `raw_input_with_cases` 是每段换成 `'`（末尾的末尾段去掉）的去段串，原串（用户敲的原样）在这里。全拼的部件辅助段（反引号起到末尾）同样只留在这里，去段串是反引号前的拼音。没有段时为空。
     pub raw_input_with_helpcode_marks: String,
     /// 句中辅助码约束；段敲进串里就带着，是否参与筛查看 `shuangpin_helpcode_modes.mid_sentence`。
     pub syllable_helpcodes: Vec<SyllableHelpcode>,
@@ -1074,6 +1079,10 @@ pub struct QueryRequest {
     pub enable_quanpin_helpcode: bool,
     /// 一码辅助码是否严格排除未命中的候选；默认关闭以保持历史排序。
     pub strict_quanpin_helpcode: bool,
+    /// 辅助码命中时原首选是否退到命中组末尾；默认关闭，筛选和重排保持原有相对顺序。全拼和双拼共用，取当前方案那一族的偏好。
+    pub helpcode_demote_first: bool,
+    /// 全拼的部件辅助段：输入串里反引号后面的部件全拼（小写，`'` 原样保留），候选按 [`crate::local::chaizi::component_filter`] 筛。反引号和这一段不进 `raw_input` 及其派生字段，原串在 `raw_input_with_helpcode_marks`；会话没打开 `SessionOptions::component_filter_backtick` 时为空。
+    pub component_filter_parts: String,
     /// 会话的「拼音纠错」开关。名字带 quanpin 是历史原因：双拼也按它决定是否给纠错整句。
     pub enable_quanpin_autocorrect_transposition: bool,
     pub enable_quanpin_autocorrect_neighbor: bool,
@@ -1497,6 +1506,8 @@ pub struct QuickPhraseEntry {
     pub key: String,
     /// 上屏的文本。
     pub text: String,
+    /// 普通候选中的一基位置；K 模式不采用此字段。
+    pub position: Option<u8>,
 }
 
 /// One name or place of the host's mention list (`@` mode).
@@ -1569,6 +1580,29 @@ pub struct WubiInputOptions {
     ///
     /// 与混输无关：混输里 `z` 是普通拼音字母，这里它是未知码位。两者都关时 `z` 不进码。
     pub z_wildcard: bool,
+    /// 五笔自造词落库时的初始权重档（`input.wubi_phrase_placement`）：`Bottom` 沉底（默认，同码
+    /// 已有行最小权重 −1，clamp 到 0..=9）、`Top` 置顶（同码已有行最大权重 + 1，各表独立算；之后照常参与调频，不是永远浮顶）。
+    pub wubi_phrase_placement: WubiPhrasePlacement,
+}
+
+/// 五笔自造词落库时的初始权重档；缺省 `Bottom`（现状语义）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WubiPhrasePlacement {
+    /// 沉底：同码已有行最小权重 −1，clamp 到 0..=9。
+    #[default]
+    Bottom,
+    /// 置顶：同码已有行最大权重 + 1（各表独立算），只管入库这一次，之后照常参与调频。
+    Top,
+}
+
+impl WubiPhrasePlacement {
+    /// `EngineOptions::wubi_phrase_placement` 的编码；不认识的值回退默认（`Bottom`）。
+    pub fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Top,
+            _ => Self::Bottom,
+        }
+    }
 }
 
 /// 在线请求的输入语义；缺省沿用原有的拼音及方案转换路径。
@@ -1617,6 +1651,24 @@ pub struct PluginCommandQuery {
     pub trigger: String,
     /// 触发词后面的小写字母，可以为空（`/uuid`）。
     pub argument: String,
+}
+
+/// 内置剪贴板 `/` 指令要宿主去查历史的那一次：`/` 模式里输入以 `jtb` 或 `clip` 开头、这份预编辑串还没有缓存时产生。宿主在本地历史中筛选并格式化预览后，通过 `Session::apply_clipboard_command_rows` 交回。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClipboardCommandQuery {
+    pub session_id: u64,
+    /// 整段本地预编辑串，含开头的 `/`。
+    pub preedit: String,
+    pub trigger: String,
+    /// 触发词后面的小写字母筛选关键字，可以为空（`/jtb`、`/clip`）。
+    pub argument: String,
+}
+
+/// 宿主交回的一条剪贴板指令候选：候选窗展示单行截断的 `preview`，选中上屏时输出完整原文 `commit`。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClipboardCommandRow {
+    pub preview: String,
+    pub commit: String,
 }
 
 /// Which dictionary a personal entry or journal row belongs to. The ordinal is the host ABI value.

@@ -522,15 +522,18 @@ std::optional<PendingReply> ReplyComposer::toggle_character_set(
 }
 std::optional<PendingReply> ReplyComposer::toggle_japanese(
     ServerSession &session, const FanyImeNamedpipeData &packet,
-    uint64_t epoch, bool enabled, const std::function<bool()> &persist) {
+    uint64_t epoch, bool enabled, const std::function<bool()> &persist,
+    bool follows_input_mode) {
   if (pending_ || packet.client_id != client_ || epoch != epoch_ ||
       packet.event_type != FanyImePipeEventType::KeyEvent ||
       !packet.request_id || packet.request_id == FANY_IME_NO_REQUEST_ID)
     throw std::logic_error("Invalid Windows Japanese toggle route");
   armed_gloss_column_ = 0;
   const auto view = session.view();
-  if (enabled && session.input_enabled() &&
-      !view.value("dedicated_english", false) && persist)
+  if (enabled &&
+      (!follows_input_mode || (session.input_enabled() &&
+                               !view.value("dedicated_english", false))) &&
+      persist)
     (void)persist();
   traditional_output_ = traditional_projection(session);
   KeyResult result{client_, epoch_, packet.request_id, false,
@@ -1265,9 +1268,8 @@ std::optional<PendingReply> ReplyComposer::configured_key(
       (runtime_phrase_ && !current.value("phrase_prefix", std::string{}).empty());
   // Checked first: the numpad decimal is also on the candidate punctuation list, where it would be translated to '。'.
   if ((composing && literal_candidate_punctuation(packet)) ||
-      candidate_punctuation(packet, bindings, view_scheme(current) == scheme::Japanese,
-                            !scheme::UsesChinesePunctuation(view_scheme(current)) ||
-                                scheme::OpensCandidateList(view_scheme(current))))
+      candidate_punctuation(packet, bindings, view_scheme(current),
+                            !current.at("candidates").empty()))
     return dispatch(session, packet, epoch, ReplyPath::Punctuation,
                     (packet.modifiers_down & FanyImePipeFlags::UiLess) != 0);
   if (!composing)

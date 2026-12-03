@@ -620,6 +620,54 @@ void session_pump_tests(const std::string &options) {
     require(persist_calls == (enabled ? 2u : 0u));
     queue.stop();
   }
+  for (bool enabled : {false, true}) {
+    // 中日英循环的换方案请求走同一条路：开关关着时不调用 persist，开着时按 keycode 带上方向，Ctrl+Shift+J 的 persist 不被叫到；两种情况都回不带帧的 NoReply。
+    auto configured = nlohmann::json::parse(options);
+    configured["preferences"]["keybindings"]["trilingual_cycle"] = enabled;
+    FocusGate gate;
+    InputQueue queue(gate, 2, 8, configured.dump());
+    FixtureTransport transport;
+    transport.packets.resize(3);
+    transport.packets[1].keycode = FanyImeProtocol::TrilingualCycleToJapanese;
+    transport.packets[1].wch = 0;
+    transport.packets[1].modifiers_down = 0b11;
+    transport.packets[1].request_id = 2;
+    transport.packets[2] = transport.packets[1];
+    transport.packets[2].keycode = FanyImeProtocol::TrilingualCycleToChinese;
+    transport.packets[2].request_id = 3;
+    std::vector<bool> directions;
+    size_t japanese_toggles = 0, cycle_deliveries = 0;
+    const auto production = production_key_handler(
+        {},
+        [&] {
+          ++japanese_toggles;
+          return true;
+        },
+        [&](bool toward_japanese) {
+          directions.push_back(toward_japanese);
+          return true;
+        });
+    SessionPump::Presentation presentation;
+    presentation.delivered = [&](const FocusLease &, const PendingReply &reply,
+                                 const FanyImeNamedpipeData &packet) {
+      require(FanyImeProtocol::IsTrilingualCycleRequest(packet.keycode,
+                                                        packet.modifiers_down));
+      ++cycle_deliveries;
+      require(!reply.encoded);
+    };
+    SessionPump pump(
+        transport, queue, gate,
+        [&](InputState &state, const FocusLease &lease,
+            const FanyImeNamedpipeData &packet) {
+          return production(state, lease, packet);
+        },
+        [](const FocusRoute &, const FanyImeNamedpipeData &) { return true; },
+        presentation);
+    require(pump.run(transport.ticket) == PumpResult::Disconnected);
+    require(cycle_deliveries == 2 && japanese_toggles == 0);
+    require(directions == (enabled ? std::vector<bool>{true, false} : std::vector<bool>{}));
+    queue.stop();
+  }
   {
     FocusGate gate;
     InputQueue queue(gate, 2, 8, options);
@@ -1187,6 +1235,40 @@ void session_pump_tests(const std::string &options) {
           return true;
         });
     require(pump.run(transport.ticket) == PumpResult::Disconnected && keys == 6 && committed);
+    queue.stop();
+  }
+  for (const bool negotiated : {true, false}) {
+    // 打开云剪贴板（#11677）：激活之前收到的不算，持有焦点之后收到的打开一次；没协商到 CloudClipboardShortcut 的连接一次都不打开。都不交给事件处理器，不断开连接，后面的按键照常处理。
+    FocusGate gate;
+    InputQueue queue(gate, 2, 8, options);
+    FixtureTransport transport;
+    if (negotiated) transport.ticket.capabilities = FanyImeProtocol::CloudClipboardShortcut;
+    auto open = transport.packets.front();
+    open.event_type = FanyImePipeEventType::OpenCloudClipboard;
+    open.request_id = 0;
+    transport.packets.insert(transport.packets.begin(), open);
+    transport.packets.insert(transport.packets.begin() + 3, open);
+    size_t keys = 0;
+    size_t opened = 0;
+    SessionPump::Presentation presentation;
+    presentation.open_cloud_clipboard = [&](const FocusLease &lease) {
+      require(lease.transport.client == transport.ticket.client);
+      ++opened;
+    };
+    SessionPump pump(
+        transport, queue, gate,
+        [&](InputState &state, const FocusLease &lease,
+            const FanyImeNamedpipeData &packet) {
+          ++keys;
+          return state.configured_key(lease, packet, TsfPreeditStyle::Pinyin, {});
+        },
+        [&](const FocusRoute &, const FanyImeNamedpipeData &packet) {
+          require(packet.event_type != FanyImePipeEventType::OpenCloudClipboard);
+          return true;
+        },
+        presentation);
+    require(pump.run(transport.ticket) == PumpResult::Disconnected && keys == 6);
+    require(opened == (negotiated ? 1u : 0u));
     queue.stop();
   }
   for (auto event : {FanyImePipeEventType::StatusSnapshot,

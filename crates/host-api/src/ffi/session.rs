@@ -28,7 +28,15 @@ pub(crate) enum SessionUse {
 }
 
 /// `msime_client_create` 的本体，返回新会话的 view。
+///
+/// 经 C ABI 进来时 `response` 已经保证了足够的栈（见 `on_host_stack`）；这里再守一次，是给不经 C ABI、在本进程里直接建会话的调用方（`candidate_preview`）。已经够用时只多一次剩余栈的比较。
 pub(crate) fn create_session(bytes: &[u8], usage: SessionUse) -> Result<Value, String> {
+    on_host_stack(|| build_session(bytes, usage))
+}
+
+/// 建会话的实体。`#[inline(never)]` 要留着：这个栈帧本身就是那条一百多 KiB 的构造链，内联进 `create_session` 就等于在宿主栈上展开，切栈就白做了。
+#[inline(never)]
+fn build_session(bytes: &[u8], usage: SessionUse) -> Result<Value, String> {
     let options = serde_json::from_slice(bytes)
         .ok()
         .and_then(HostOptions::from_document)
@@ -81,6 +89,10 @@ pub(crate) fn create_session(bytes: &[u8], usage: SessionUse) -> Result<Value, S
     // 对共享状态目录没有写权限的宿主（iOS 键盘没有完全访问，#10945）：学到的东西写不进去，不学；租约只读打开已有的锁文件。
     let read_only_state = options.read_only_state == Some(true);
     let statistics_recorded_elsewhere = statistics_recorded_elsewhere || read_only_state;
+    let clipboard_path = crate::clipboard_command::resolve_clipboard_path(
+        options.clipboard_history_path.as_deref(),
+        state_root.as_deref(),
+    );
     let mut options = options.into_engine_options();
     if read_only_state {
         options.learning = false;
@@ -163,7 +175,18 @@ pub(crate) fn create_session(bytes: &[u8], usage: SessionUse) -> Result<Value, S
         applied.traditional_chinese_output,
         applied.traditional_chinese_variant,
     );
-    // 开关开着时逐键重排器在后台挂，挂好后由 `apply_pending` 在输入空闲时换上，见 `HostSession::keyboard_reranker_loading`；关着时照旧当场放开。
+    let clipboard_command = std::rc::Rc::new(std::cell::RefCell::new(
+        crate::clipboard_command::ClipboardCommandState::new(
+            clipboard_path,
+            applied.clipboard_history,
+            applied.clipboard_history_limit,
+            usage == SessionUse::Preview,
+        ),
+    ));
+    runtime.set_clipboard_command_provider(Some(Box::new(
+        crate::clipboard_command::HostClipboardProvider::new(clipboard_command.clone()),
+    )));
+    // 开关开着时逐键重排器在后台挂（缓存已热时直接填入槽中，不起线程），挂好后由 `apply_pending` 在输入空闲时换上，见 `HostSession::keyboard_reranker_loading`；允许挂模型的输入会话关着开关时当场放开进程缓存，预览会话（`SessionUse::Preview`）和镜像会话（`!keyboard_reranker_allowed`）只清掉本会话的打分器，不卸载其他输入会话正在共用的模型。
     let keyboard_reranker_loading = if keyboard_reranker_allowed
         && keyboard_reranker_enabled(&applied.sentence_association, edition)
     {
@@ -176,7 +199,7 @@ pub(crate) fn create_session(bytes: &[u8], usage: SessionUse) -> Result<Value, S
             sentence_model_path.as_deref(),
             pause_rerank,
         ))
-    } else {
+    } else if usage == SessionUse::Input && keyboard_reranker_allowed {
         runtime.set_candidate_scorer(keyboard_reranker(
             false,
             &options.resources,
@@ -186,6 +209,9 @@ pub(crate) fn create_session(bytes: &[u8], usage: SessionUse) -> Result<Value, S
             state_root.as_deref(),
             sentence_model_path.as_deref(),
         ));
+        None
+    } else {
+        runtime.set_candidate_scorer(None);
         None
     };
     let keyboard_reranker_source = crate::ffi::onnx_rerank_source(
@@ -273,6 +299,7 @@ pub(crate) fn create_session(bytes: &[u8], usage: SessionUse) -> Result<Value, S
                 settled_model_attached,
                 settled_model_loading: None,
                 lifecycle: None,
+                clipboard_command,
                 read_only_state,
                 _dictionary_access: dictionary_access,
                 _generation_lease: generation_lease,
@@ -414,6 +441,7 @@ pub(crate) fn focus_session(handle: u64, focused: bool) -> Result<Value, String>
             // The settings page may have imported the pack in use again, or removed it, since this session last looked.
             session.sound.restamp();
         }
+        session.clipboard_command.borrow_mut().focus(focused);
         let result = session.runtime.focus(focused).map_err(|e| e.to_string());
         // 失焦先取消组字再刷新，刷新失败时组字已经没了：照样发 end、hidden 和 focus_out。
         let result = session.lifecycle_on_error(pending, result)?;

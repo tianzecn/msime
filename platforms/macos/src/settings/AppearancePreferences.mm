@@ -364,6 +364,7 @@ static NSArray<NSArray<NSString *> *> *FuzzyPinyinRuleControls() {
         @[@"n-l", @"n / l"], @[@"f-h", @"f / h"], @[@"r-l", @"r / l"],
         @[@"an-ang", @"an / ang"], @[@"en-eng", @"en / eng"], @[@"in-ing", @"in / ing"],
         @[@"ian-iang", @"ian / iang"], @[@"uan-uang", @"uan / uang"],
+        @[@"un-ong", @"un / ong"],
     ];
 }
 static BOOL ValidFuzzyPinyinRules(id value) {
@@ -1105,6 +1106,8 @@ static NSArray<NSString *> *PinyinSpellings(NSString *text) {
     NSNumber *_sharedInputModeShortcut;
     NSNumber *_sharedShiftTapShortcut;
     BOOL _sharedShiftTapRequiresEditable;
+    BOOL _sharedShiftTapUppercaseEnglish;
+    BOOL _sharedSymbolPanelLeftOptionHold;
     NSNumber *_sharedControlTapShortcut;
     NSNumber *_sharedCapsLockTapShortcut;
     NSNumber *_sharedTrilingualCycle;
@@ -1120,6 +1123,8 @@ static NSArray<NSString *> *PinyinSpellings(NSString *text) {
     msime::mac::ToggleChord _punctuationToggleChord;
     msime::mac::ToggleChord _voiceInputToggleChord;
     msime::mac::ToggleChord _quickPhraseToggleChord;
+    msime::mac::ToggleChord _addSelectedWordToggleChord;
+    msime::mac::ToggleChord _cloudClipboardToggleChord;
     NSString *_sharedQuickPhraseHotkey;
     NSDictionary *_quickPhraseKeybindings;
     MSIMEQuickPhraseHotkeyControl *_quickPhraseHotkeyControl;
@@ -1360,6 +1365,8 @@ static NSArray<NSString *> *PinyinSpellings(NSString *text) {
         _fullWidthToggleChord = msime::mac::FactoryFullWidthToggleChord();
         _punctuationToggleChord = msime::mac::FactoryPunctuationToggleChord();
         _voiceInputToggleChord = msime::mac::UnboundToggleChord();
+        _addSelectedWordToggleChord = msime::mac::UnboundToggleChord();
+        _cloudClipboardToggleChord = msime::mac::UnboundToggleChord();
         _quickPhraseToggleChord = MSIMEDecodeToggleChord(MSIMEToggleHotkeyChords(@{@"enter_quick_phrase": self.quickPhraseHotkey})[@"quick_phrase"]);
         [self reloadSkins];
     }
@@ -1375,6 +1382,8 @@ static NSArray<NSString *> *PinyinSpellings(NSString *text) {
         _fullWidthToggleChord = msime::mac::FactoryFullWidthToggleChord();
         _punctuationToggleChord = msime::mac::FactoryPunctuationToggleChord();
         _voiceInputToggleChord = msime::mac::UnboundToggleChord();
+        _addSelectedWordToggleChord = msime::mac::UnboundToggleChord();
+        _cloudClipboardToggleChord = msime::mac::UnboundToggleChord();
         [self reloadSkins];
     }
     return self;
@@ -1383,6 +1392,8 @@ static NSArray<NSString *> *PinyinSpellings(NSString *text) {
 - (msime::mac::ToggleChord)fullWidthToggleChord { return _fullWidthToggleChord; }
 - (msime::mac::ToggleChord)punctuationToggleChord { return _punctuationToggleChord; }
 - (msime::mac::ToggleChord)voiceInputToggleChord { return _voiceInputToggleChord; }
+- (msime::mac::ToggleChord)addSelectedWordToggleChord { return _addSelectedWordToggleChord; }
+- (msime::mac::ToggleChord)cloudClipboardToggleChord { return _cloudClipboardToggleChord; }
 - (NSURL *)skinsRoot { return _skinsRoot; }
 - (void)setTranslationPreferencesDirectory:(NSString *)directory {
     if ([_translationPreferencesDirectory isEqual:directory]) return;
@@ -2307,12 +2318,18 @@ static NSString *SkinFilesIdentity(const std::vector<std::string> &paths) {
     id keys = preferences[@"keybindings"];
     // 新开关没有旧版偏好回退；移除字段也应恢复默认关闭。
     _sharedShiftTapRequiresEditable = NO;
+    _sharedShiftTapUppercaseEnglish = NO;
+    _sharedSymbolPanelLeftOptionHold = NO;
     if ([keys isKindOfClass:NSDictionary.class]) {
         // 中日英循环切换：缺键读作关，和共享偏好的默认值（对齐旧版 Windows 出厂值）一致。
         id cycle = keys[@"trilingual_cycle"];
         if (LocalModeBoolean(cycle)) _sharedTrilingualCycle = cycle;
         id editable = keys[@"switch_language_shift_requires_editable"];
         if (LocalModeBoolean(editable)) _sharedShiftTapRequiresEditable = [editable boolValue];
+        id uppercase = keys[@"shift_tap_uppercase_english"];
+        if (LocalModeBoolean(uppercase)) _sharedShiftTapUppercaseEnglish = [uppercase boolValue];
+        id symbolPanelHold = keys[@"symbol_panel_left_option_hold"];
+        if (LocalModeBoolean(symbolPanelHold)) _sharedSymbolPanelLeftOptionHold = [symbolPanelHold boolValue];
         id shift = keys[@"switch_language_shift"];
         if (LocalModeBoolean(shift)) {
             // The shared Tauri setting reaches both native Shift routes.
@@ -2337,6 +2354,8 @@ static NSString *SkinFilesIdentity(const std::vector<std::string> &paths) {
         _punctuationToggleChord = MSIMEDecodeToggleChord(chords[@"punctuation"]);
         _voiceInputToggleChord = MSIMEDecodeToggleChord(chords[@"voice_input"]);
         _quickPhraseToggleChord = MSIMEDecodeToggleChord(chords[@"quick_phrase"]);
+        _addSelectedWordToggleChord = MSIMEDecodeToggleChord(chords[@"add_selected_word"]);
+        _cloudClipboardToggleChord = MSIMEDecodeToggleChord(chords[@"cloud_clipboard"]);
         _quickPhraseKeybindings = [keys isKindOfClass:NSDictionary.class] ? [keys copy] : @{};
         _sharedQuickPhraseHotkey = [_quickPhraseKeybindings[@"enter_quick_phrase"] isKindOfClass:NSString.class] ? _quickPhraseKeybindings[@"enter_quick_phrase"] : @"";
         _quickPhraseHotkeyControl.recorder.binding = self.quickPhraseHotkey;
@@ -2793,6 +2812,8 @@ static NSString *SkinFilesIdentity(const std::vector<std::string> &paths) {
     return [_defaults objectForKey:ShiftTapShortcutKey] == nil || [_defaults boolForKey:ShiftTapShortcutKey];
 }
 - (BOOL)shiftTapRequiresEditable { return _sharedShiftTapRequiresEditable; }
+- (BOOL)shiftTapUppercaseEnglish { return _sharedShiftTapUppercaseEnglish; }
+- (BOOL)symbolPanelLeftOptionHold { return _sharedSymbolPanelLeftOptionHold; }
 - (void)setShiftTapShortcut:(BOOL)value {
     _sharedInputModeShortcut = nil;
     _sharedShiftTapShortcut = nil;

@@ -126,11 +126,74 @@ fn settling_decodes_again_with_the_model_and_moves_to_a_new_generation() {
     assert_eq!(model.scored.lock().unwrap().len(), calls);
 }
 
+/// 不给束搜索打分、给每个候选同一个分的打分器：挂上去重解出的候选与不挂时一模一样。
+struct Flat;
+
+impl CandidateScorer for Flat {
+    fn context_length(&self) -> usize {
+        64
+    }
+
+    fn log_probabilities(&mut self, _context: &str, candidates: &[&str]) -> Vec<f32> {
+        vec![-5.0; candidates.len()]
+    }
+}
+
+/// 停顿重解没有改变候选时不推进代次（#11819）：宿主手上停顿前的身份照旧有效，选中的就是画出来的那个词。以前每一片都换代，安卓上与停顿发布重叠的点按 7/7 被当成过期丢掉。
+#[test]
+fn a_settle_that_changes_nothing_keeps_the_generation() {
+    let (_directory, mut runtime, _model) = runtime(Duration::ZERO);
+    runtime.set_deferred_scorer(Some(Box::new(Flat)));
+    type_tashuo(&mut runtime);
+    let shown = runtime.all_candidates();
+    let epoch = runtime.candidates_epoch();
+    assert_eq!(
+        runtime
+            .settle_deferred_scorer(Duration::from_secs(60))
+            .unwrap(),
+        DeferredSettle::Done { moved: false }
+    );
+    assert_eq!(runtime.generation(), shown.generation);
+    assert_eq!(runtime.candidates_epoch(), epoch);
+    let rows: Vec<String> = shown
+        .candidates
+        .iter()
+        .map(|row| row.text.clone())
+        .collect();
+    assert_eq!(texts(&mut runtime), rows);
+    let picked = runtime
+        .dispatch(Action::Select(shown.candidates[1].id))
+        .unwrap();
+    assert_eq!(
+        picked.commit.as_deref(),
+        Some(shown.candidates[1].text.as_str())
+    );
+}
+
+/// 候选变了照旧换代：停顿前的身份不能再选到新座位上。
+#[test]
+fn a_settle_that_reorders_rejects_identities_from_before() {
+    let (_directory, mut runtime, _model) = runtime(Duration::ZERO);
+    type_tashuo(&mut runtime);
+    let stale = runtime.all_candidates().candidates[0].id;
+    assert_eq!(
+        runtime
+            .settle_deferred_scorer(Duration::from_secs(60))
+            .unwrap(),
+        DeferredSettle::Done { moved: true }
+    );
+    assert!(matches!(
+        runtime.dispatch(Action::Select(stale)),
+        Err(RuntimeError::StaleCandidate)
+    ));
+}
+
 #[test]
 fn a_slice_that_runs_out_leaves_the_view_alone_and_the_next_one_carries_on() {
     let (_directory, mut runtime, model) = runtime(Duration::from_millis(5));
     type_tashuo(&mut runtime);
     let shown = texts(&mut runtime);
+    let generation = runtime.generation();
     let mut slices = 0;
     loop {
         slices += 1;
@@ -142,6 +205,8 @@ fn a_slice_that_runs_out_leaves_the_view_alone_and_the_next_one_carries_on() {
             DeferredSettle::Continue { moved } => {
                 assert!(!moved);
                 assert_eq!(texts(&mut runtime), shown);
+                // 没解完的片不改候选，也不推进代次：停顿前取到的身份照旧选得中（#11819）。
+                assert_eq!(runtime.generation(), generation);
             }
             DeferredSettle::Done { moved } => {
                 assert!(moved);
@@ -358,4 +423,123 @@ fn a_cloud_row_arriving_after_the_pause_joins_the_full_list() {
     assert!(shown.len() > words, "{shown:?}");
     // 打分器留在按键的位置上直到下一次派发，刷新照模型的顺序。
     assert_eq!(shown[0], NINTH, "{shown:?}");
+}
+
+/// 只给 `0` 号文字高分的逐键打分器，不给束搜索打分：九键不经 26 键的束搜索，模型的顺序来自 runtime 的重排。
+struct Prefers(&'static str);
+
+impl CandidateScorer for Prefers {
+    fn context_length(&self) -> usize {
+        64
+    }
+
+    fn log_probabilities(&mut self, _context: &str, candidates: &[&str]) -> Vec<f32> {
+        candidates
+            .iter()
+            .map(|text| if *text == self.0 { 0.0 } else { -20.0 })
+            .collect()
+    }
+}
+
+/// 停顿重解解完以后选读音（#11819 第 2 条）：选读音不改输入串，模型留在按键的位置上，选完照模型的顺序排。以前每次派发都先摘下模型，选完按没有模型的顺序排，首选从模型挑的词换回词频最高的那个，下一次停顿才又换回来。之后打字照旧摘下模型。
+#[test]
+fn choosing_a_nine_key_spelling_after_the_pause_keeps_the_model_order() {
+    const PREFERRED: &str = "她说";
+    let (_directory, mut runtime, _model) = runtime(Duration::ZERO);
+    runtime.set_deferred_scorer(Some(Box::new(Prefers(PREFERRED))));
+    runtime.set_nine_key_enabled(true).unwrap();
+    // ta 是 82，shuo 是 7486。
+    for value in b"827486" {
+        assert!(
+            runtime
+                .dispatch(Action::Character {
+                    value: *value,
+                    shift: false,
+                })
+                .unwrap()
+                .handled
+        );
+    }
+    let typed = texts(&mut runtime);
+    assert_ne!(typed[0], PREFERRED, "{typed:?}");
+    assert!(typed.iter().any(|text| text == PREFERRED), "{typed:?}");
+    assert_eq!(
+        runtime
+            .settle_deferred_scorer(Duration::from_secs(60))
+            .unwrap(),
+        DeferredSettle::Done { moved: true }
+    );
+    assert_eq!(first(&mut runtime), PREFERRED);
+    let view = runtime.view();
+    let index = view
+        .nine_key_spellings
+        .iter()
+        .position(|spelling| spelling == "ta")
+        .unwrap_or_else(|| panic!("{:?}", view.nine_key_spellings));
+    let chosen = runtime
+        .dispatch(Action::ChooseNineKeySpelling(NineKeySpellingId {
+            session: view.session,
+            generation: view.generation,
+            index,
+        }))
+        .unwrap();
+    assert!(chosen.handled && chosen.commit.is_none());
+    assert!(
+        chosen.view.preedit.starts_with("ta"),
+        "{}",
+        chosen.view.preedit
+    );
+    assert_eq!(chosen.view.candidates[0].text, PREFERRED);
+    // 模型已经排好：再停顿不用重解，也不换代。
+    let generation = runtime.generation();
+    assert_eq!(
+        runtime
+            .settle_deferred_scorer(Duration::from_secs(60))
+            .unwrap(),
+        DeferredSettle::Done { moved: false }
+    );
+    assert_eq!(runtime.generation(), generation);
+    assert_eq!(first(&mut runtime), PREFERRED);
+    // 打字照旧摘下模型：退格之后按没有模型的顺序排，模型还在延后的位置上，等下一次停顿。
+    runtime
+        .dispatch(Action::Command(Command::Backspace))
+        .unwrap();
+    assert!(runtime.has_deferred_scorer());
+    assert!(runtime.reranker.is_none());
+}
+
+/// 停顿重解解完以后移动高亮、翻页：模型留着，之后到的云候选照旧插进模型排好的列表（同 `a_cloud_row_arriving_after_the_pause_joins_the_full_list`）。以前移动高亮也摘下模型，云候选一到就按没有模型的顺序重排，`它朔` 从首选掉出去。
+#[test]
+fn moving_the_highlight_after_the_pause_keeps_the_model_order() {
+    let (_directory, mut runtime, model) = runtime(Duration::ZERO);
+    type_tashuo(&mut runtime);
+    runtime
+        .settle_deferred_scorer(Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(first(&mut runtime), NINTH);
+    for action in [
+        Action::NextCandidate,
+        Action::NextPage,
+        Action::PreviousPage,
+        Action::LastCandidate,
+        Action::FirstCandidate,
+        Action::NextCandidate,
+    ] {
+        runtime.dispatch(action).unwrap();
+        assert_eq!(first(&mut runtime), NINTH);
+    }
+    let query = runtime.online_query().unwrap().unwrap();
+    assert!(runtime.apply_online_candidate(&query, "云行", 0).unwrap());
+    let shown = texts(&mut runtime);
+    assert!(shown.iter().any(|text| text == "云行"), "{shown:?}");
+    assert_eq!(shown[0], NINTH, "{shown:?}");
+    // 打字照旧摘下模型。
+    let calls = model.scored.lock().unwrap().len();
+    runtime
+        .dispatch(Action::Character {
+            value: b'o',
+            shift: false,
+        })
+        .unwrap();
+    assert_eq!(model.scored.lock().unwrap().len(), calls);
 }

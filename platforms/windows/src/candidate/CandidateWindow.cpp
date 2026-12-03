@@ -915,14 +915,22 @@ void CandidateWindow::reposition() {
     return;
   }
   // Server 那边已经收起（候选窗关闭过）、焦点换到了别的客户端、改成了竖排，或这一页不能展开（释义页、只能用键盘选的列表）时收起；继续输入时保持展开。
+  // 刚点开「∨」时这一帧还是请求之前读的快照，expansion_open 仍是 false，要等 Server 认下这次展开，最多 candidate_expand_open_grace_millis。
+  const auto now = GetTickCount64();
+  const bool open_request_pending =
+      expand_open_requested_at_ &&
+      now - *expand_open_requested_at_ <= candidate_expand_open_grace_millis;
   if (candidate_expand_stale(
           expand_.expanded, value->expansion_open,
           expand_lease_ && expand_lease_->epoch == value->lease.epoch &&
               expand_lease_->token == value->lease.token &&
               same_ticket(expand_lease_->transport, value->lease.transport),
-          skin_metrics(*value).expand_panel)) {
+          skin_metrics(*value).expand_panel, open_request_pending)) {
     collapse_expansion();
     shown_.reset();
+  } else if (value->expansion_open) {
+    // Server 已经认下这次展开，之后的每一帧都以它的状态为准。
+    expand_open_requested_at_.reset();
   }
   if (finishing_animation_) {
     finishing_animation_ = false;
@@ -1130,6 +1138,7 @@ CandidateBounds CandidateWindow::card_bounds(const CandidatePresentation &value,
   const double scale = layout_scale(dpi);
   CandidateCardInput input;
   input.horizontal = horizontal_;
+  input.rows = candidate_row_layout(style_.item_padding_vertical, style_.item_spacing);
   input.preedit_visible = show_preedit_ && show_preedit_area_;
   input.font_size = font_size_;
   input.preedit_font_size = preedit_font_size_;
@@ -1179,7 +1188,7 @@ CandidateBounds CandidateWindow::card_bounds(const CandidatePresentation &value,
                              font_size_, preedit_font_size_, show_preedit_ && show_preedit_area_,
                              show_app_logo_ && show_preedit_area_,
                              input.page_width > 0.0 && show_preedit_area_, input.skin, input.number_width,
-                             input.line_height, input.hint_width > 0.0)))
+                             input.line_height, input.hint_width > 0.0, input.rows)))
           : CandidateCanvasEdges{};
   input.canvas_extra_width = canvas_offset_.left + canvas_offset_.right;
   // 卷轴展开：展开着时卡片按网格变宽变高；后续候选还没到时沿用上一帧的高度。
@@ -1526,7 +1535,8 @@ void CandidateWindow::paint() {
       font_size_, preedit_font_size_, show_preedit_ && show_preedit_area_,
       show_app_logo_ && show_preedit_area_, !label.empty() && show_preedit_area_, skin,
       number_label_width(value->candidates.size(), skin), candidate_line_height(*value),
-      hint_width > 0.0);
+      hint_width > 0.0,
+      candidate_row_layout(style_.item_padding_vertical, style_.item_spacing));
   // 卡片按窗口客户区排，和 card_bounds 定的窗口尺寸一致。渲染目标比窗口大（合成交换链按 64 像素分档、只增不减），按它的 GetSize() 排会把卡片右边和下边画到窗口外面裁掉。
   const auto size = device_.GetClientSize();
   // 卡片的宽高从客户区像素算：扣掉 card_bounds 留的整像素阴影边距，用同一个 scale 换回 DIP，再扣 canvas 的内边距，全程 double。不走上面 float 的 GetClientSize：它和没取整的 DIP 边距相减，绘制时的卡片会比量出来的窄零点几 DIP，横排的最后一个候选折到第二行、画到卡片外面（#10856）。
@@ -2521,6 +2531,7 @@ void CandidateWindow::toggle_expansion() {
     candidate_expand_open(expand_);
     expand_lease_ = painted_->lease;
     expand_viewport_ = 0.0;
+    expand_open_requested_at_ = GetTickCount64();
     if (expansion_)
       expansion_(painted_->lease, true);
   }
@@ -2570,6 +2581,7 @@ void CandidateWindow::collapse_expansion() {
   candidate_expand_collapse(expand_);
   expand_lease_.reset();
   expand_viewport_ = 0.0;
+  expand_open_requested_at_.reset();
   if (expansion_ && lease)
     expansion_(*lease, false);
 }

@@ -90,6 +90,7 @@ import {
 import { EighteenKeySwipePolicy } from './input/EighteenKeySwipePolicy';
 import { LayerCharacterRoute, LayerKey, LayerKeyKind, NumberSymbolLayout } from './input/NumberSymbolLayout';
 import { ChineseSymbolFaces } from './input/ChineseSymbolFaces';
+import { JapaneseSymbolFaces } from './input/JapaneseSymbolFaces';
 import {
   NineKeyPanelBackspace, NineKeyPanelMode, NineKeyPanelPolicy, NineKeyStroke
 } from './input/NineKeyPanelPolicy';
@@ -603,6 +604,8 @@ struct KeyboardView {
   /** View 的 `punctuation_marks` 顿号开关：顿号键面跟它画。 */
   @State enumerationCommaBackslash: boolean = true;
   @State enumerationCommaSlash: boolean = false;
+  /** View 的 `punctuation_marks` 里保留英文的键：这些键画 ASCII 面。 */
+  @State preserveEnglish: string = '';
   /** Fullwidth ASCII, mirrored from the session for the panel's 全 tile. */
   @State fullWidth: boolean = false;
   /** Candidate translations, mirrored from the session for the panel's 译 tile and the strip's 译 pill. */
@@ -845,7 +848,8 @@ struct KeyboardView {
   private readonly keyPressedBrightness: number = KeyboardFormFactor.isDesktop() ? 1 : KEY_PRESSED_BRIGHTNESS;
   private readonly keyPressedScale: number = KeyboardFormFactor.isDesktop() ? 1 : KEY_PRESSED_SCALE;
   private readonly letterCase: EnglishLetterCaseState = new EnglishLetterCaseState();
-  private settings: KeyboardPreferences = KeyboardSession.shared.preferences();
+  // 候选图片、画布和布局直接读取该快照，替换快照必须使对应 ArkUI 节点失效并重新计算。
+  @State private settings: KeyboardPreferences = KeyboardSession.shared.preferences();
   private readonly cursorDrag: SpaceCursorMovement = new SpaceCursorMovement();
   /** 空格键的长按语音、拖动移光标与普通空格之间的判定。 */
   private readonly spaceGesture: SpaceVoiceGesture = new SpaceVoiceGesture();
@@ -951,7 +955,7 @@ struct KeyboardView {
     keyPopup: (): boolean => this.feedback.keyPopup,
     keyFace: (key: FourteenKey): string => this.compactKeyFace(key),
     hintFace: (key: FourteenKey, eighteen: boolean): string | null => GridLetterHintTable.face(key.letters,
-      eighteen, !this.english, this.cornerQuotes, this.hollowBrackets),
+      eighteen, !this.english, this.cornerQuotes, this.hollowBrackets, this.preserveEnglish),
     showPreview: (finger: number, label: string, rect: HintKeyRect): void => this.showKeyPreview(finger, label, rect),
     hidePreview: (finger: number): void => this.hideKeyPreview(finger),
     showLetter: (letters: string, letter: string): void => this.showEighteenSwipeFace(letters, letter),
@@ -1176,6 +1180,7 @@ struct KeyboardView {
       this.hollowBrackets = state.hollowBrackets;
       this.enumerationCommaBackslash = state.enumerationCommaBackslash;
       this.enumerationCommaSlash = state.enumerationCommaSlash;
+      this.preserveEnglish = state.preserveEnglish;
       this.engineScheme = state.scheme;
       this.compositionEditing = ReadingRowEditPolicy.keepsExpanded(this.compositionEditing, this.touchReadingRowEditable());
       // 切到粤拼时简繁磁贴改看粤拼自己的字形（`cantonese_simplified_output`），切回来再看全局开关。
@@ -1490,7 +1495,7 @@ struct KeyboardView {
   private typeZhuyinMark(symbol: string): void {
     const chinese: string | undefined = ChineseSymbolFaces.face(
       symbol, this.cornerQuotes, this.hollowBrackets,
-      this.enumerationCommaBackslash, this.enumerationCommaSlash);
+      this.enumerationCommaBackslash, this.enumerationCommaSlash, this.preserveEnglish);
     KeyboardSession.shared.commitThenInsert(
       this.chinesePunctuation && chinese !== undefined ? chinese : symbol);
   }
@@ -3123,6 +3128,7 @@ struct KeyboardView {
     // 放在 surface 已经换掉之后：清筛选会同步回调 onChanged，那时面板必须已经算作关闭，否则会再进来一次。
     if (leavingExpanded) {
       this.leaveNineKeyPanel();
+      KeyboardSession.shared.refreshCandidateView();
     }
   }
 
@@ -3705,9 +3711,11 @@ struct KeyboardView {
 
   /** A symbol wears the face of what it will insert, which in Chinese is not the ASCII on the cap. */
   private symbolFace(symbol: string): string {
+    // 日语方案的符号键面画引擎会写出的日文标点，不受中文引号样式与顿号开关影响。
+    if (this.japanesePunctuationFaces()) return JapaneseSymbolFaces.face(symbol);
     const chinese: string | undefined = ChineseSymbolFaces.face(
       symbol, this.cornerQuotes, this.hollowBrackets,
-      this.enumerationCommaBackslash, this.enumerationCommaSlash);
+      this.enumerationCommaBackslash, this.enumerationCommaSlash, this.preserveEnglish);
     // 韩语、越南语和藏文的标点就是键帽上的 ASCII。
     return !this.english && !this.koreanFace() && !this.vietnameseFace() && !this.tibetanFace()
       && chinese !== undefined
@@ -6043,7 +6051,7 @@ struct KeyboardView {
 
   /** 拼音网格的 1 键（@#）：候选条换成当前模式的常用标点（与逗号长按的「常用标点」同一组），组字中也一样，Engine 下一次回报时换回它的候选。 */
   private showNineKeyQuickMarks(): void {
-    this.nineKeyQuickMarks = QuickPunctuationPolicy.entries(this.english, this.engineScheme, this.localMode);
+    this.nineKeyQuickMarks = QuickPunctuationPolicy.entries(this.english, this.engineScheme, this.localMode, this.preserveEnglish);
   }
 
   /** 点选 1 键放进来的一个标点：先清掉候选条，再与侧栏标点一样交给 Engine 的标点处理，组字中先上屏首选。空闲时标点不一定经过 Engine 回报（智能标点的连按替换就不经过），所以不能等 `onChanged` 来清。 */
@@ -6111,7 +6119,7 @@ struct KeyboardView {
   @Builder
   nineKeyPeriodKey(share: number) {
     this.fixedKey({
-      face: this.chinesePunctuationFaces() ? '。' : '.',
+      face: this.punctuationFace('.', '。'),
       label: KeyAccessibilityPolicy.period(),
       size: TOUCH_LETTER_FONT_SIZE,
       emphasized: false,
@@ -6127,7 +6135,7 @@ struct KeyboardView {
     if (NineKeyLayout.commaOpensQuickPunctuation(this.symbols, this.english, this.nineKeyFrameStyle())) {
       Column() {
         this.fixedKey({
-          face: this.chinesePunctuationFaces() ? '，' : ',',
+          face: this.punctuationFace(',', '，'),
           label: '逗号；长按打开常用标点',
           size: TOUCH_LETTER_FONT_SIZE,
           emphasized: false,
@@ -6144,7 +6152,7 @@ struct KeyboardView {
       }))
     } else {
       this.fixedKey({
-        face: this.chinesePunctuationFaces() ? '，' : ',',
+        face: this.punctuationFace(',', '，'),
         label: '逗号',
         size: TOUCH_LETTER_FONT_SIZE,
         emphasized: false,
@@ -6625,7 +6633,7 @@ struct KeyboardView {
 
   private gridKeyFace(key: FourteenKey, eighteen: boolean): KeyOptions {
     const hint: string | null = GridLetterHintTable.face(key.letters, eighteen, !this.english,
-      this.cornerQuotes, this.hollowBrackets);
+      this.cornerQuotes, this.hollowBrackets, this.preserveEnglish);
     return {
       face: this.compactKeyFace(key),
       label: this.compactKeyDescription(key),
@@ -6854,6 +6862,17 @@ struct KeyboardView {
   private chinesePunctuationFaces(): boolean {
     return !this.english && this.chinesePunctuation && !this.koreanFace() && !this.vietnameseFace()
       && !this.tibetanFace();
+  }
+
+  /** 日语方案的标点键面走日文表，与引擎 `policy.json` 的 `japanese` 段一致；本地工具和英文模式仍是 ASCII。 */
+  private japanesePunctuationFaces(): boolean {
+    return JapaneseSymbolFaces.active(this.english, this.localMode, this.scheme.engineScheme, this.chinesePunctuation);
+  }
+
+  /** 逗号、句号、问号、叹号等键面：日语取日文表，其余按中文标点开关取中文或 ASCII。 */
+  private punctuationFace(ascii: string, chinese: string): string {
+    return this.japanesePunctuationFaces() ? JapaneseSymbolFaces.face(ascii)
+      : this.chinesePunctuationFaces() ? chinese : ascii;
   }
 
   /** 只换行时回车键显示回车箭头；编辑框要求了动作时保留其动作词（搜索、发送、前往、下一项），这对用户有实际意义；有组合时显示「确认」。 */
@@ -7186,7 +7205,7 @@ struct KeyboardView {
   designCommaKey(share: number) {
     Column() {
       this.fixedKey({
-        face: this.chinesePunctuationFaces() ? '，' : ',',
+        face: this.punctuationFace(',', '，'),
         label: this.designCommaLabel(this.designRowStyledFace()),
         size: TOUCH_LETTER_FONT_SIZE,
         emphasized: false,
@@ -7225,7 +7244,7 @@ struct KeyboardView {
   @Builder
   designPeriodKey(share: number) {
     this.fixedKey({
-      face: this.chinesePunctuationFaces() ? '。' : '.',
+      face: this.punctuationFace('.', '。'),
       label: KeyAccessibilityPolicy.period(),
       size: TOUCH_LETTER_FONT_SIZE,
       emphasized: false,
@@ -7284,12 +7303,12 @@ struct KeyboardView {
       }
       Column() {
         this.fixedKey({
-          face: this.chinesePunctuationFaces() ? '，' : ',',
+          face: this.punctuationFace(',', '，'),
           label: '逗号；长按输入问号',
           size: TOUCH_LETTER_FONT_SIZE,
           emphasized: false,
           width: '100%',
-          cornerHint: this.chinesePunctuationFaces() ? '？' : '?',
+          cornerHint: this.punctuationFace('?', '？'),
           action: () => this.typeComma()
         });
       }
@@ -7303,12 +7322,12 @@ struct KeyboardView {
       this.spaceKey(true, HANDWRITING_SPACE_SHARE, 0);
       Column() {
         this.fixedKey({
-          face: this.chinesePunctuationFaces() ? '。' : '.',
+          face: this.punctuationFace('.', '。'),
           label: '句号；长按输入叹号',
           size: TOUCH_LETTER_FONT_SIZE,
           emphasized: false,
           width: '100%',
-          cornerHint: this.chinesePunctuationFaces() ? '！' : '!',
+          cornerHint: this.punctuationFace('!', '！'),
           action: () => this.typePeriod()
         });
       }
@@ -10129,7 +10148,7 @@ struct KeyboardView {
                 })
             }, (bracket: string) => bracket + this.faceKey())
           } else if (this.punctuation) {
-            ForEach(QuickPunctuationPolicy.entries(this.english, this.engineScheme, this.localMode),
+            ForEach(QuickPunctuationPolicy.entries(this.english, this.engineScheme, this.localMode, this.preserveEnglish),
               (item: PunctuationEntry) => {
                 Text(item.face)
                   .fontSize(KeyboardMetrics.CANDIDATE_FONT_SIZE)
@@ -12336,14 +12355,14 @@ struct KeyboardView {
   @Builder
   keyboardStack() {
     Stack({ alignContent: Alignment.Top }) {
-      // On a desktop candidate window with a mascot the backdrop starts at the card's top edge: the band above it is transparent, so the mascot stands on the card rather than on a slab of keyboard colour.
+      // 电脑候选卡片自己画背景；触屏键盘的整幅底色和照片不能露在圆角之外。
       Column() {
         this.skinBackdrop()
       }
       .width('100%')
       .height('100%')
-      .opacity(KeyboardFormFactor.isDesktop() && this.desktop === DesktopSurface.NONE
-        && this.settings.candidateCanvas !== null ? 0 : 1)
+      .opacity(CandidateDecorationLayout.keyboardBackdropVisible(KeyboardFormFactor.isDesktop(),
+        this.desktop === DesktopSurface.NONE) ? 1 : 0)
       .padding({ top: CandidateDecorationLayout.backdropInsetVp(KeyboardFormFactor.isDesktop(),
         this.settings.candidateDecorationImage !== null, this.settings.candidateDecorationTopVp,
         KeyboardMetrics.ROOT_VERTICAL_PADDING_VP) })
@@ -13164,7 +13183,7 @@ struct KeyboardView {
       // 中文 26 键的长空格样式：左下的 😀/符号 换成逗号，上滑或下滑输入句号，与 Android 长空格布局的数字层相同；表情和符号面板仍从工具栏进入。
       Column() {
         this.fixedKey({
-          face: this.chinesePunctuationFaces() ? '，' : ',',
+          face: this.punctuationFace(',', '，'),
           label: '逗号；上滑或下滑输入句号',
           size: TOUCH_LETTER_FONT_SIZE,
           emphasized: false,

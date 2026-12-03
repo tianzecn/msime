@@ -5,7 +5,7 @@
 
 namespace metasequoia::punctuation_contract
 {
-inline constexpr int version = 5;
+inline constexpr int version = 7;
 struct Mapping
 {
     char input;
@@ -36,6 +36,23 @@ inline constexpr std::array<Mapping, 17> simple = {{
     {'{', "「"},
     {'}', "」"},
 }};
+inline constexpr std::array<Mapping, 15> japanese = {{
+    {',', "、"},
+    {'\\', "、"},
+    {'.', "。"},
+    {'[', "「"},
+    {']', "」"},
+    {'{', "『"},
+    {'}', "』"},
+    {'/', "・"},
+    {'~', "〜"},
+    {'?', "？"},
+    {'!', "！"},
+    {'(', "（"},
+    {')', "）"},
+    {':', "："},
+    {';', "；"},
+}};
 inline constexpr std::array<AlternatingMapping, 2> alternating = {{
     {'"', "“", "”"},
     {'\'', "‘", "’"},
@@ -51,6 +68,29 @@ inline constexpr std::array<Mapping, 2> hollow_brackets = {{
 inline constexpr std::array<Mapping, 2> enumeration_comma = {{
     {'\\', "、"},
     {'/', "、"},
+}};
+inline constexpr std::array<char, 21> preserve_english = {{
+    ',',
+    '.',
+    '?',
+    '!',
+    ';',
+    ':',
+    '(',
+    ')',
+    '[',
+    ']',
+    '\\',
+    '`',
+    '$',
+    '^',
+    '_',
+    '{',
+    '}',
+    '"',
+    '\'',
+    '<',
+    '>',
 }};
 inline constexpr char nested_opening_input = '<';
 inline constexpr char nested_closing_input = '>';
@@ -69,6 +109,12 @@ constexpr bool is_supported(char input)
 constexpr const char *simple_output(char input)
 {
     for (const auto &mapping : simple)
+        if (mapping.input == input) return mapping.output;
+    return nullptr;
+}
+constexpr const char *japanese_output(char input)
+{
+    for (const auto &mapping : japanese)
         if (mapping.input == input) return mapping.output;
     return nullptr;
 }
@@ -95,5 +141,11 @@ constexpr const char *enumeration_comma_output(char input)
     for (const auto &mapping : enumeration_comma)
         if (mapping.input == input) return mapping.output;
     return nullptr;
+}
+constexpr bool is_preservable(char input)
+{
+    for (const auto value : preserve_english)
+        if (value == input) return true;
+    return false;
 }
 } // namespace metasequoia::punctuation_contract

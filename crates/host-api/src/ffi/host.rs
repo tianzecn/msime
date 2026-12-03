@@ -37,6 +37,33 @@ pub unsafe extern "C" fn msime_client_touch_quick_symbols(
     })
 }
 
+/// 规范化「输入后返回主键盘」的符号列表。与快捷符号共用单字素规则，但空列表保持为空，表示关闭这项功能。
+/// # Safety
+/// `value` 指向 `length` 字节的 JSON `{symbols: string[]}`，最多 64 KiB；结果用 string_free 释放。
+#[no_mangle]
+pub unsafe extern "C" fn msime_client_touch_return_symbols(
+    value: *const u8,
+    length: usize,
+) -> *mut c_char {
+    response(|| {
+        if value.is_null() || length > 64 * 1024 {
+            return Err("invalid_touch_return_symbols".into());
+        }
+        // 安全：调用方保证缓冲区可读，长度已检查。
+        let bytes = unsafe { std::slice::from_raw_parts(value, length) };
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Request {
+            symbols: Vec<String>,
+        }
+        let request: Request =
+            serde_json::from_slice(bytes).map_err(|_| "invalid_touch_return_symbols")?;
+        Ok(json!(
+            msime_client_core::preferences::normalize_return_to_letters_symbols(&request.symbols,)
+        ))
+    })
+}
+
 fn clipboard_history_limit(directory: &std::path::Path) -> usize {
     msime_client_core::preferences::PreferencesStore::new(directory)
         .load_for_runtime()
@@ -984,28 +1011,32 @@ pub unsafe extern "C" fn msime_client_load_preferences(
             "invalid preferences directory encoding",
             "preferences directory must be absolute",
         )?;
-        // 读文件时不持这把锁：同时来的另一次读拿不到上一份，照常整读一遍。
-        let previous = LOADED_PREFERENCES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .filter(|(cached, _)| cached == directory)
-            .map(|(_, loaded)| loaded);
-        let mut loaded = PreferencesStore::new(directory)
-            .load_reusing(previous)
-            .map_err(|e| e.to_string())?;
-        let unknown_key_paths = loaded.take_unknown_key_paths();
-        if !unknown_key_paths.is_empty() {
-            // 只报告路径，不报告未知键的值；同一份文档的后续轮询会从缓存读取并且不会重复报告。
-            crate::diagnostics::report("unknown preference keys", &unknown_key_paths.join(", "));
-        }
-        let value = serde_json::to_value(&loaded.snapshot).map_err(|e| e.to_string())?;
-        *LOADED_PREFERENCES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((directory.to_owned(), loaded));
-        Ok(value)
+        load_preferences_document(directory)
     })
+}
+
+/// `msime_client_load_preferences` 和 `msime_client_preferences_load_json` 共用的读取：复用 [`LOADED_PREFERENCES`]，未知键只报告一次路径。`directory` 已校验为绝对路径。
+pub(crate) fn load_preferences_document(directory: &str) -> Result<Value, String> {
+    // 读文件时不持这把锁：同时来的另一次读拿不到上一份，照常整读一遍。
+    let previous = LOADED_PREFERENCES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .filter(|(cached, _)| cached == directory)
+        .map(|(_, loaded)| loaded);
+    let mut loaded = PreferencesStore::new(directory)
+        .load_reusing(previous)
+        .map_err(|e| e.to_string())?;
+    let unknown_key_paths = loaded.take_unknown_key_paths();
+    if !unknown_key_paths.is_empty() {
+        // 只报告路径，不报告未知键的值；同一份文档的后续轮询会从缓存读取并且不会重复报告。
+        crate::diagnostics::report("unknown preference keys", &unknown_key_paths.join(", "));
+    }
+    let value = serde_json::to_value(&loaded.snapshot).map_err(|e| e.to_string())?;
+    *LOADED_PREFERENCES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((directory.to_owned(), loaded));
+    Ok(value)
 }
 
 /// Android 旧布局迁移：在偏好锁内核对原始字段与修订号。
@@ -1070,7 +1101,7 @@ pub unsafe extern "C" fn msime_client_migrate_android_key_layout(
 }
 
 /// 可重绑切换热键（`keybindings.toggle_english_candidates`、`toggle_full_width`、
-/// `toggle_punctuation`、`toggle_voice_input`）按共享 `KeyChord` 契约解码：每个键给出 `null`（不绑定）或
+/// `toggle_punctuation`、`toggle_voice_input`、`enter_quick_phrase`、`add_selected_word`、`open_cloud_clipboard`）按共享 `KeyChord` 契约解码：每个键给出 `null`（不绑定）或
 /// `{"key": 主键规范名, "ctrl", "alt", "shift", "meta"}`，宿主按规范名认键，
 /// 写法解析只在 Rust 一侧。keybindings 缺键或值为 null 时按出厂值。
 /// # Safety
@@ -1107,6 +1138,8 @@ pub unsafe extern "C" fn msime_client_toggle_hotkey_chords(
             "punctuation": toggle_hotkey_chord(keys.punctuation_chord()),
             "voice_input": toggle_hotkey_chord(keys.toggle_voice_input.parse().ok()),
             "quick_phrase": toggle_hotkey_chord(keys.enter_quick_phrase.parse().ok()),
+            "add_selected_word": toggle_hotkey_chord(keys.add_selected_word_chord()),
+            "cloud_clipboard": toggle_hotkey_chord(keys.open_cloud_clipboard.parse().ok()),
         }))
     })
 }
