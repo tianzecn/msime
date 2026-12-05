@@ -23,10 +23,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # arm64 links the static CRT (/MT): platforms/windows/Build-RustOutputs.ps1 builds the arm64 host-api with +crt-static, and an ONNX Runtime built against the DLL CRT (/MD) leaves LNK1120 unresolved externals there. x64 host-api uses the DLL CRT, so x64 stays /MD.
+        # Both architectures link the static CRT (/MT): platforms/windows/Build-RustOutputs.ps1 builds every Windows host-api with +crt-static so no shipped binary needs the Visual C++ Redistributable, and an ONNX Runtime built against the DLL CRT (/MD) leaves LNK1120 unresolved externals there.
         include:
-          - variant: x64
-            extra: ""
+          - variant: x64-crt-static
+            extra: "--enable_msvc_static_runtime"
           - variant: arm64-crt-static
             extra: "--arm64 --enable_msvc_static_runtime"
     steps:
@@ -36,7 +36,12 @@ jobs:
       - name: Fetch ONNX Runtime 1.24.4
         shell: pwsh
         run: |
-          git clone --quiet --depth 1 --branch v1.24.4 https://github.com/microsoft/onnxruntime.git "$env:RUNNER_TEMP\onnxruntime"
+          # microsoft/onnxruntime answered 404 on 2026-12-02 (clone and API alike); ROCm/onnxruntime is a fork that carries the same v1.24.4 tag. Either source is accepted only if the tag resolves to the pinned commit below, so the tree built is the same.
+          foreach ($source in 'https://github.com/microsoft/onnxruntime.git', 'https://github.com/ROCm/onnxruntime.git') {
+            git clone --quiet --depth 1 --branch v1.24.4 $source "$env:RUNNER_TEMP\onnxruntime"
+            if ($LASTEXITCODE -eq 0) { Write-Output "ONNX Runtime source: $source"; break }
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$env:RUNNER_TEMP\onnxruntime"
+          }
           $commit = git -C "$env:RUNNER_TEMP\onnxruntime" rev-parse HEAD
           # 与 README 写的提交对得上才编：标签被改过就停下。
           if ($commit -ne '2d924974ef147392ced8409d36bd6d2e7fcc8a74') { throw "v1.24.4 resolved to $commit" }
@@ -65,7 +70,7 @@ jobs:
             # MSVC 14.5 (Visual Studio 2026) reports size_t-to-int conversions (C4267, C4244) inside ONNX Runtime 1.24.4's own sources, which it builds with /WX. Keep the warnings, drop /WX; the generated code is the same.
             '--compile_no_warning_as_error',
             '--cmake_extra_defines', 'CMAKE_POLICY_VERSION_MINIMUM=3.5', 'onnxruntime_BUILD_UNIT_TESTS=OFF', "Patch_EXECUTABLE=$patch",
-            # build.py defaults the debug information format to ProgramDatabase (/Zi) even for MinSizeRel. The compiler PDBs never ship with a static library, so the .debug$S records only bloat it (x64: 374 MB to 111 MB without them) and make every consumer's link warn LNK4099. Empty means no debug information.
+            # build.py defaults the debug information format to ProgramDatabase (/Zi) even for MinSizeRel. The compiler PDBs never ship with a static library, so the .debug$S records only bloat the library and make every consumer's link warn LNK4099. Empty means no debug information.
             'CMAKE_MSVC_DEBUG_INFORMATION_FORMAT=')
           if ($env:ARCH_FLAGS) { $arguments += -split $env:ARCH_FLAGS }
           Push-Location "$env:RUNNER_TEMP\onnxruntime"

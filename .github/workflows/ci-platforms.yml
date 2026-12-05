@@ -423,6 +423,15 @@ jobs:
       - name: Unit tests for msime-input-runtime
         if: ${{ needs.changes.outputs.engine == 'true' }}
         run: cargo test --locked -p msime-input-runtime
+      # msime-clipboard-relay 的测试此前没有作业运行：它们对着本机的 dav-server 跑云剪贴板和词库同步的端到端流程（真实网盘那组没设环境变量时跳过），dav-server 只是它的测试依赖，升级 dav-server 的 PR（#12072）在 CI 里得不到任何信号。它跟着同一套共享路径触发，复用引擎测试的编译缓存。
+      - name: Tests for msime-clipboard-relay
+        if: ${{ needs.changes.outputs.engine == 'true' }}
+        run: |
+          set -euo pipefail
+          # 测试依赖 msime-host-api，它在 Linux 上经 alsa-sys 链接 ALSA，构建脚本要 pkg-config 找到 libasound2-dev；这台 runner 默认没有。
+          sudo apt-get update
+          sudo apt-get install --yes libasound2-dev
+          cargo test --locked -p msime-clipboard-relay
       # msime-client-core 的偏好单测此前只在 Android 设备作业（build-core-test.sh）里整套运行，只改桌面或 macOS 的 PR 不触发它。2026-11-05 #10809 给 VoiceInput 加了 hotkey_global，没登记进 NOT_CREDENTIALS，every_credential_like_preference_field_is_listed 在它的 PR 上没跑，合入后每个跑设备验收的 PR 都红在这一条。偏好测试只读写临时目录，不依赖设备，所以跟着共享路径在这里跑一遍。
       - name: Preference unit tests for msime-client-core
         if: ${{ needs.changes.outputs.engine == 'true' }}
@@ -753,8 +762,8 @@ jobs:
     name: Windows native settings
     # 留在 GitHub 托管的 runner：冒烟要把设置窗口撑到 1000×780，Depot 的 Windows 机型主屏只有 800×600，显卡也只报这一档分辨率。
     runs-on: windows-2025
-    # 完整 WinUI、Win7 设置、手写及多版本门禁没有编译缓存，每次都是冷构建。2026-11-05 到 11-06 跑满全部步骤的 107 次里中位 52.8 分钟、p95 56.0、最长 59.4，已经贴着原来的 60 分钟；取 p95 的 1.5 倍向上取整到 5 的倍数。
-    timeout-minutes: 85
+    # 完整 WinUI、Win7 设置、手写及多版本门禁没有编译缓存，每次都是冷构建。2026-11-27 到 12-04 成功跑完的 73 次里中位 67.4 分钟、p95 84.0、最长 84.4，已经贴着原来的 85 分钟；取 p95 的 1.5 倍向上取整到 5 的倍数。
+    timeout-minutes: 130
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -866,6 +875,14 @@ jobs:
           ctest --test-dir target/windows7-compat/x64 -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw 'Compatibility API tests failed' }
           & ./platforms/windows/tests/tools/windows7_imports.ps1
+      - name: Test the model pack installer on Windows
+        if: ${{ needs.changes.outputs.engine == 'true' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # 资源包的逐文件发布只在 Windows 上编译（`#[cfg(not(unix))]`）：目录里有打开的句柄时 NTFS 拒绝改名目录，映射着的文件删不掉，这几条行为只有在这里跑得到。交叉编译作业只编 `platforms/windows/tests/`，不执行这条路径。
+          cargo test --locked -p msime-client-providers --lib voice::local_models::tests::
+          if ($LASTEXITCODE -ne 0) { throw 'Windows model pack install tests failed' }
       - name: Build and test Windows 7 handwriting host
         if: ${{ needs.changes.outputs.windows == 'true' }}
         shell: pwsh
@@ -1005,7 +1022,7 @@ jobs:
   windows-scripts:
     needs: changes
     name: Windows release script tests
-    # 发版脚本是在 Windows 上跑的 PowerShell，上面的交叉构建容器里没有 pwsh，所以它们的探测测试放在 Windows runner 上。运行库检测用 Inno 6/7 编译并运行合成安装器；状态目录和候选取色测试共用一棵 pipe-only 构建树，只编几个只依赖头文件的测试目标。
+    # 发版脚本是在 Windows 上跑的 PowerShell，上面的交叉构建容器里没有 pwsh，所以它们的探测测试放在 Windows runner 上。状态目录和候选取色测试共用一棵 pipe-only 构建树，只编几个只依赖头文件的测试目标。
     runs-on: depot-windows-2025-8
     timeout-minutes: 15
     steps:
@@ -1021,10 +1038,6 @@ jobs:
             & pwsh -NoProfile -File "platforms/windows/tests/tools/$test.ps1"
             if ($LASTEXITCODE -ne 0) { throw "$test failed with exit code $LASTEXITCODE" }
           }
-      - name: Verify native installer runtime checks with Inno 6 and 7
-        if: ${{ needs.changes.outputs.windows == 'true' }}
-        shell: pwsh
-        run: ./platforms/windows/installer/tests/vc-runtime-native.ps1 -InstallCompilers
       - name: Check Windows desktop resource workflow
         if: ${{ needs.changes.outputs.windows == 'true' }}
         shell: pwsh
@@ -1033,7 +1046,7 @@ jobs:
         if: ${{ needs.changes.outputs.windows == 'true' }}
         shell: pwsh
         run: ./platforms/windows/tests/server-manifest/verify.ps1
-      # 完整安装器需要发布载荷；这里的生命周期检查仍读取 msime_setup.iss，运行库判断另由上面的原生探针验收。watchdog-task 用临时任务名注册精确的 /TR 文本，再读回任务计划程序实际保存的内容；此往返依赖 runner 已提权。
+      # 完整安装器需要发布载荷；这里的生命周期检查仍读取 msime_setup.iss。watchdog-task 用临时任务名注册精确的 /TR 文本，再读回任务计划程序实际保存的内容；此往返依赖 runner 已提权。
       # repo-root 之前不在这张单子上，也不在别的流水线里，所以它从来没跑过：它只解析 Prepare-PackageFiles.ps1 的参数声明，不碰磁盘，和同列的其他几个一样不需要装过的包，漏掉是疏忽而不是前置条件不足。
       - name: Run installer script tests
         if: ${{ needs.changes.outputs.windows == 'true' }}

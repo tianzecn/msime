@@ -1214,7 +1214,7 @@ impl HostSession {
 
     /// 输入框获得焦点时，看设置应用是否在会话打开后装好（或移除）了日文、粤拼、注音、笔画、五笔的资源包和落定重排模型：只做几次 stat。词典路径有变就记下，等输入空闲时由 `apply_pending` 重建 Engine（重建时日文临时模式的开关按新路径重新判断）；五笔码表例外，还没并进工作主词库的码表这个会话不接，见下面的说明。落定重排模型的文件有变就起一个后台线程加载它（经 `sentence_model_settled` 的共享缓存），加载完之后由某次输入空闲的 `apply_pending` 换上。聚焦本身不读词典也不读模型文件，只在五笔码表换了路径时读一次主词库和码表的 schema。
     ///
-    /// 资源包目录只在校验完、整体原子发布之后才出现，所以这里看到的文件都是完整的。
+    /// 资源包目录只在写完发布清单之后才算装好，清单里点名的文件都在它写之前就位；这里看到的文件要么是上一份完整安装的，要么是这一次完整的。Windows 上目录被占用时是逐文件换、清单最后换，读的时候以清单为准（见 `msime_client_providers` 的 `replace_pack_files_by_path`）。
     fn refresh_resource_packs(&mut self) {
         let state_root = self.state_root.as_deref();
         let settled_model = settled_model_file(
@@ -2257,7 +2257,7 @@ impl<'a> DownloadedDictionaries<'a> {
         }
     }
 
-    /// 已选中的词库更新里的 `name`。可选词库只读已经由设置宿主完整校验、原子发布的文件，不在聚焦输入框时联网。
+    /// 已选中的词库更新里的 `name`。可选词库只读已经由设置宿主完整校验、发布好的文件，不在聚焦输入框时联网。
     fn updated_file(&self, name: &str) -> Option<PathBuf> {
         let selection = self
             .selection
@@ -4244,16 +4244,27 @@ pub fn list_custom_helpcode_schemas(
 }
 
 /// 宿主线程上还要剩多少栈才不切栈。TSF 在 MSCTF 的激活回调里同步等 C ABI 返回，宿主那条线程的栈可以很小：Unreal 编辑器闪屏线程整条栈只有 128 KiB（#11893 的 dmp 里保护页在栈顶下 0x1d000 处），TIP 进来时已用掉约 8 KiB。而建会话和偏好变了之后的重建 Engine（`HostSession::apply_pending` → `Session::new`）在 release 下各自都要 100 KiB 上下。256 KiB 以上的宿主线程照旧在自己的栈上跑。
+#[cfg(not(target_os = "android"))]
 const HOST_STACK_RED_ZONE: usize = 256 * 1024;
 /// 剩余栈不够时切过去用的栈。上面那两条链 release 下一百多 KiB、debug 更大，1 MiB 留足余量；只在真要切栈时才分配。
+#[cfg(not(target_os = "android"))]
 const HOST_STACK_SIZE: usize = 1024 * 1024;
 
 /// 在够大的栈上跑 `operation`：宿主线程剩余栈不足 [`HOST_STACK_RED_ZONE`] 时，先在同一条线程上切到一块 [`HOST_STACK_SIZE`] 的栈，跑完再切回来。切的是栈不是线程：线程本地的会话表 `SESSIONS`、会话的 `!Send` 限定都不受影响，`stacker` 也只在切换点接住 panic、回到原栈再抛。
 ///
 /// 守卫放在 C ABI 的总入口而不是某一个大栈帧的调用点：建会话之外，更新偏好、按键派发（`complete_transition`）、资源包变化都可能经 `apply_pending` 在宿主栈上重建 Engine，只守住建会话那一处时，#11893 照样在紧接着的 `msime_client_update_preferences` 里溢出。`operation` 必须是不会被内联回来的函数（见 [`respond`]），否则它的栈帧在检查剩余栈之前就已经在宿主栈上摊开了。
+///
+/// Android 不切栈，直接在调用线程上跑。`stacker` 0.1.25 量不出 Android 线程的栈（`target_os = "android"` 落到它的 fallback，剩余栈恒为 `None`），`maybe_grow` 量不出就每次都切；而 Android 的 C ABI 是 JNI 从 ART 线程调进来的，Rust 在切过去的栈上经 JNI 回到 ART（回调会话存储的 load/save/remove、listener 等）时，ART 按这条线程原本的栈界检查，会抛 `StackOverflowError`：设备验收里应用在首次启动装资源包时崩掉（`resourcePackInstallRaw`），会话存储回复 `account_storage`（#12064）。ART 线程的栈本来就够：主线程 8 MiB，其它 Java 线程约 1 MiB，#11893 那种 128 KiB 的宿主线程在 Android 上没有。
 #[inline(always)]
 fn on_host_stack<R>(operation: impl FnOnce() -> R) -> R {
-    stacker::maybe_grow(HOST_STACK_RED_ZONE, HOST_STACK_SIZE, operation)
+    #[cfg(target_os = "android")]
+    {
+        operation()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        stacker::maybe_grow(HOST_STACK_RED_ZONE, HOST_STACK_SIZE, operation)
+    }
 }
 
 fn response(operation: impl FnOnce() -> Result<Value, String>) -> *mut c_char {
